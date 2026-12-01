@@ -77,7 +77,7 @@ impl EntryInfo {
     pub fn has_poisoned_counter(&self) -> bool {
         self.version
             .values()
-            .any(|counter| *counter > MAX_TRUSTED_COUNTER)
+            .any(|counter| *counter >= MAX_TRUSTED_COUNTER)
     }
 
     pub fn get_sync_dir(&self) -> RelativePath {
