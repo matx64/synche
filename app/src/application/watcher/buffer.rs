@@ -203,4 +203,45 @@ mod tests {
         let result = tokio::time::timeout(DEBOUNCE_DURATION / 10, buffer.next_home_event()).await;
         assert!(result.is_err());
     }
+
+    /// Create then remove on the same path inside one debounce window:
+    /// the last event wins, so the buffer flushes only the remove.
+    #[tokio::test]
+    async fn test_debounce_mixed_event_types_same_path() {
+        let buffer = Arc::new(WatcherBuffer::default());
+        let temp = TempDir::new().unwrap();
+
+        let buffer_clone = buffer.clone();
+        tokio::spawn(async move {
+            let _ = buffer_clone.run().await;
+        });
+
+        let path = temp.path().join("file.txt");
+        std::fs::write(&path, "test").unwrap();
+        let watcher_path = WatcherEventPath {
+            relative: RelativePath::from("file.txt"),
+            canonical: CanonicalPath::new(&path).unwrap(),
+        };
+
+        buffer
+            .insert_home_event(HomeWatcherEvent::EntryCreateOrModify(watcher_path.clone()))
+            .await;
+        buffer
+            .insert_home_event(HomeWatcherEvent::EntryRemove(watcher_path))
+            .await;
+
+        let received = tokio::time::timeout(
+            DEBOUNCE_DURATION * 2 + Duration::from_millis(500),
+            buffer.next_home_event(),
+        )
+        .await
+        .expect("the debounced event should flush within two windows");
+        assert!(
+            matches!(received, Some(HomeWatcherEvent::EntryRemove(_))),
+            "create then remove must resolve to remove"
+        );
+
+        let result = tokio::time::timeout(DEBOUNCE_DURATION / 10, buffer.next_home_event()).await;
+        assert!(result.is_err(), "the superseded create must not flush");
+    }
 }

@@ -214,45 +214,64 @@ mod tests {
         let instance = Uuid::new_v4();
         let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
 
-        // A new peer emits PeerConnected and is addressable by addr and
-        // endpoint (endpoint includes the transport port).
         pm.insert(peer(id, instance, addr, vec![])).await;
-        assert_eq!(drain_connect(&mut rx), Some(id));
-        assert!(pm.exists(addr).await);
+        assert_eq!(
+            drain_connect(&mut rx),
+            Some(id),
+            "a new peer emits PeerConnected"
+        );
+        assert!(pm.exists(addr).await, "the peer is addressable by addr");
         assert!(
             pm.exists_endpoint(SocketAddr::new(addr, 52882)).await,
             "peer endpoint should include the transport port"
         );
 
-        // Re-insert with the same (id, instance) — a silent refresh.
         pm.insert(peer(id, instance, addr, vec![])).await;
-        assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+        assert!(
+            matches!(rx.try_recv(), Err(TryRecvError::Empty)),
+            "re-insert with the same (id, instance) is a silent refresh"
+        );
 
-        // seen matches only the exact (id, instance) pair.
-        assert!(pm.seen(&id, &instance).await);
-        assert!(!pm.seen(&id, &Uuid::new_v4()).await);
-        assert!(!pm.seen(&Uuid::new_v4(), &instance).await);
+        assert!(
+            pm.seen(&id, &instance).await,
+            "seen matches the stored (id, instance)"
+        );
+        assert!(
+            !pm.seen(&id, &Uuid::new_v4()).await,
+            "seen rejects a different instance"
+        );
+        assert!(
+            !pm.seen(&Uuid::new_v4(), &instance).await,
+            "seen rejects a different id"
+        );
 
-        // Same id, different instance_id (peer restart): connected again.
         pm.insert(peer(id, Uuid::new_v4(), addr, vec![])).await;
-        assert_eq!(drain_connect(&mut rx), Some(id));
+        assert_eq!(
+            drain_connect(&mut rx),
+            Some(id),
+            "same id with a new instance_id (peer restart) emits PeerConnected again"
+        );
 
-        // Removal by id emits PeerDisconnected and drops the peer.
         pm.remove_peer(id).await;
-        assert_eq!(drain_disconnect(&mut rx), Some(id));
-        assert!(!pm.exists(addr).await);
+        assert_eq!(
+            drain_disconnect(&mut rx),
+            Some(id),
+            "removal by id emits PeerDisconnected"
+        );
+        assert!(!pm.exists(addr).await, "removal by id drops the peer");
 
-        // Removal by addr behaves the same.
         let second = Uuid::new_v4();
         let addr2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
         pm.insert(peer(second, Uuid::new_v4(), addr2, vec![])).await;
         let _ = drain_connect(&mut rx);
         pm.remove_peer_by_addr(addr2).await;
-        assert_eq!(drain_disconnect(&mut rx), Some(second));
-        assert!(!pm.exists(addr2).await);
+        assert_eq!(
+            drain_disconnect(&mut rx),
+            Some(second),
+            "removal by addr emits PeerDisconnected"
+        );
+        assert!(!pm.exists(addr2).await, "removal by addr drops the peer");
 
-        // Endpoint keying: removing one port must not remove the same IP
-        // on a different transport port.
         let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
         let first = Uuid::new_v4();
         let third = Uuid::new_v4();
@@ -266,8 +285,14 @@ mod tests {
         let _ = drain_connect(&mut rx);
 
         pm.remove_peer_by_endpoint(SocketAddr::new(ip, 52882)).await;
-        assert!(pm.exists_endpoint(SocketAddr::new(ip, 42882)).await);
-        assert!(!pm.exists_endpoint(SocketAddr::new(ip, 52882)).await);
+        assert!(
+            pm.exists_endpoint(SocketAddr::new(ip, 42882)).await,
+            "removing one endpoint must not remove the same IP on another port"
+        );
+        assert!(
+            !pm.exists_endpoint(SocketAddr::new(ip, 52882)).await,
+            "the targeted endpoint is removed"
+        );
         assert_eq!(drain_disconnect(&mut rx), Some(third));
     }
 

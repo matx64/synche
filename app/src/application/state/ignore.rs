@@ -118,31 +118,42 @@ mod tests {
         let sync_dir = CanonicalPath::from_absolute(temp_dir.path());
         let rel = |path: &CanonicalPath| RelativePath::new(path, state.home_path()).unwrap();
 
-        // No gitignore registered: nothing is ignored.
         let unregistered = sync_dir.join("test.log");
-        assert!(!handler.is_ignored(&unregistered, &rel(&unregistered)).await);
+        assert!(
+            !handler.is_ignored(&unregistered, &rel(&unregistered)).await,
+            "no gitignore registered: nothing is ignored"
+        );
 
-        // File patterns.
         let gitignore = create_gitignore(&sync_dir, &["*.log", "*.tmp"]);
         handler.insert_gitignore(&gitignore).await;
         let log_file = sync_dir.join("debug.log");
         fs::write(&log_file, "test").unwrap();
-        assert!(handler.is_ignored(&log_file, &rel(&log_file)).await);
         let txt_file = sync_dir.join("readme.txt");
         fs::write(&txt_file, "test").unwrap();
-        assert!(!handler.is_ignored(&txt_file, &rel(&txt_file)).await);
+        assert!(
+            handler.is_ignored(&log_file, &rel(&log_file)).await,
+            "file pattern *.log matches debug.log"
+        );
+        assert!(
+            !handler.is_ignored(&txt_file, &rel(&txt_file)).await,
+            "file pattern *.log does not match readme.txt"
+        );
 
-        // Directory patterns.
         let dir_gitignore = create_gitignore(&sync_dir, &["temp/", "build/"]);
         handler.insert_gitignore(&dir_gitignore).await;
         let temp_sub = sync_dir.join("temp");
         fs::create_dir(&temp_sub).unwrap();
-        assert!(handler.is_ignored(&temp_sub, &rel(&temp_sub)).await);
         let src_sub = sync_dir.join("src");
         fs::create_dir(&src_sub).unwrap();
-        assert!(!handler.is_ignored(&src_sub, &rel(&src_sub)).await);
+        assert!(
+            handler.is_ignored(&temp_sub, &rel(&temp_sub)).await,
+            "directory pattern temp/ matches temp/"
+        );
+        assert!(
+            !handler.is_ignored(&src_sub, &rel(&src_sub)).await,
+            "directory pattern temp/ does not match src/"
+        );
 
-        // Nested gitignores layer with the root file.
         create_gitignore(&sync_dir, &["*.log"]);
         let nested_dir = sync_dir.join("subdir");
         fs::create_dir(&nested_dir).unwrap();
@@ -157,36 +168,69 @@ mod tests {
         fs::write(&nested_tmp, "test").unwrap();
         let nested_txt = nested_dir.join("test.txt");
         fs::write(&nested_txt, "test").unwrap();
-        assert!(handler.is_ignored(&nested_log, &rel(&nested_log)).await);
-        assert!(handler.is_ignored(&nested_tmp, &rel(&nested_tmp)).await);
-        assert!(!handler.is_ignored(&nested_txt, &rel(&nested_txt)).await);
+        assert!(
+            handler.is_ignored(&nested_log, &rel(&nested_log)).await,
+            "nested dir inherits the root *.log pattern"
+        );
+        assert!(
+            handler.is_ignored(&nested_tmp, &rel(&nested_tmp)).await,
+            "nested *.tmp pattern applies inside the nested dir"
+        );
+        assert!(
+            !handler.is_ignored(&nested_txt, &rel(&nested_txt)).await,
+            "a nested file matching no pattern is not ignored"
+        );
 
-        // Deep nesting inherits the root registry.
         let deep = sync_dir.join("a/b/c");
         fs::create_dir_all(&deep).unwrap();
         let deep_log = deep.join("deep.log");
         fs::write(&deep_log, "test").unwrap();
-        assert!(handler.is_ignored(&deep_log, &rel(&deep_log)).await);
+        assert!(
+            handler.is_ignored(&deep_log, &rel(&deep_log)).await,
+            "deep nesting inherits the root registry"
+        );
 
-        // A live edit to the gitignore takes effect without re-registration.
         let updated = create_gitignore(&sync_dir, &["*.log", "*.tmp"]);
         handler.insert_gitignore(&updated).await;
         let tmp_file = sync_dir.join("test.tmp");
         fs::write(&tmp_file, "test").unwrap();
-        assert!(handler.is_ignored(&tmp_file, &rel(&tmp_file)).await);
+        assert!(
+            handler.is_ignored(&tmp_file, &rel(&tmp_file)).await,
+            "a live gitignore edit takes effect without re-registration"
+        );
 
-        // Negation overrides an earlier pattern.
         let negated = create_gitignore(&sync_dir, &["*.log", "!important.log"]);
         handler.insert_gitignore(&negated).await;
         let normal_log = sync_dir.join("debug.log");
         fs::write(&normal_log, "test").unwrap();
         let important_log = sync_dir.join("important.log");
         fs::write(&important_log, "test").unwrap();
-        assert!(handler.is_ignored(&normal_log, &rel(&normal_log)).await);
+        assert!(
+            handler.is_ignored(&normal_log, &rel(&normal_log)).await,
+            "negation keeps the base pattern matching other files"
+        );
         assert!(
             !handler
                 .is_ignored(&important_log, &rel(&important_log))
-                .await
+                .await,
+            "!important.log overrides *.log"
+        );
+
+        handler.remove_gitignore(&rel(&negated)).await;
+        let after_remove = sync_dir.join("another.log");
+        fs::write(&after_remove, "test").unwrap();
+        assert!(
+            !handler.is_ignored(&after_remove, &rel(&after_remove)).await,
+            "patterns stop applying after remove_gitignore"
+        );
+
+        let empty = create_gitignore(&sync_dir, &[]);
+        handler.insert_gitignore(&empty).await;
+        let any_file = sync_dir.join("whatever.log");
+        fs::write(&any_file, "test").unwrap();
+        assert!(
+            !handler.is_ignored(&any_file, &rel(&any_file)).await,
+            "an empty .gitignore registers no patterns"
         );
     }
 }

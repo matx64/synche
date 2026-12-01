@@ -1473,7 +1473,6 @@ mod tests {
         let sync_root = add_sync_dir(&manager, &sync_dir).await;
         let peer_id = Uuid::new_v4();
 
-        // Scan boundary: `.git/` excluded, git-adjacent names survive.
         fs::write(sync_dir.join("notes.txt"), "hello").unwrap();
         fs::write(sync_dir.join(".gitignore"), "*.log").unwrap();
         fs::write(sync_dir.join(".gitattributes"), "* text=auto").unwrap();
@@ -1484,13 +1483,22 @@ mod tests {
 
         let entries = manager.build_dir(sync_dir).await.unwrap();
         let names: Vec<&str> = entries.keys().map(|p| p.as_ref()).collect();
-        assert!(names.iter().any(|n| n.ends_with("/notes.txt")));
-        assert!(names.iter().any(|n| n.ends_with("/.gitignore")));
-        assert!(names.iter().any(|n| n.ends_with("/.gitattributes")));
+        assert!(
+            names.iter().any(|n| n.ends_with("/notes.txt")),
+            "scan keeps normal files"
+        );
+        assert!(
+            names.iter().any(|n| n.ends_with("/.gitignore")),
+            "scan keeps .gitignore"
+        );
+        assert!(
+            names.iter().any(|n| n.ends_with("/.gitattributes")),
+            "scan keeps .gitattributes"
+        );
         for name in &names {
             assert!(
                 !name.contains("/.git/") && !name.ends_with("/.git"),
-                "unexpected .git entry: {name}"
+                "scan excludes .git/: {name}"
             );
         }
 
@@ -1507,7 +1515,6 @@ mod tests {
         let git_name: RelativePath = format!("{}/.git/config", &*sync_root).into();
         let normal_name: RelativePath = format!("{}/notes.txt", &*sync_root).into();
 
-        // Request-selection boundary: only the non-git entry is requested.
         let peer_entries = HashMap::from([
             (
                 git_name.clone(),
@@ -1522,18 +1529,25 @@ mod tests {
             .get_entries_to_request(&peer, peer_entries)
             .await
             .unwrap();
-        assert_eq!(to_request.len(), 1);
-        assert_eq!(to_request[0].name, normal_name);
+        assert_eq!(to_request.len(), 1, "request selection drops the git entry");
+        assert_eq!(
+            to_request[0].name, normal_name,
+            "request selection keeps the normal entry"
+        );
 
-        // Metadata boundary: a git path is ignored and never persisted.
         let cmp = manager
             .handle_metadata(peer_id, &entry(git_name.clone(), Some("git-hash"), peer_id))
             .await
             .unwrap();
-        assert!(matches!(cmp, VersionCmp::KeepSelf));
-        assert!(manager.get_entry(&git_name).await.unwrap().is_none());
+        assert!(
+            matches!(cmp, VersionCmp::KeepSelf),
+            "metadata for a git path resolves as KeepSelf"
+        );
+        assert!(
+            manager.get_entry(&git_name).await.unwrap().is_none(),
+            "metadata for a git path is never persisted"
+        );
 
-        // Handshake boundary: stale git rows are excluded from advertisement.
         manager
             .insert_entry(entry(git_name.clone(), Some("git-hash"), peer_id))
             .await
@@ -1543,8 +1557,14 @@ mod tests {
             .await
             .unwrap();
         let data = manager.get_handshake_data().await.unwrap();
-        assert!(!data.entries.contains_key(&git_name));
-        assert!(data.entries.contains_key(&normal_name));
+        assert!(
+            !data.entries.contains_key(&git_name),
+            "handshake excludes stale git rows"
+        );
+        assert!(
+            data.entries.contains_key(&normal_name),
+            "handshake keeps normal rows"
+        );
     }
 
     #[tokio::test]
@@ -1765,8 +1785,6 @@ mod tests {
         );
     }
 
-    /// When the local copy already dominates on every axis, the peer's
-    /// metadata is rejected (no overwrite, no conflict file).
     #[tokio::test]
     async fn handle_conflict_delete_vs_edit() {
         let (_env, _temp_dir, sync_dir, manager) = setup().await;
@@ -1774,7 +1792,6 @@ mod tests {
         let local_id = manager.state.local_id();
         let peer_id = Uuid::new_v4();
 
-        // A local delete conflicting with a live peer edit keeps the peer.
         let mut removed_local = EntryInfo {
             name: dir_relative(&sync_root, "x.txt"),
             kind: EntryKind::File,
@@ -1795,9 +1812,11 @@ mod tests {
             .handle_conflict(&mut removed_local, &peer_live, peer_id, true, false)
             .await
             .unwrap();
-        assert!(matches!(cmp, VersionCmp::KeepOther));
+        assert!(
+            matches!(cmp, VersionCmp::KeepOther),
+            "a local delete conflicting with a live peer edit keeps the peer"
+        );
 
-        // A local edit conflicting with a peer delete keeps ours.
         let mut local_live = EntryInfo {
             name: dir_relative(&sync_root, "y.txt"),
             kind: EntryKind::File,
@@ -1818,7 +1837,10 @@ mod tests {
             .handle_conflict(&mut local_live, &peer_delete, peer_id, true, false)
             .await
             .unwrap();
-        assert!(matches!(cmp, VersionCmp::KeepSelf));
+        assert!(
+            matches!(cmp, VersionCmp::KeepSelf),
+            "a local edit conflicting with a peer delete keeps ours"
+        );
     }
 
     #[tokio::test]
@@ -2709,17 +2731,12 @@ mod tests {
         assert!(data.entries.contains_key(&gone_tombstone));
     }
 
-    /// Tombstones must reach peers via the handshake entry
-    /// list so a late-joining or recently-online peer learns the delete
-    /// and removes its own live copy.
     #[tokio::test]
     async fn build_db_resurrection() {
         let (_env, _temp_dir, sync_dir, manager) = setup().await;
         let sync_root = add_sync_dir(&manager, &sync_dir).await;
         let local_id = manager.state.local_id();
 
-        // A file restored on disk replaces its tombstone and bumps the
-        // local counter so the resurrection dominates the prior tombstone.
         let file_name = dir_relative(&sync_root, "restored.txt");
         let mut file_tombstone = EntryInfo {
             name: file_name.clone(),
@@ -2744,11 +2761,18 @@ mod tests {
             .unwrap();
 
         let stored = manager.get_entry(&file_name).await.unwrap().unwrap();
-        assert_eq!(stored.hash.as_deref(), Some("live-again"));
-        assert!(!stored.is_removed());
-        assert_eq!(stored.version.get(&local_id), Some(&2));
+        assert_eq!(
+            stored.hash.as_deref(),
+            Some("live-again"),
+            "restored file keeps the disk hash"
+        );
+        assert!(!stored.is_removed(), "restored file goes live");
+        assert_eq!(
+            stored.version.get(&local_id),
+            Some(&2),
+            "resurrection bumps the local axis above the tombstone"
+        );
 
-        // Same resurrection semantics for a restored directory.
         let dir_name = dir_relative(&sync_root, "restored-dir");
         let mut dir_tombstone = EntryInfo {
             name: dir_name.clone(),
@@ -2773,10 +2797,18 @@ mod tests {
             .unwrap();
 
         let stored = manager.get_entry(&dir_name).await.unwrap().unwrap();
-        assert_eq!(stored.kind, EntryKind::Directory);
+        assert_eq!(
+            stored.kind,
+            EntryKind::Directory,
+            "restored directory keeps its kind"
+        );
         assert_eq!(stored.hash, None);
-        assert!(!stored.is_removed());
-        assert_eq!(stored.version.get(&local_id), Some(&2));
+        assert!(!stored.is_removed(), "restored directory goes live");
+        assert_eq!(
+            stored.version.get(&local_id),
+            Some(&2),
+            "resurrection bumps the local axis above the tombstone"
+        );
     }
 
     #[tokio::test]
@@ -2915,12 +2947,11 @@ mod tests {
         assert!(!leaked_temp, "failed temp copy must be cleaned up");
     }
 
+    /// Metadata is persisted only after the staged bytes move, so a
+    /// rename failure (forced by a file blocking the `sub` component)
+    /// must leave the DB untouched on either branch.
     #[tokio::test]
     async fn commit_rename_failure_ordering() {
-        // Metadata is persisted only after the staged bytes move, so a
-        // rename failure must leave the DB untouched on either branch.
-        // A file blocking the `sub` path component forces the failure.
-
         // No prior row: none may appear.
         {
             let (env, _temp_dir, sync_dir, manager) = setup().await;

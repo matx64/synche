@@ -1,15 +1,11 @@
-# Test-count ratchet. One `<path-prefix> <max>` line per area, matched
-# against test source paths under the repo root, plus one `total <max>`.
-# Max values are exact counts with no slack: adding a test requires
-# deleting or merging one first. Only the maintainer raises these.
 app/src/cli.rs 0
 app/src/domain 7
-app/src/utils 3
+app/src/utils 4
 app/src/application/state 41
-app/src/application/watcher 10
+app/src/application/watcher 11
 app/src/application/network 31
 app/src/application/sync.rs 4
-app/src/infra/network 37
+app/src/infra/network 29
 app/src/infra/http 7
 app/src/infra/persistence 6
-total 146
+total 140

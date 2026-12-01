@@ -879,64 +879,88 @@ mod tests {
         assert_eq!(fs::read(&original_path).await.unwrap(), b"original");
     }
 
+    /// One row per malformed-frame shape the decoder must reject. The
+    /// same byte pattern is fed to both the handshake and the entry-info
+    /// decoder paths; caps differ per frame, so the expected error
+    /// fragment differs for the length rows.
     #[tokio::test]
-    async fn read_handshake_rejects_oversized_advertised_length() {
+    async fn read_data_rejects_malformed_frames() {
         let env = crate::utils::test_support::test_env().await;
         let state = env.state.clone();
-        let oversized = (MAX_HANDSHAKE_JSON_SIZE + 1) as u32;
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let writer = tokio::spawn(async move {
-            let mut stream = TcpStream::connect(addr).await.unwrap();
-            // Only the length prefix is sent — the receiver must
-            // reject before allocating, so no JSON body follows.
-            stream.write_all(&oversized.to_be_bytes()).await.unwrap();
-        });
+        let handshake_oversized = ((MAX_HANDSHAKE_JSON_SIZE + 1) as u32)
+            .to_be_bytes()
+            .to_vec();
+        let entry_oversized = ((MAX_ENTRY_JSON_SIZE + 1) as u32).to_be_bytes().to_vec();
+        let mut truncated_body = (100u32).to_be_bytes().to_vec();
+        truncated_body.extend_from_slice(&[b'{'; 10]);
+        let mut invalid_utf8 = (2u32).to_be_bytes().to_vec();
+        invalid_utf8.extend_from_slice(&[0xFF, 0xFE]);
 
-        let (stream, _) = listener.accept().await.unwrap();
-        let receiver = TcpReceiver::new(state.clone());
-        let result = receiver
-            .read_data(stream, TcpStreamKind::HandshakeSyn, Uuid::new_v4())
-            .await;
-        writer.await.unwrap();
+        // (label, kind, bytes, expected error fragment; None = any rejection)
+        let cases: [(&str, TcpStreamKind, Vec<u8>, Option<&str>); 9] = [
+            (
+                "handshake length over cap",
+                TcpStreamKind::HandshakeSyn,
+                handshake_oversized,
+                Some("MAX_HANDSHAKE_JSON_SIZE"),
+            ),
+            (
+                "entry length over cap",
+                TcpStreamKind::Metadata,
+                entry_oversized,
+                Some("MAX_ENTRY_JSON_SIZE"),
+            ),
+            (
+                "truncated length prefix",
+                TcpStreamKind::HandshakeSyn,
+                vec![0u8, 0u8],
+                None,
+            ),
+            (
+                "truncated handshake body",
+                TcpStreamKind::HandshakeSyn,
+                truncated_body,
+                None,
+            ),
+            (
+                "truncated entry body",
+                TcpStreamKind::Metadata,
+                (50u32).to_be_bytes().to_vec(),
+                None,
+            ),
+            (
+                "invalid utf-8 handshake",
+                TcpStreamKind::HandshakeSyn,
+                invalid_utf8.clone(),
+                None,
+            ),
+            (
+                "invalid utf-8 entry",
+                TcpStreamKind::Metadata,
+                invalid_utf8,
+                None,
+            ),
+            (
+                "handshake u32::MAX length",
+                TcpStreamKind::HandshakeSyn,
+                u32::MAX.to_be_bytes().to_vec(),
+                Some("MAX_HANDSHAKE_JSON_SIZE"),
+            ),
+            (
+                "entry u32::MAX length",
+                TcpStreamKind::Metadata,
+                u32::MAX.to_be_bytes().to_vec(),
+                Some("MAX_ENTRY_JSON_SIZE"),
+            ),
+        ];
 
-        match result {
-            Err(TransportError::Failure(m)) => {
-                assert!(
-                    m.contains("MAX_HANDSHAKE_JSON_SIZE"),
-                    "unexpected error: {m}"
-                )
+        for (label, kind, bytes, expected_fragment) in cases {
+            let result = read_data_from_bytes(state.clone(), kind, bytes).await;
+            match expected_fragment {
+                Some(fragment) => assert_transport_error(result, fragment),
+                None => assert!(result.is_err(), "{label} must be rejected"),
             }
-            Ok(_) => panic!("expected oversize rejection"),
-        }
-    }
-
-    #[tokio::test]
-    async fn read_entry_info_rejects_oversized_advertised_length() {
-        let env = crate::utils::test_support::test_env().await;
-        let state = env.state.clone();
-        let oversized = (MAX_ENTRY_JSON_SIZE + 1) as u32;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let writer = tokio::spawn(async move {
-            let mut stream = TcpStream::connect(addr).await.unwrap();
-            stream.write_all(&oversized.to_be_bytes()).await.unwrap();
-        });
-
-        let (stream, _) = listener.accept().await.unwrap();
-        let receiver = TcpReceiver::new(state.clone());
-        let result = receiver
-            .read_data(stream, TcpStreamKind::Metadata, Uuid::new_v4())
-            .await;
-        writer.await.unwrap();
-
-        match result {
-            Err(TransportError::Failure(m)) => {
-                assert!(m.contains("MAX_ENTRY_JSON_SIZE"), "unexpected error: {m}")
-            }
-            Ok(_) => panic!("expected oversize rejection"),
         }
     }
 
@@ -962,79 +986,6 @@ mod tests {
         let result = receiver.read_data(stream, kind, Uuid::new_v4()).await;
         writer.await.unwrap();
         result
-    }
-
-    #[tokio::test]
-    async fn read_handshake_rejects_truncated_length_prefix() {
-        let env = crate::utils::test_support::test_env().await;
-        // Only two of the four length-prefix bytes before the peer hangs up.
-        let result = read_data_from_bytes(
-            env.state.clone(),
-            TcpStreamKind::HandshakeSyn,
-            vec![0u8, 0u8],
-        )
-        .await;
-        assert!(result.is_err(), "truncated length prefix must be rejected");
-    }
-
-    #[tokio::test]
-    async fn read_handshake_rejects_truncated_body() {
-        let env = crate::utils::test_support::test_env().await;
-        // Advertise 100 bytes of JSON but send only 10 before closing.
-        let mut bytes = (100u32).to_be_bytes().to_vec();
-        bytes.extend_from_slice(&[b'{'; 10]);
-        let result =
-            read_data_from_bytes(env.state.clone(), TcpStreamKind::HandshakeSyn, bytes).await;
-        assert!(result.is_err(), "truncated handshake body must be rejected");
-    }
-
-    #[tokio::test]
-    async fn read_entry_info_rejects_truncated_body() {
-        let env = crate::utils::test_support::test_env().await;
-        // Advertise 50 bytes of entry JSON but send none before closing.
-        let bytes = (50u32).to_be_bytes().to_vec();
-        let result = read_data_from_bytes(env.state.clone(), TcpStreamKind::Metadata, bytes).await;
-        assert!(result.is_err(), "truncated entry body must be rejected");
-    }
-
-    #[tokio::test]
-    async fn read_handshake_rejects_invalid_utf8() {
-        let env = crate::utils::test_support::test_env().await;
-        // Valid 2-byte length prefix, then non-UTF-8 bytes.
-        let mut bytes = (2u32).to_be_bytes().to_vec();
-        bytes.extend_from_slice(&[0xFF, 0xFE]);
-        let result =
-            read_data_from_bytes(env.state.clone(), TcpStreamKind::HandshakeSyn, bytes).await;
-        assert!(result.is_err(), "invalid UTF-8 handshake must be rejected");
-    }
-
-    #[tokio::test]
-    async fn read_entry_info_rejects_invalid_utf8() {
-        let env = crate::utils::test_support::test_env().await;
-        // Valid length prefix, then bytes that are neither UTF-8 nor JSON.
-        let mut bytes = (2u32).to_be_bytes().to_vec();
-        bytes.extend_from_slice(&[0xFF, 0xFE]);
-        let result = read_data_from_bytes(env.state.clone(), TcpStreamKind::Metadata, bytes).await;
-        assert!(result.is_err(), "invalid UTF-8 entry must be rejected");
-    }
-
-    #[tokio::test]
-    async fn read_handshake_rejects_u32_max_length() {
-        let env = crate::utils::test_support::test_env().await;
-        // u32::MAX length prefix with no body: must be rejected by the cap
-        // check before any allocation or further read.
-        let bytes = u32::MAX.to_be_bytes().to_vec();
-        let result =
-            read_data_from_bytes(env.state.clone(), TcpStreamKind::HandshakeSyn, bytes).await;
-        assert_transport_error(result, "MAX_HANDSHAKE_JSON_SIZE");
-    }
-
-    #[tokio::test]
-    async fn read_entry_info_rejects_u32_max_length() {
-        let env = crate::utils::test_support::test_env().await;
-        let bytes = u32::MAX.to_be_bytes().to_vec();
-        let result = read_data_from_bytes(env.state.clone(), TcpStreamKind::Metadata, bytes).await;
-        assert_transport_error(result, "MAX_ENTRY_JSON_SIZE");
     }
 
     #[tokio::test]

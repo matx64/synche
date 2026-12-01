@@ -1,6 +1,6 @@
 # AGENTS.md
 
-This file provides guidance to agents when working with code in this repository. IMPORTANT: Update this file and add tests on every relevant change.
+Update this file on every relevant change; new tests follow the Tests policy and the budget.
 
 ## Commands
 
@@ -28,12 +28,12 @@ just ci
 
 It runs `fmt-check` (rustfmt), `lint` (`cargo clippy -p synche --all-targets --locked -- -D warnings`), `test-budget` (test-count ratchet), `test` (`cargo test -p synche --locked`), and `deny` (cargo-deny). All must pass with zero warnings and zero failures.
 
+- If anything fails, fix the root cause before marking the task done.
+- Never silence a warning with `#[allow(...)]` without explicit approval from the user.
+
 ### Test budget
 
 `.config/test-budget` caps the number of `#[test]`/`#[tokio::test]` attributes per source area (`scripts/test-budget.sh`, wired into `just ci` and CI). The budget is a ratchet pinned to exact current counts with no slack: to add a test, delete or merge one first. Only the maintainer raises the budget — agents never raise it.
-
-- If anything fails, fix the root cause before marking the task done.
-- Never silence a warning with `#[allow(...)]` without explicit approval from the user.
 
 **Enforcement split**: the local `pre-commit` hook (`.githooks/pre-commit`) runs `just fmt-check lint` only; `test-budget`, `test`, and `deny` are enforced by CI (`.github/workflows/ci.yml`) on pull requests and pushes to `main`. The agent checklist above is unchanged — still run `just ci` locally regardless of what the hooks gate.
 

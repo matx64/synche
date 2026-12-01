@@ -177,4 +177,33 @@ mod tests {
         assert_eq!(hash.len(), 64);
         assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
     }
+
+    #[tokio::test]
+    async fn file_signature_tracks_size_changes() {
+        let env = crate::utils::test_support::test_env().await;
+        let path = env.state.home_path().join("signature.txt");
+        let canonical = CanonicalPath::from_absolute(&path);
+        let fixed = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+
+        std::fs::write(&path, b"aaaaa").unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(fixed)
+            .unwrap();
+        let before = file_signature(&canonical).await.unwrap();
+
+        std::fs::write(&path, b"aa").unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(fixed)
+            .unwrap();
+        let after = file_signature(&canonical).await.unwrap();
+
+        assert_eq!(before.0, after.0, "mtime is held fixed across the rewrite");
+        assert_ne!(before.1, after.1, "the rewrite changes the size");
+        assert_ne!(
+            before, after,
+            "signature must change when only the size changes"
+        );
+    }
 }

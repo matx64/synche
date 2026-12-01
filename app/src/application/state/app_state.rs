@@ -796,5 +796,45 @@ mod tests {
             !state.take_pending_request(peer, &stale).await,
             "expired request must not be consumed later"
         );
+
+        // Cap pressure: one registration sweeps every expired request and
+        // keeps fresh ones (at most the oldest single entry is evicted).
+        let sweep_stale: [RelativePath; 2] = ["sync/swept-a.bin".into(), "sync/swept-b.bin".into()];
+        {
+            let mut registry = state.pending_transfers.lock().await;
+            for name in &sweep_stale {
+                registry.requests.insert(
+                    (peer, name.clone()),
+                    Instant::now() - PENDING_REQUEST_TTL - Duration::from_secs(1),
+                );
+            }
+            while registry.requests.len() < MAX_PENDING_REQUESTS {
+                let name: RelativePath = format!("sync/pad-{}.bin", registry.requests.len()).into();
+                registry
+                    .requests
+                    .insert((Uuid::new_v4(), name), Instant::now());
+            }
+        }
+        state
+            .register_pending_request(peer, "sync/trigger.bin".into())
+            .await;
+        {
+            let registry = state.pending_transfers.lock().await;
+            for name in &sweep_stale {
+                assert!(
+                    !registry.requests.contains_key(&(peer, name.clone())),
+                    "cap pressure must sweep expired request {name}"
+                );
+            }
+            let fresh_left = registry
+                .requests
+                .values()
+                .filter(|ts| ts.elapsed() <= PENDING_REQUEST_TTL)
+                .count();
+            assert!(
+                fresh_left >= MAX_PENDING_REQUESTS - 1,
+                "the sweep must not discard fresh requests ({fresh_left} left)"
+            );
+        }
     }
 }

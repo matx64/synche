@@ -76,9 +76,47 @@ mod tests {
 
     #[test]
     fn server_event_tagged_json() {
-        // (label, event, tag, key, expected JSON value)
+        // (label, event, tag, full expected tagged JSON, one row per variant)
         let peer = Uuid::nil();
-        let cases: Vec<(&str, ServerEvent, &str, &str, serde_json::Value)> = vec![
+        let cases: Vec<(&str, ServerEvent, &str, serde_json::Value)> = vec![
+            (
+                "peer connected",
+                ServerEvent::PeerConnected {
+                    id: peer,
+                    addr: "10.0.0.9".parse().unwrap(),
+                    hostname: "laptop".into(),
+                    instance_id: peer,
+                    last_seen: 1_717_000_000,
+                    sync_dirs: vec!["Docs".into()],
+                },
+                "PeerConnected",
+                serde_json::json!({
+                    "id": peer.to_string(),
+                    "addr": "10.0.0.9",
+                    "hostname": "laptop",
+                    "instance_id": peer.to_string(),
+                    "last_seen": 1_717_000_000,
+                    "sync_dirs": ["Docs"],
+                }),
+            ),
+            (
+                "peer disconnected",
+                ServerEvent::PeerDisconnected(peer),
+                "PeerDisconnected",
+                serde_json::json!(peer.to_string()),
+            ),
+            (
+                "sync directory added",
+                ServerEvent::SyncDirectoryAdded("sync".into()),
+                "SyncDirectoryAdded",
+                serde_json::json!("sync"),
+            ),
+            (
+                "sync directory removed",
+                ServerEvent::SyncDirectoryRemoved("sync".into()),
+                "SyncDirectoryRemoved",
+                serde_json::json!("sync"),
+            ),
             (
                 "entry sync started",
                 ServerEvent::EntrySyncStarted {
@@ -87,22 +125,28 @@ mod tests {
                     peer,
                 },
                 "EntrySyncStarted",
-                "relative_path",
-                "sync/foo.txt".into(),
+                serde_json::json!({
+                    "dir": "sync",
+                    "relative_path": "sync/foo.txt",
+                    "peer": peer.to_string(),
+                }),
             ),
             (
-                "entry sync peer",
-                ServerEvent::EntrySyncStarted {
+                "entry sync completed",
+                ServerEvent::EntrySyncCompleted {
                     dir: "sync".into(),
                     relative_path: "sync/foo.txt".into(),
                     peer,
                 },
-                "EntrySyncStarted",
-                "peer",
-                peer.to_string().into(),
+                "EntrySyncCompleted",
+                serde_json::json!({
+                    "dir": "sync",
+                    "relative_path": "sync/foo.txt",
+                    "peer": peer.to_string(),
+                }),
             ),
             (
-                "entry sync failed reason",
+                "entry sync failed",
                 ServerEvent::EntrySyncFailed {
                     dir: "sync".into(),
                     relative_path: "sync/foo.txt".into(),
@@ -110,35 +154,50 @@ mod tests {
                     reason: "Hash mismatch".into(),
                 },
                 "EntrySyncFailed",
-                "reason",
-                "Hash mismatch".into(),
+                serde_json::json!({
+                    "dir": "sync",
+                    "relative_path": "sync/foo.txt",
+                    "peer": peer.to_string(),
+                    "reason": "Hash mismatch",
+                }),
             ),
             (
-                "conflict detected path",
+                "conflict detected",
                 ServerEvent::ConflictDetected {
                     dir: "sync".into(),
                     conflict_path: "sync/foo_CONFLICT_1_x_y.txt".into(),
                     original_path: "sync/foo.txt".into(),
                 },
                 "ConflictDetected",
-                "conflict_path",
-                "sync/foo_CONFLICT_1_x_y.txt".into(),
+                serde_json::json!({
+                    "dir": "sync",
+                    "conflict_path": "sync/foo_CONFLICT_1_x_y.txt",
+                    "original_path": "sync/foo.txt",
+                }),
             ),
             (
-                "conflict resolved path",
+                "conflict resolved",
                 ServerEvent::ConflictResolved {
                     dir: "sync".into(),
                     conflict_path: "sync/foo_CONFLICT_1_x_y.txt".into(),
                 },
                 "ConflictResolved",
-                "conflict_path",
-                "sync/foo_CONFLICT_1_x_y.txt".into(),
+                serde_json::json!({
+                    "dir": "sync",
+                    "conflict_path": "sync/foo_CONFLICT_1_x_y.txt",
+                }),
+            ),
+            (
+                "server restart",
+                ServerEvent::ServerRestart,
+                "ServerRestart",
+                serde_json::json!(null),
             ),
         ];
 
-        for (label, event, tag, key, expected) in cases {
+        for (label, event, tag, expected) in cases {
             let json = serde_json::to_value(&event).unwrap();
-            assert_eq!(json[tag][key], expected, "{label}");
+            assert_eq!(json[tag], expected, "{label}: tagged JSON shape drifted");
         }
     }
 }
