@@ -311,8 +311,8 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
 
         if received_entry
             .version
-            .get(&peer_id)
-            .is_some_and(|counter| *counter > MAX_TRUSTED_COUNTER)
+            .values()
+            .any(|counter| *counter > MAX_TRUSTED_COUNTER)
         {
             warn!(
                 peer = %peer_id,
@@ -1340,7 +1340,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_transfer_strips_foreign_axes_from_peer_version_vector() {
+    async fn handle_transfer_merges_full_peer_version_vector_pointwise() {
         let (env, receiver, entry_manager, _send_rx) = setup().await;
         let peer = Uuid::new_v4();
         let third = Uuid::new_v4();
@@ -1348,8 +1348,6 @@ mod tests {
             name: "sync/payload.bin".into(),
             kind: EntryKind::File,
             hash: Some("hash".into()),
-            // Peer reports its own axis AND a claim about `third`'s
-            // counter — only the peer's own axis must be persisted.
             version: HashMap::from([(peer, 3), (third, 99)]),
             deleted: false,
         };
@@ -1371,10 +1369,7 @@ mod tests {
 
         let stored = entry_manager.get_entry(&entry.name).await.unwrap().unwrap();
         assert_eq!(stored.version.get(&peer), Some(&3));
-        assert!(
-            !stored.version.contains_key(&third),
-            "foreign axis must not be persisted from Transfer"
-        );
+        assert_eq!(stored.version.get(&third), Some(&99));
     }
 
     /// An unsolicited Transfer (no matching outstanding

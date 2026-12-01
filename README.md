@@ -14,6 +14,9 @@
 
 **Synche** is an open-source, peer-to-peer file synchronization tool that runs entirely on your local network — like Dropbox or Syncthing, but with no cloud, servers, or accounts.
 
+> [!WARNING]
+> Synche 0.0.x is alpha software and may diverge or lose edits. Use it only with copies of your data — never as the only copy of anything you care about.
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://github.com/matx64/synche/releases/download/v0.0.6-alpha/ss-dark.png" />
   <source media="(prefers-color-scheme: light)" srcset="https://github.com/matx64/synche/releases/download/v0.0.6-alpha/ss-light.png" />

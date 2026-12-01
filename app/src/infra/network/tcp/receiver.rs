@@ -217,8 +217,8 @@ impl TcpReceiver {
 
         entry
             .version
-            .get(&source_id)
-            .is_some_and(|counter| *counter > MAX_TRUSTED_COUNTER)
+            .values()
+            .any(|counter| *counter > MAX_TRUSTED_COUNTER)
             || !self
                 .state
                 .claim_pending_request_for_staging(source_id, &entry.name)
