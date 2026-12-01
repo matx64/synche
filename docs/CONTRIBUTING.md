@@ -22,9 +22,11 @@ Synche is primarily written in Rust with a simple web frontend.
 
 ### Prerequisites
 
-- [Rust and Cargo](https://rustup.rs/) (latest stable version)
+- [Rust and Cargo](https://rustup.rs/) (version 1.88 or later — see `rust-version` in `app/Cargo.toml`)
 - [Git](https://git-scm.com/downloads)
-- [Just](https://github.com/casey/just) and [Watchexec](https://github.com/watchexec/watchexec) (optional, but useful for running project commands)
+- [Just](https://github.com/casey/just) (runs the development recipes and the pre-commit hook)
+- [Watchexec](https://github.com/watchexec/watchexec) (optional, only for `just dev`)
+- [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (optional locally; required for `just deny`, enforced by CI)
 
 Check the [Build Guide](BUILD.md). Optionally, you can use `watchexec + just` tools for iterating during development, by executing `just dev` in your terminal.
 
@@ -35,30 +37,20 @@ Check the [Build Guide](BUILD.md). Optionally, you can use `watchexec + just` to
     git checkout -b feature/my-new-feature
     ```
 2.  Implement your changes.
-3.  Ensure your code is formatted according to the project standards:
+3.  Run the full gate (same as CI):
     ```bash
-    cargo fmt
+    just ci
     ```
-4.  Run clippy to catch common mistakes:
-    ```bash
-    cargo clippy
-    ```
-5.  Run the test suite at any time with:
-    ```bash
-    cargo test -p synche
-    ```
+    The individual recipes are `just fmt` (format), `just lint` (clippy), `just test` (test suite), and `just deny` (dependency advisories/licenses).
 
-> The `pre-commit` git hook (`just setup-hooks`) runs `cargo fmt --check` and
-> `cargo clippy` locally on every commit for fast feedback. The full
-> `cargo fmt` + `cargo clippy` + `cargo test` suite is enforced by CI
-> (`.github/workflows/ci.yml`) on every push/merge to `main`.
+> The `pre-commit` git hook (`just setup-hooks`) runs `just fmt-check lint`
+> locally on every commit for fast feedback. The full `just ci` gate is
+> enforced by CI (`.github/workflows/ci.yml`) on pull requests and pushes to `main`.
 
 ## Pull Request Process
 
 1.  Update the documentation if you are changing functionality.
-2.  Add tests for any new features or bug fixes.
-3.  Ensure all tests pass and there are no linting errors. CI runs the full
-    `cargo fmt` + `cargo clippy` + `cargo test` suite when your change lands on
-    `main`.
+2.  Add a test only when it protects a contract (see `AGENTS.md`).
+3.  Ensure `just ci` passes locally; CI runs the same gate on your pull request.
 4.  Push your branch to your fork and submit a Pull Request to the `main` branch of the `matx64/synche` repository.
 5.  Provide a clear description of the changes and link to any relevant issues.

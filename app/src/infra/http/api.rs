@@ -13,7 +13,7 @@ use axum::{
     response::{Sse, sse::Event},
     routing::{get, post},
 };
-use futures_util::stream::Stream;
+use futures::stream::Stream;
 use serde::{Deserialize, Serialize};
 use std::{convert::Infallible, sync::Arc};
 use tokio::sync::{broadcast, mpsc};

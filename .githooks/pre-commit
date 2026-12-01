@@ -1,12 +1,15 @@
 #!/bin/sh
 set -e
 
+if ! command -v just >/dev/null 2>&1; then
+    echo "This pre-commit hook requires 'just' (https://github.com/casey/just#installation)." >&2
+    echo "Install it, run 'just setup-hooks' again, or skip the hook with 'git commit --no-verify'." >&2
+    exit 1
+fi
+
 echo "Running pre-commit checks..."
 
-echo "→ cargo fmt --check"
-cargo fmt --all -- --check
-
-echo "→ cargo clippy"
-cargo clippy -p synche -- -D warnings
+echo "-> just fmt-check lint"
+just fmt-check lint
 
 echo "All checks passed."

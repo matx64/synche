@@ -9,8 +9,9 @@ This guide provides instructions on how to build, run, and configure **Synche** 
 
 To build Synche from source, you will need:
 
-- [Rust](https://www.rust-lang.org/tools/install) (version 1.80 or later recommended)
+- [Rust](https://www.rust-lang.org/tools/install) (version **1.88** or later — the project MSRV, kept in `rust-version` in `app/Cargo.toml`; `rust-toolchain.toml` tracks stable)
 - [Git](https://git-scm.com/downloads)
+- [Just](https://github.com/casey/just) (optional but recommended — see the development recipes below)
 
 Synche is cross-platform and supports Linux, macOS, and Windows.
 
@@ -25,6 +26,20 @@ cargo build --release
 ```
 
 The compiled binary will be available at `target/release/synche`.
+
+## Development
+
+`just` exposes the common workflow (see `justfile`):
+
+```sh
+just fmt        # cargo fmt --all
+just lint       # cargo clippy --all-targets --locked, -D warnings
+just test       # cargo test -p synche --locked
+just deny       # cargo deny check (advisories, licenses, bans, sources)
+just ci         # all of the above — the same gate CI enforces
+```
+
+Running `cargo deny check` locally requires `cargo-deny` (`cargo binstall -y cargo-deny`, or `cargo install cargo-deny`).
 
 ## Running Synche
 
