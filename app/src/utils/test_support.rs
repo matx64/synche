@@ -8,12 +8,16 @@
 //! [`test_env`] gives each test its own `TempDir`-rooted [`SyncheDirs`], a
 //! seeded `config.toml`, and an `AppState` bound to ephemeral ports (`0`).
 use crate::{
-    application::AppState,
-    domain::{CanonicalPath, Config, ConfigDirectory, PortOverrides},
+    application::{
+        AppState,
+        persistence::interface::{PersistenceInterface, PersistenceResult},
+    },
+    domain::{CanonicalPath, Config, ConfigDirectory, EntryInfo, HttpOverrides, PortOverrides},
     utils::dirs::SyncheDirs,
 };
 use std::sync::Arc;
 use tempfile::TempDir;
+use tokio::sync::Mutex;
 
 pub struct TestEnv {
     /// Holds the temp dir alive for the lifetime of the test. Dropping
@@ -24,6 +28,51 @@ pub struct TestEnv {
     pub dirs: SyncheDirs,
     pub home: CanonicalPath,
     pub state: Arc<AppState>,
+}
+
+/// In-memory [`PersistenceInterface`] shared by HTTP-layer tests so each
+/// module does not re-declare the same mock.
+pub struct MockPersistence {
+    entries: Arc<Mutex<Vec<EntryInfo>>>,
+}
+
+impl MockPersistence {
+    pub fn new() -> Self {
+        Self {
+            entries: Arc::new(Mutex::new(vec![])),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl PersistenceInterface for MockPersistence {
+    async fn insert_or_replace_entry(&self, entry: &EntryInfo) -> PersistenceResult<()> {
+        self.entries.lock().await.push(entry.clone());
+        Ok(())
+    }
+
+    async fn get_entry(&self, name: &str) -> PersistenceResult<Option<EntryInfo>> {
+        Ok(self
+            .entries
+            .lock()
+            .await
+            .iter()
+            .find(|e| &*e.name == name)
+            .cloned())
+    }
+
+    async fn list_all_entries(&self) -> PersistenceResult<Vec<EntryInfo>> {
+        Ok(self.entries.lock().await.clone())
+    }
+
+    async fn delete_entry(&self, name: &str) -> PersistenceResult<()> {
+        self.entries.lock().await.retain(|e| &*e.name != name);
+        Ok(())
+    }
+
+    async fn gc_tombstones(&self, _cutoff_ms: i64) -> PersistenceResult<u64> {
+        Ok(0)
+    }
 }
 
 impl TestEnv {
@@ -61,12 +110,18 @@ pub async fn test_env_with_dirs(dirs: &[&str]) -> TestEnv {
     let seeded = Config {
         home_path: home.clone(),
         ports: PortOverrides::default(),
+        http: HttpOverrides::default(),
         directory: dirs.iter().map(|name| ConfigDirectory::new(name)).collect(),
     };
     let contents = toml::to_string_pretty(&seeded).expect("serialize seeded config");
     std::fs::write(dirs_struct.config_file(), contents).expect("write seeded config");
 
-    let state = AppState::new(dirs_struct.clone(), PortOverrides::ephemeral()).await;
+    let state = AppState::new(
+        dirs_struct.clone(),
+        PortOverrides::ephemeral(),
+        HttpOverrides::default(),
+    )
+    .await;
 
     TestEnv {
         temp,

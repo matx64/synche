@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 
 /// The three network ports the application binds.
 ///
@@ -30,6 +31,26 @@ pub struct PortOverrides {
     pub presence: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport: Option<u16>,
+}
+
+/// Optional HTTP-server overrides.
+///
+/// Used both for the CLI flag (`--http-bind`) and for the optional `[http]`
+/// block in `config.toml`. A `None` field means "not set", so it falls back to
+/// the next precedence level. Resolution order is CLI > config > default —
+/// see `app_state::resolve_http_bind`.
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct HttpOverrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bind: Option<IpAddr>,
+}
+
+impl HttpOverrides {
+    /// True when no HTTP override is set. Used to omit an empty `[http]`
+    /// table when serializing the default `config.toml`.
+    pub fn is_empty(&self) -> bool {
+        self.bind.is_none()
+    }
 }
 
 impl PortOverrides {

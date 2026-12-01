@@ -9,7 +9,7 @@ use crate::{
         persistence::interface::PersistenceInterface,
         watcher::{FileWatcher, interface::FileWatcherInterface},
     },
-    domain::{PortOverrides, ServerEvent},
+    domain::{HttpOverrides, PortOverrides, ServerEvent},
     infra::{
         self,
         network::{mdns::MdnsAdapter, tcp::TcpAdapter},
@@ -69,10 +69,15 @@ impl Synchronizer<NotifyFileWatcher, TcpAdapter, SqliteDb, MdnsAdapter> {
     /// Builds a `Synchronizer` wired with the production adapters and
     /// the supplied `SyncheDirs` (so the binary uses OS dirs and tests
     /// can inject isolated temporary ones). `port_overrides` carries the
-    /// CLI port flags; ports are then resolved against `config.toml` and
-    /// the defaults inside `AppState::new`.
-    pub async fn new_default_with_dirs(dirs: SyncheDirs, port_overrides: PortOverrides) -> Self {
-        let state = AppState::new(dirs, port_overrides).await;
+    /// CLI port flags and `http_overrides` the CLI bind flag; both are
+    /// resolved against `config.toml` and the defaults inside
+    /// `AppState::new`.
+    pub async fn new_default_with_dirs(
+        dirs: SyncheDirs,
+        port_overrides: PortOverrides,
+        http_overrides: HttpOverrides,
+    ) -> Self {
+        let state = AppState::new(dirs, port_overrides, http_overrides).await;
 
         let notify = NotifyFileWatcher::new(state.clone());
         let mdns_adapter = MdnsAdapter::new(state.clone());
@@ -93,10 +98,15 @@ impl Synchronizer<NotifyFileWatcher, TcpAdapter, SqliteDb, MdnsAdapter> {
     pub async fn run_default_with_restart(
         dirs: SyncheDirs,
         port_overrides: PortOverrides,
+        http_overrides: HttpOverrides,
     ) -> io::Result<()> {
         loop {
-            let mut synchronizer =
-                Self::new_default_with_dirs(dirs.clone(), port_overrides.clone()).await;
+            let mut synchronizer = Self::new_default_with_dirs(
+                dirs.clone(),
+                port_overrides.clone(),
+                http_overrides.clone(),
+            )
+            .await;
 
             match synchronizer.run().await {
                 Ok(()) => break,

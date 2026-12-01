@@ -43,13 +43,13 @@ Running `cargo deny check` locally requires `cargo-deny` (`cargo binstall -y car
 
 ## Running Synche
 
-To run the application, execute the binary from the project's root directory:
+To run the application, execute the binary from any directory (the web assets are embedded in it):
 
 ```sh
 ./target/release/synche
 ```
 
-Once running, you can access the web interface at **`http://localhost:42880`** to configure your synchronized directories, home path and monitor connected devices.
+Once running, you can access the web interface at **`http://localhost:42880`** (bound to `127.0.0.1` only; use `--http-bind <ip>` to expose it on the LAN — the API has no authentication, and hostname access like `machine.local` stays blocked, use the machine's IP) to configure your synchronized directories, home path and monitor connected devices.
 
 ## Configuration
 

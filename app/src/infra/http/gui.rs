@@ -1,11 +1,13 @@
-use crate::application::{
-    AppState, EntryManager, PeerManager, persistence::interface::PersistenceInterface,
+use crate::{
+    application::{
+        AppState, EntryManager, PeerManager, persistence::interface::PersistenceInterface,
+    },
+    infra::http::assets::static_handler,
 };
 use axum::{Router, extract::State, http::StatusCode, response::Html, routing::get};
 use minijinja::{Environment, context, value::Serde};
 use serde::Serialize;
 use std::sync::Arc;
-use tower_http::services::ServeDir;
 use uuid::Uuid;
 
 #[derive(Serialize)]
@@ -26,7 +28,7 @@ struct GuiState<P: PersistenceInterface> {
 }
 
 /// GUI routes — renders the index template at `/` and serves static
-/// assets from `gui/static/` under `/static`.
+/// assets embedded in the binary under `/static`.
 pub fn routes<P: PersistenceInterface>(
     state: Arc<AppState>,
     engine: Environment<'static>,
@@ -43,7 +45,7 @@ pub fn routes<P: PersistenceInterface>(
     Router::new()
         .route("/", get(index::<P>))
         .with_state(gui_state)
-        .nest_service("/static", ServeDir::new("./gui/static"))
+        .route("/static/{*path}", get(static_handler))
 }
 
 async fn index<P: PersistenceInterface>(
@@ -108,62 +110,18 @@ fn compact_device_id(id: &impl std::fmt::Display) -> String {
 mod tests {
     use super::*;
     use crate::{
-        application::persistence::interface::PersistenceResult, domain::EntryInfo,
         infra::http::server::init_template_engine,
+        utils::test_support::{MockPersistence, TestEnv},
     };
     use std::{
         collections::HashMap,
         net::{IpAddr, Ipv4Addr},
         time::SystemTime,
     };
-    use tokio::sync::Mutex;
     use uuid::Uuid;
 
-    struct MockPersistence {
-        entries: Arc<Mutex<Vec<EntryInfo>>>,
-    }
-
-    impl MockPersistence {
-        fn new() -> Self {
-            Self {
-                entries: Arc::new(Mutex::new(vec![])),
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl PersistenceInterface for MockPersistence {
-        async fn insert_or_replace_entry(&self, entry: &EntryInfo) -> PersistenceResult<()> {
-            self.entries.lock().await.push(entry.clone());
-            Ok(())
-        }
-
-        async fn get_entry(&self, name: &str) -> PersistenceResult<Option<EntryInfo>> {
-            Ok(self
-                .entries
-                .lock()
-                .await
-                .iter()
-                .find(|e| &*e.name == name)
-                .cloned())
-        }
-
-        async fn list_all_entries(&self) -> PersistenceResult<Vec<EntryInfo>> {
-            Ok(self.entries.lock().await.clone())
-        }
-
-        async fn delete_entry(&self, name: &str) -> PersistenceResult<()> {
-            self.entries.lock().await.retain(|e| &*e.name != name);
-            Ok(())
-        }
-
-        async fn gc_tombstones(&self, _cutoff_ms: i64) -> PersistenceResult<u64> {
-            Ok(0)
-        }
-    }
-
     async fn create_test_components() -> (
-        crate::utils::test_support::TestEnv,
+        TestEnv,
         Arc<AppState>,
         Arc<PeerManager>,
         Arc<EntryManager<MockPersistence>>,

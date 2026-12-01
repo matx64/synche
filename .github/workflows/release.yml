@@ -85,7 +85,6 @@ jobs:
           mkdir -p "$RELEASE_DIR"
 
           cp "target/${{ matrix.target }}/release/${{ matrix.binary_name || 'synche' }}" "$RELEASE_DIR/"
-          cp -r gui "$RELEASE_DIR/"
 
           [ -f LICENSE ] && cp LICENSE "$RELEASE_DIR/"
           [ -f docs/INSTALL.md ] && cp docs/INSTALL.md "$RELEASE_DIR/"

@@ -22,5 +22,10 @@ async fn main() -> tokio::io::Result<()> {
 
     tracing::info!("Synche v{}", env!("CARGO_PKG_VERSION"));
 
-    application::Synchronizer::run_default_with_restart(dirs, args.port_overrides()).await
+    application::Synchronizer::run_default_with_restart(
+        dirs,
+        args.port_overrides(),
+        args.http_overrides(),
+    )
+    .await
 }

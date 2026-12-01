@@ -5,10 +5,7 @@ This guide covers the installation of **Synche** from a prebuilt binary.
 ## 1. Installation
 
 1.  Download the latest release from the [**GitHub Releases page**](https://github.com/matx64/synche/releases/latest).
-2.  Extract the archive to a permanent location (e.g., `~/synche`, `/Applications/synche`, `C:\Tools\Synche`).
-
-> [!IMPORTANT]
-> The `synche` executable requires the `gui/` directory to be present in the same location to serve the web client. Do not move the executable by itself.
+2.  Extract the archive to a permanent location (e.g., `~/synche`, `/Applications/synche`, `C:\Tools\Synche`). The archive contains a single self-contained executable — the web GUI is embedded in the binary.
 
 3.  **(Optional)** To make the executable available system-wide, add it to your `PATH`.
     -   **Linux/macOS**: Create a symbolic link.
@@ -26,13 +23,13 @@ Start the application from your terminal:
 synche
 ```
 
--   The Web GUI is available at **`http://localhost:42880`**.
+-   The Web GUI is available at **`http://localhost:42880`** and is reachable from the local machine only. To expose the GUI on your LAN, start Synche with `--http-bind 0.0.0.0` (or set `[http] bind` in `config.toml`) — the GUI is then reachable via the machine's IP addresses (e.g. `http://192.168.1.10:42880`); accessing it by hostname (e.g. `machine.local`) stays blocked. Note that the web API has no authentication, so only expose it on a trusted network.
 -   Synche home directory is created by default at: `~/Synche` (Unix) or `C:\Users\<User>\Synche` (Windows).
 -   Stop the process with `Ctrl+C`.
 
 ### Firewall
 
-Ensure your firewall allows traffic on the ports: `42880` (HTTP), `42881` (Presence/mDNS), and `42882` (Transport/TCP).
+Peer-to-peer sync requires inbound traffic on `42881` (Presence/mDNS) and `42882` (Transport/TCP). The web GUI (`42880`) binds to `127.0.0.1` only, so it needs no firewall rule unless you expose it with `--http-bind`.
 
 ## 3. Configuration
 

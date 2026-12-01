@@ -72,6 +72,8 @@ synche [OPTIONS]
   --http-port <PORT>       Web GUI / HTTP API port (default 42880)
   --presence-port <PORT>   mDNS presence/discovery port (default 42881)
   --transport-port <PORT>  TCP peer-transport port (default 42882)
+  --http-bind <IP>         IP address the web GUI / HTTP API binds to
+                           (default 127.0.0.1)
   -h, --help               Print usage
   -V, --version            Print the version and exit
 ```
@@ -94,6 +96,24 @@ name = "my-project"
 
 **Precedence:** CLI flag > `config.toml` > built-in default. Each port resolves
 independently, so overriding only `--http-port` leaves the others on their defaults.
+
+### HTTP bind address in `config.toml`
+
+Add an optional `[http]` block to change the address the web GUI binds to
+(same CLI > config > default precedence, via `--http-bind`):
+
+```toml
+home_path = "/home/user/Synche"
+
+[http]
+bind = "0.0.0.0"
+```
+
+The default `127.0.0.1` keeps the GUI and API reachable from the local machine
+only. With an unspecified bind (`0.0.0.0`), the GUI is reachable via the
+machine's local interface addresses; hostnames (`machine.local`, MagicDNS)
+stay rejected. The API has no authentication — a non-loopback bind exposes it
+to the network and is logged as a warning.
 
 ### Running two instances on one host
 
