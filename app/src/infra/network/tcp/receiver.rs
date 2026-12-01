@@ -491,7 +491,6 @@ mod tests {
         assert_eq!(dst, payload);
     }
 
-
     async fn write_transfer_to_stream(stream: &mut TcpStream, entry: &EntryInfo, contents: &[u8]) {
         let entry_json = serde_json::to_vec(entry).unwrap();
         stream

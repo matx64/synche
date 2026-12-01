@@ -114,7 +114,6 @@ mod tests {
                 shutdown_called: Arc::new(Mutex::new(false)),
             }
         }
-
     }
 
     impl PresenceInterface for MockPresenceAdapter {
@@ -146,7 +145,6 @@ mod tests {
         let (sender_tx, sender_rx) = mpsc::channel(10);
         (env, state, peer_manager, sender_tx, sender_rx)
     }
-
 
     #[tokio::test]
     async fn test_handle_ping_sends_handshake_when_not_seen_and_local_id_smaller() {
@@ -297,6 +295,4 @@ mod tests {
             "Peer should be removed after disconnect"
         );
     }
-
-
 }

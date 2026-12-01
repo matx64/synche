@@ -286,7 +286,6 @@ mod tests {
         }
     }
 
-
     /// Git paths must be filtered out before any outbound send — the
     /// transport contract excludes `.git/` entries at every boundary.
     #[tokio::test]
@@ -324,7 +323,6 @@ mod tests {
 
         assert_eq!(h.adapter.sends_count().await, 0);
     }
-
 
     /// Three consecutive `send` failures must evict the peer via
     /// `PeerManager::remove_peer_by_endpoint` — the disconnect contract that

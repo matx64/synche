@@ -2145,7 +2145,6 @@ mod tests {
         assert!(matches!(send_rx.try_recv(), Err(TryRecvError::Empty)));
     }
 
-
     #[tokio::test]
     async fn handle_transfer_drops_entries_outside_configured_sync_dirs() {
         let (env, receiver, entry_manager, mut send_rx) = setup().await;

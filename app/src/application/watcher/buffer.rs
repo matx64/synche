@@ -136,7 +136,6 @@ mod tests {
         })
     }
 
-
     #[tokio::test]
     async fn test_debounce_rapid_fire_same_path() {
         let buffer = Arc::new(WatcherBuffer::default());
@@ -204,7 +203,4 @@ mod tests {
         let result = tokio::time::timeout(DEBOUNCE_DURATION / 10, buffer.next_home_event()).await;
         assert!(result.is_err());
     }
-
-
-
 }

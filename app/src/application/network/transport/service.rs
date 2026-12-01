@@ -136,8 +136,6 @@ mod tests {
         }
     }
 
-
-
     /// Inbound metadata for an unknown entry routes through `EntryManager`
     /// (yielding `KeepOther`) and then out as a `Request` — verifying the
     /// full receiver-to-application-to-sender wiring inside the service.
