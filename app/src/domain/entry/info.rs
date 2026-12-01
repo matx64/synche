@@ -1,4 +1,6 @@
-use crate::domain::{RelativePath, VersionCmp, VersionVector};
+use crate::domain::{
+    MAX_TRUSTED_COUNTER, OWN_AXIS_HEADROOM, RelativePath, VersionCmp, VersionVector,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashSet;
 use uuid::Uuid;
@@ -72,6 +74,12 @@ impl EntryInfo {
     /// Returns `true` only for entries that are valid Transfer payloads.
     pub fn is_live_file(&self) -> bool {
         self.is_file() && !self.is_removed() && self.hash.is_some()
+    }
+
+    pub fn has_poisoned_counter(&self) -> bool {
+        self.version
+            .values()
+            .any(|counter| *counter >= MAX_TRUSTED_COUNTER - OWN_AXIS_HEADROOM)
     }
 
     pub fn get_sync_dir(&self) -> RelativePath {

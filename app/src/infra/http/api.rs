@@ -226,10 +226,14 @@ async fn resolve_conflict<P: PersistenceInterface>(
         }
         Err(err) => {
             error!("Resolve conflict error: {err}");
-            match err.kind() {
-                std::io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
-                std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            if crate::application::state::entry_manager::is_counter_exhausted(&err) {
+                StatusCode::CONFLICT
+            } else {
+                match err.kind() {
+                    std::io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
+                    std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+                    _ => StatusCode::INTERNAL_SERVER_ERROR,
+                }
             }
         }
     }

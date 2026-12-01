@@ -6,13 +6,16 @@ use crate::{
         state::{DEFAULT_TRANSPORT_PORT, entry_manager::CommitOutcome},
     },
     domain::{
-        EntryInfo, MAX_TRUSTED_COUNTER, MutexChannel, Peer, RelativePath, ServerEvent,
-        TransportChannelData, TransportData, TransportEvent, VersionCmp,
+        EntryInfo, MutexChannel, Peer, RelativePath, ServerEvent, TransportChannelData,
+        TransportData, TransportEvent, VersionCmp,
     },
     utils::fs::is_git_path,
 };
 use futures::TryFutureExt;
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 use tokio::{fs, io, sync::mpsc::Sender};
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -149,16 +152,23 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
 
         if is_syn {
             // Can't use send_tx because Response must be sent strictly BEFORE syncing
-            let data = self.entry_manager.get_handshake_data().await?;
-            self.try_send(
-                || {
-                    self.adapter
-                        .send(peer.endpoint(), TransportData::HandshakeAck(data.clone()))
-                        .map_err(|e| e.into())
-                },
-                peer.endpoint(),
-            )
-            .await;
+            match self.entry_manager.get_handshake_data().await {
+                Ok(data) => {
+                    self.try_send(
+                        || {
+                            self.adapter
+                                .send(peer.endpoint(), TransportData::HandshakeAck(data.clone()))
+                                .map_err(|e| e.into())
+                        },
+                        peer.endpoint(),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    warn!(peer = ?peer.id, "skipping handshake after error: {err}");
+                    return Ok(());
+                }
+            }
         }
 
         info!(peer = ?peer.id, "syncing peer");
@@ -169,9 +179,10 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
             .await?;
 
         for entry in entries_to_request {
-            if entry.is_removed() {
+            let name = entry.name.clone();
+            let result = if entry.is_removed() {
                 self.apply_peer_tombstone(event.metadata.source_id, entry)
-                    .await?;
+                    .await
             } else if entry.is_file() {
                 // Register the outstanding request BEFORE
                 // enqueuing it on the wire so the matching Transfer is
@@ -183,10 +194,17 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
                 self.send_tx
                     .send(TransportChannelData::Request((peer.endpoint(), entry)))
                     .await
-                    .map_err(io::Error::other)?;
+                    .map_err(io::Error::other)
             } else {
                 self.create_received_dir(event.metadata.source_id, entry)
-                    .await?;
+                    .await
+            };
+            if let Err(err) = result {
+                warn!(
+                    peer = ?event.metadata.source_id,
+                    entry = %name,
+                    "skipping handshake entry after error: {err}"
+                );
             }
         }
         Ok(())
@@ -203,40 +221,87 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
             return Ok(());
         }
 
-        if peer_entry.is_removed() {
-            return self
-                .apply_peer_tombstone(event.metadata.source_id, peer_entry)
-                .await;
+        let source_id = event.metadata.source_id;
+        let source_ip = event.metadata.source_ip;
+        let entry_name = peer_entry.name.clone();
+        let result = if peer_entry.is_removed() {
+            self.apply_peer_tombstone(source_id, peer_entry).await
+        } else {
+            self.reconcile_live_metadata(source_id, source_ip, peer_entry)
+                .await
+        };
+        if let Err(err) = result {
+            warn!(
+                peer = %source_id,
+                entry = %entry_name,
+                "skipping peer metadata after error: {err}"
+            );
         }
+        Ok(())
+    }
 
-        match self
-            .entry_manager
-            .handle_metadata(event.metadata.source_id, &peer_entry)
-            .await?
-        {
+    async fn reconcile_live_metadata(
+        &self,
+        source_id: Uuid,
+        source_ip: IpAddr,
+        peer_entry: EntryInfo,
+    ) -> io::Result<()> {
+        let entry_name = peer_entry.name.clone();
+        let (cmp, stored) = self
+            .with_inflight_lock(&entry_name, || async {
+                let cmp = self
+                    .entry_manager
+                    .handle_metadata(source_id, &peer_entry)
+                    .await?;
+                let stored = if matches!(cmp, VersionCmp::KeepSelf) {
+                    self.entry_manager.get_entry(&peer_entry.name).await?
+                } else {
+                    None
+                };
+                Ok::<_, io::Error>((cmp, stored))
+            })
+            .await?;
+
+        match cmp {
             VersionCmp::KeepOther => {
                 if peer_entry.is_file() {
                     // Register the outstanding request so
                     // the matching Transfer is recognized as solicited
                     // before any bytes hit disk.
                     self.state
-                        .register_pending_request(event.metadata.source_id, peer_entry.name.clone())
+                        .register_pending_request(source_id, peer_entry.name.clone())
                         .await;
-                    self.broadcast_sync_started(event.metadata.source_id, &peer_entry);
+                    self.broadcast_sync_started(source_id, &peer_entry);
                     let endpoint = self
                         .peer_manager
-                        .endpoint_for_peer(event.metadata.source_id, event.metadata.source_ip)
+                        .endpoint_for_peer(source_id, source_ip)
                         .await;
                     self.send_tx
                         .send(TransportChannelData::Request((endpoint, peer_entry)))
                         .await
                         .map_err(io::Error::other)
                 } else {
-                    self.create_received_dir(event.metadata.source_id, peer_entry)
-                        .await
+                    self.create_received_dir(source_id, peer_entry).await
                 }
             }
-
+            VersionCmp::KeepSelf => {
+                let dominates = stored.as_ref().is_some_and(|local| {
+                    !local.is_removed()
+                        && local.version.iter().all(|(axis, counter)| {
+                            *counter >= peer_entry.version.get(axis).copied().unwrap_or(0)
+                        })
+                        && peer_entry.version.iter().all(|(axis, counter)| {
+                            local.version.get(axis).copied().unwrap_or(0) >= *counter
+                        })
+                });
+                if dominates && let Some(local) = stored {
+                    self.send_tx
+                        .send(TransportChannelData::Metadata(local))
+                        .await
+                        .map_err(io::Error::other)?;
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -254,7 +319,19 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
             return Ok(());
         }
 
-        match self.entry_manager.get_entry(&requested_entry.name).await? {
+        let local_entry = match self.entry_manager.get_entry(&requested_entry.name).await {
+            Ok(entry) => entry,
+            Err(err) => {
+                warn!(
+                    peer = %event.metadata.source_id,
+                    entry = %requested_entry.name,
+                    "skipping peer request after error: {err}"
+                );
+                return Ok(());
+            }
+        };
+
+        match local_entry {
             Some(local_entry)
                 if local_entry.is_file()
                     && matches!(local_entry.compare(&requested_entry), VersionCmp::Equal) =>
@@ -309,11 +386,7 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
             return Ok(());
         }
 
-        if received_entry
-            .version
-            .get(&peer_id)
-            .is_some_and(|counter| *counter > MAX_TRUSTED_COUNTER)
-        {
+        if received_entry.has_poisoned_counter() {
             warn!(
                 peer = %peer_id,
                 entry = %received_entry.name,
@@ -444,12 +517,27 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
     }
 
     async fn create_received_dir(&self, peer_id: Uuid, dir: EntryInfo) -> io::Result<()> {
-        let Some(dir) = self.entry_manager.insert_peer_entry(peer_id, dir).await? else {
+        let name = dir.name.clone();
+        self.state.mark_remote_write(&name).await;
+        let result = async {
+            let copy = self.entry_manager.create_received_dir_entry(&dir).await?;
+            let inserted = self.entry_manager.insert_peer_entry(peer_id, dir).await?;
+            Ok::<(Option<EntryInfo>, Option<EntryInfo>), io::Error>((copy, inserted))
+        }
+        .await;
+        self.state.clear_remote_write(&name).await;
+
+        let (copy, inserted) = result?;
+        if let Some(copy) = copy {
+            self.send_tx
+                .send(TransportChannelData::Metadata(copy))
+                .await
+                .map_err(io::Error::other)?;
+        }
+
+        let Some(dir) = inserted else {
             return Ok(());
         };
-
-        let path = dir.name.to_canonical(self.state.home_path());
-        fs::create_dir_all(path).await?;
 
         self.send_tx
             .send(TransportChannelData::Metadata(dir))
@@ -483,7 +571,20 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
                     self.entry_manager.handle_metadata(peer_id, &entry).await?,
                     VersionCmp::KeepOther
                 ) {
-                    return Ok::<Vec<EntryInfo>, io::Error>(Vec::new());
+                    let local_id = self.state.local_id();
+                    let claimed = entry.version.get(&local_id).copied().unwrap_or(0);
+                    let revived = match self.entry_manager.get_entry(&entry.name).await? {
+                        Some(local)
+                            if !local.is_removed()
+                                && !entry.has_poisoned_counter()
+                                && local.version.get(&local_id).copied().unwrap_or(0)
+                                    >= claimed =>
+                        {
+                            vec![local]
+                        }
+                        _ => Vec::new(),
+                    };
+                    return Ok::<Vec<EntryInfo>, io::Error>(revived);
                 }
 
                 let Some(entry) = self
@@ -533,8 +634,9 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
 
         for entry in applied {
             // A peer's tombstone for a conflict copy resolves it on this
-            // device — drop it from the Conflicts list live.
-            if entry.name.is_conflict_file() {
+            // device — drop it from the Conflicts list live. Revived live
+            // entries skip this; their file stays.
+            if entry.is_removed() && entry.name.is_conflict_file() {
                 self.state.broadcast_conflict_resolved(&entry.name);
             }
             self.send_tx
@@ -600,7 +702,9 @@ mod tests {
     use crate::{
         application::network::transport::test_support::RecordingTransport,
         application::persistence::interface::PersistenceResult,
-        domain::{EntryKind, HandshakeData, StagedTransfer, TransportMetadata},
+        domain::{
+            EntryKind, HandshakeData, MAX_TRUSTED_COUNTER, StagedTransfer, TransportMetadata,
+        },
         infra::persistence::sqlite::SqliteDb,
     };
     use std::{
@@ -915,6 +1019,75 @@ mod tests {
             TransportChannelData::Metadata(entry) => {
                 assert_eq!(entry.name, name);
                 assert!(entry.is_removed());
+            }
+            _ => panic!("unexpected outbound message"),
+        }
+        assert!(matches!(send_rx.try_recv(), Err(TryRecvError::Empty)));
+
+        let reset_name: RelativePath = "sync/reset-claim.txt".into();
+        let reset_file = env.home_path().join(&*reset_name);
+        tokio::fs::write(&reset_file, b"live bytes").await.unwrap();
+        entry_manager
+            .insert_entry(EntryInfo {
+                name: reset_name.clone(),
+                kind: EntryKind::File,
+                hash: Some("live".to_string()),
+                version: HashMap::from([(local_id, 3)]),
+                deleted: false,
+            })
+            .await
+            .unwrap();
+
+        let mut reset_claim = EntryInfo {
+            name: reset_name.clone(),
+            kind: EntryKind::File,
+            hash: None,
+            version: HashMap::from([(local_id, 5)]),
+            deleted: false,
+        };
+        reset_claim.mark_removed();
+
+        let reset_evt = TransportEvent {
+            payload: TransportData::HandshakeAck(HandshakeData {
+                hostname: "remote".to_string(),
+                instance_id: Uuid::new_v4(),
+                transport_port: Some(52882),
+                sync_dirs: Vec::new(),
+                entries: HashMap::from([(reset_name.clone(), reset_claim)]),
+            }),
+            metadata: TransportMetadata {
+                source_id: peer,
+                source_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            },
+            staging: None,
+        };
+        receiver.handle_handshake(reset_evt).await.unwrap();
+
+        assert_eq!(
+            tokio::fs::read(&reset_file).await.unwrap(),
+            b"live bytes",
+            "a reset tombstone claim must not delete our live file"
+        );
+        let revived = entry_manager
+            .get_entry(&reset_name)
+            .await
+            .unwrap()
+            .expect("the live row must survive the reset claim");
+        assert!(!revived.is_removed());
+        assert_eq!(
+            revived.version.get(&local_id),
+            Some(&6),
+            "our axis must rise above the claim"
+        );
+
+        match send_rx
+            .try_recv()
+            .expect("the revived live row must be broadcast")
+        {
+            TransportChannelData::Metadata(entry) => {
+                assert_eq!(entry.name, reset_name);
+                assert!(!entry.is_removed());
+                assert_eq!(entry.version.get(&local_id), Some(&6));
             }
             _ => panic!("unexpected outbound message"),
         }
@@ -1339,49 +1512,6 @@ mod tests {
         assert!(matches!(send_rx.try_recv(), Err(TryRecvError::Empty)));
     }
 
-    #[tokio::test]
-    async fn handle_transfer_strips_foreign_axes_from_peer_version_vector() {
-        let (env, receiver, entry_manager, _send_rx) = setup().await;
-        let peer = Uuid::new_v4();
-        let third = Uuid::new_v4();
-        let entry = EntryInfo {
-            name: "sync/payload.bin".into(),
-            kind: EntryKind::File,
-            hash: Some("hash".into()),
-            // Peer reports its own axis AND a claim about `third`'s
-            // counter — only the peer's own axis must be persisted.
-            version: HashMap::from([(peer, 3), (third, 99)]),
-            deleted: false,
-        };
-
-        env.state
-            .register_pending_request(peer, entry.name.clone())
-            .await;
-        let staging = make_staged_transfer(&env, b"payload").await;
-
-        let evt = TransportEvent {
-            payload: TransportData::Transfer(entry.clone()),
-            metadata: TransportMetadata {
-                source_id: peer,
-                source_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            },
-            staging: Some(staging),
-        };
-        receiver.handle_transfer(evt).await.unwrap();
-
-        let stored = entry_manager.get_entry(&entry.name).await.unwrap().unwrap();
-        assert_eq!(stored.version.get(&peer), Some(&3));
-        assert!(
-            !stored.version.contains_key(&third),
-            "foreign axis must not be persisted from Transfer"
-        );
-    }
-
-    /// An unsolicited Transfer (no matching outstanding
-    /// Request) must be dropped at the application layer before any
-    /// DB write — even if the bytes already made it to staging. The
-    /// poisoned-counter rejection path lives at the TCP layer (see
-    /// `tcp::receiver`); here we cover the orthogonal app-layer guard.
     #[tokio::test]
     async fn handle_transfer_drops_unsolicited_transfer() {
         let (env, receiver, entry_manager, mut send_rx) = setup().await;
@@ -1953,6 +2083,65 @@ mod tests {
             tokio::fs::read(&home_file).await.unwrap(),
             b"newer local live bytes"
         );
+        let TransportChannelData::Metadata(revived) = send_rx
+            .try_recv()
+            .expect("the beating live row must be broadcast")
+        else {
+            panic!("expected a Metadata broadcast for the live row");
+        };
+        assert_eq!(revived.name, name);
+        assert_eq!(revived.hash.as_deref(), Some("newer-local-live"));
+        assert!(!revived.is_removed());
+        assert!(matches!(send_rx.try_recv(), Err(TryRecvError::Empty)));
+
+        let poison_name: RelativePath = "sync/poisoned-claim.txt".into();
+        let poison_file = env.home_path().join(&*poison_name);
+        tokio::fs::write(&poison_file, b"live bytes").await.unwrap();
+        entry_manager
+            .insert_entry(EntryInfo {
+                name: poison_name.clone(),
+                kind: EntryKind::File,
+                hash: Some("live".to_string()),
+                version: HashMap::from([(local_id, 3)]),
+                deleted: false,
+            })
+            .await
+            .unwrap();
+
+        let mut poisoned = EntryInfo {
+            name: poison_name.clone(),
+            kind: EntryKind::File,
+            hash: None,
+            version: HashMap::from([(
+                local_id,
+                crate::domain::MAX_TRUSTED_COUNTER - crate::domain::OWN_AXIS_HEADROOM,
+            )]),
+            deleted: false,
+        };
+        poisoned.mark_removed();
+
+        let poison_evt = TransportEvent {
+            payload: TransportData::Metadata(poisoned),
+            metadata: TransportMetadata {
+                source_id: peer,
+                source_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            },
+            staging: None,
+        };
+        receiver.handle_metadata(poison_evt).await.unwrap();
+
+        assert_eq!(
+            tokio::fs::read(&poison_file).await.unwrap(),
+            b"live bytes",
+            "a poisoned tombstone must not delete our live file"
+        );
+        let kept = entry_manager
+            .get_entry(&poison_name)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!kept.is_removed());
+        assert_eq!(kept.version.get(&local_id), Some(&3));
         assert!(matches!(send_rx.try_recv(), Err(TryRecvError::Empty)));
     }
 

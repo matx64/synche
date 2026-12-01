@@ -160,10 +160,13 @@ impl<T: FileWatcherInterface, P: PersistenceInterface> FileWatcher<T, P> {
     async fn handle_create_file(&self, path: WatcherEventPath) -> io::Result<()> {
         let disk_hash = Some(compute_hash(&path.canonical).await?);
 
-        let file = self
+        let Some(file) = self
             .entry_manager
             .entry_created(&path.relative, EntryKind::File, disk_hash)
-            .await?;
+            .await?
+        else {
+            return Ok(());
+        };
 
         self.send_metadata(file).await;
 
@@ -183,10 +186,13 @@ impl<T: FileWatcherInterface, P: PersistenceInterface> FileWatcher<T, P> {
         let dir_entries = self.entry_manager.build_dir(path.canonical).await?;
 
         for (relative, info) in dir_entries {
-            let entry = self
+            let Some(entry) = self
                 .entry_manager
                 .entry_created(&relative, info.kind.clone(), info.hash.clone())
-                .await?;
+                .await?
+            else {
+                continue;
+            };
             self.send_metadata(entry).await;
         }
         Ok(())
@@ -196,7 +202,9 @@ impl<T: FileWatcherInterface, P: PersistenceInterface> FileWatcher<T, P> {
         let disk_hash = Some(compute_hash(&path.canonical).await?);
 
         if file.hash != disk_hash {
-            let file = self.entry_manager.entry_modified(file, disk_hash).await?;
+            let Some(file) = self.entry_manager.entry_modified(file, disk_hash).await? else {
+                return Ok(());
+            };
             self.send_metadata(file).await;
 
             if path.relative.ends_with(".gitignore") {

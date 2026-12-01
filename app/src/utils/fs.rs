@@ -69,7 +69,7 @@ pub async fn compute_hash(path: &CanonicalPath) -> io::Result<String> {
 async fn hash_file_contents(path: &CanonicalPath) -> io::Result<String> {
     let mut file = File::open(path).await?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 65536];
+    let mut buffer = vec![0u8; 65536];
 
     loop {
         let bytes_read = file.read(&mut buffer).await?;
