@@ -4,7 +4,7 @@ use crate::{
         persistence::interface::PersistenceInterface,
     },
     domain::{EntryInfo, MutexChannel, TransportChannelData, TransportData},
-    utils::fs::is_git_path,
+    utils::fs::is_excluded_from_sync,
 };
 use futures::TryFutureExt;
 use std::{net::SocketAddr, sync::Arc};
@@ -130,7 +130,7 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportSender<T, P> {
 
     #[tracing::instrument(skip_all, fields(entry = %entry.name))]
     async fn send_metadata(&self, entry: EntryInfo) -> io::Result<()> {
-        if is_git_path(&entry.name) {
+        if is_excluded_from_sync(&entry.name) {
             return Ok(());
         }
 
@@ -150,7 +150,7 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportSender<T, P> {
 
     #[tracing::instrument(skip_all, fields(target = %target, entry = %entry.name))]
     async fn send_request(&self, target: SocketAddr, entry: EntryInfo) -> io::Result<()> {
-        if is_git_path(&entry.name) {
+        if is_excluded_from_sync(&entry.name) {
             return Ok(());
         }
 
@@ -168,7 +168,7 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportSender<T, P> {
 
     async fn send_files(&self) -> io::Result<()> {
         while let Some((target, entry)) = self.transfer_chan.recv().await {
-            if is_git_path(&entry.name) {
+            if is_excluded_from_sync(&entry.name) {
                 continue;
             }
 

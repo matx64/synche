@@ -109,6 +109,12 @@ pub struct AppState {
     /// A plain `HashSet` is sufficient because the per-entry inflight
     /// lock already serializes same-path remote writes.
     remote_writes: Mutex<HashSet<RelativePath>>,
+
+    /// Sync roots whose marker file went missing while their adoption
+    /// flag is still set (unmounted or replaced folder). Startup leaves
+    /// their rows unreconciled and runtime disk writes under them are
+    /// refused until the user removes and re-adds the folder.
+    unreconciled_dirs: RwLock<HashSet<RelativePath>>,
 }
 
 impl AppState {
@@ -155,6 +161,7 @@ impl AppState {
             path_mutations: RwLock::new(()),
             inflight_transfers: Mutex::new(HashMap::new()),
             remote_writes: Mutex::new(HashSet::new()),
+            unreconciled_dirs: RwLock::new(HashSet::new()),
         })
     }
 
@@ -293,6 +300,18 @@ impl AppState {
     /// Transfer commit, or after the file removal for a tombstone).
     pub async fn clear_remote_write(&self, name: &RelativePath) {
         self.remote_writes.lock().await.remove(name);
+    }
+
+    pub async fn mark_dir_unreconciled(&self, name: &RelativePath) {
+        self.unreconciled_dirs.write().await.insert(name.clone());
+    }
+
+    pub async fn clear_unreconciled_dir(&self, name: &RelativePath) {
+        self.unreconciled_dirs.write().await.remove(name);
+    }
+
+    pub async fn is_dir_unreconciled(&self, name: &RelativePath) -> bool {
+        self.unreconciled_dirs.read().await.contains(name)
     }
 
     /// Returns `true` while the synchronizer is mid-write on `name`, or

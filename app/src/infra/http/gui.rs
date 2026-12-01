@@ -157,6 +157,18 @@ mod tests {
             Ok(())
         }
 
+        async fn set_sync_dir_marker(&self, _name: &str) -> PersistenceResult<()> {
+            Ok(())
+        }
+
+        async fn clear_sync_dir_marker(&self, _name: &str) -> PersistenceResult<()> {
+            Ok(())
+        }
+
+        async fn list_sync_dir_markers(&self) -> PersistenceResult<Vec<String>> {
+            Ok(Vec::new())
+        }
+
         async fn gc_tombstones(&self, _cutoff_ms: i64) -> PersistenceResult<u64> {
             Ok(0)
         }

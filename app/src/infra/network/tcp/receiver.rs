@@ -11,7 +11,7 @@ use crate::{
         },
         kind::TcpStreamKind,
     },
-    utils::fs::is_git_path,
+    utils::fs::is_excluded_from_sync,
 };
 use sha2::{Digest, Sha256};
 use std::{env, path::PathBuf, sync::Arc};
@@ -207,7 +207,9 @@ impl TcpReceiver {
         entry: &EntryInfo,
         source_id: Uuid,
     ) -> bool {
-        if is_git_path(&entry.name) || !self.state.contains_sync_dir(&entry.get_sync_dir()).await {
+        if is_excluded_from_sync(&entry.name)
+            || !self.state.contains_sync_dir(&entry.get_sync_dir()).await
+        {
             return true;
         }
 

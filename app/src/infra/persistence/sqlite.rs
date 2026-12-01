@@ -49,6 +49,9 @@ impl SqliteDb {
         Self::migrate_deleted_column(&pool).await?;
         Self::migrate_tombstoned_at_column(&pool).await?;
 
+        pool.execute("CREATE TABLE IF NOT EXISTS sync_dir_markers (name TEXT PRIMARY KEY)")
+            .await?;
+
         Ok(Self { pool })
     }
 
@@ -204,6 +207,29 @@ impl PersistenceInterface for SqliteDb {
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected())
+    }
+
+    async fn set_sync_dir_marker(&self, name: &str) -> PersistenceResult<()> {
+        sqlx::query("INSERT OR IGNORE INTO sync_dir_markers (name) VALUES (?)")
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn clear_sync_dir_marker(&self, name: &str) -> PersistenceResult<()> {
+        sqlx::query("DELETE FROM sync_dir_markers WHERE name = ?")
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn list_sync_dir_markers(&self) -> PersistenceResult<Vec<String>> {
+        let rows: Vec<(String,)> = sqlx::query_as("SELECT name FROM sync_dir_markers")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows.into_iter().map(|(name,)| name).collect())
     }
 }
 

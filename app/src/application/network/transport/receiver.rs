@@ -9,7 +9,7 @@ use crate::{
         EntryInfo, MutexChannel, Peer, RelativePath, ServerEvent, TransportChannelData,
         TransportData, TransportEvent, VersionCmp,
     },
-    utils::fs::is_git_path,
+    utils::fs::is_excluded_from_sync,
 };
 use futures::TryFutureExt;
 use std::{net::SocketAddr, sync::Arc};
@@ -199,7 +199,9 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
             _ => unreachable!(),
         };
 
-        if is_git_path(&peer_entry.name) || !self.is_in_configured_sync_dir(&peer_entry).await {
+        if is_excluded_from_sync(&peer_entry.name)
+            || !self.is_in_configured_sync_dir(&peer_entry).await
+        {
             return Ok(());
         }
 
@@ -248,7 +250,7 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
             _ => unreachable!(),
         };
 
-        if is_git_path(&requested_entry.name)
+        if is_excluded_from_sync(&requested_entry.name)
             || !self.is_in_configured_sync_dir(&requested_entry).await
         {
             return Ok(());
@@ -289,9 +291,22 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
         // Same scope guards the TCP layer already enforced — defense in
         // depth at the application boundary. Dropping `staging` here
         // cleans up the tmp dir via its RAII guard.
-        if is_git_path(&received_entry.name)
+        if is_excluded_from_sync(&received_entry.name)
             || !self.is_in_configured_sync_dir(&received_entry).await
         {
+            return Ok(());
+        }
+
+        if self
+            .state
+            .is_dir_unreconciled(&received_entry.get_sync_dir())
+            .await
+        {
+            warn!(
+                peer = %peer_id,
+                entry = %received_entry.name,
+                "refusing Transfer under paused sync folder"
+            );
             return Ok(());
         }
 
@@ -440,6 +455,15 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
     }
 
     async fn create_received_dir(&self, peer_id: Uuid, dir: EntryInfo) -> io::Result<()> {
+        if self.state.is_dir_unreconciled(&dir.get_sync_dir()).await {
+            warn!(
+                peer = %peer_id,
+                entry = %dir.name,
+                "refusing directory create under paused sync folder"
+            );
+            return Ok(());
+        }
+
         let path = dir.name.to_canonical(self.state.home_path());
         fs::create_dir_all(&path).await?;
 
@@ -454,6 +478,15 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
     }
 
     async fn apply_peer_tombstone(&self, peer_id: Uuid, entry: EntryInfo) -> io::Result<()> {
+        if self.state.is_dir_unreconciled(&entry.get_sync_dir()).await {
+            warn!(
+                peer = %peer_id,
+                entry = %entry.name,
+                "refusing tombstone under paused sync folder"
+            );
+            return Ok(());
+        }
+
         let is_dir = !entry.is_file();
         if is_dir {
             let _path_gate = self.state.acquire_path_mutation_exclusive().await;
@@ -838,6 +871,18 @@ mod tests {
         async fn delete_entry(&self, name: &str) -> PersistenceResult<()> {
             self.inner.entries.lock().await.remove(name);
             Ok(())
+        }
+
+        async fn set_sync_dir_marker(&self, _name: &str) -> PersistenceResult<()> {
+            Ok(())
+        }
+
+        async fn clear_sync_dir_marker(&self, _name: &str) -> PersistenceResult<()> {
+            Ok(())
+        }
+
+        async fn list_sync_dir_markers(&self) -> PersistenceResult<Vec<String>> {
+            Ok(Vec::new())
         }
 
         async fn gc_tombstones(&self, _cutoff_ms: i64) -> PersistenceResult<u64> {

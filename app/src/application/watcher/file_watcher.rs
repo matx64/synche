@@ -69,6 +69,14 @@ impl<T: FileWatcherInterface, P: PersistenceInterface> FileWatcher<T, P> {
                 continue;
             }
 
+            if self
+                .state
+                .is_dir_unreconciled(&path.relative.sync_dir())
+                .await
+            {
+                continue;
+            }
+
             if !self
                 .entry_manager
                 .is_ignored(&path.canonical, &path.relative)

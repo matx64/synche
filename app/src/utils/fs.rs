@@ -69,7 +69,7 @@ pub async fn compute_hash(path: &CanonicalPath) -> io::Result<String> {
 async fn hash_file_contents(path: &CanonicalPath) -> io::Result<String> {
     let mut file = File::open(path).await?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0u8; 65536];
+    let mut buffer = vec![0u8; 65536];
 
     loop {
         let bytes_read = file.read(&mut buffer).await?;
@@ -107,6 +107,20 @@ pub fn is_git_path(path: &str) -> bool {
     path.split('/').any(|seg| seg == ".git")
 }
 
+/// Name of the marker file every adopted sync root carries.
+pub const SYNC_MARKER_NAME: &str = ".synche-folder";
+
+/// Returns true if any component of `path` equals `.synche-folder`.
+pub fn is_synche_marker_path(path: &str) -> bool {
+    path.split('/').any(|seg| seg == SYNC_MARKER_NAME)
+}
+
+/// Returns true if `path` must never enter or leave sync: `.git`
+/// directories and Synche's own `.synche-folder` root markers.
+pub fn is_excluded_from_sync(path: &str) -> bool {
+    is_git_path(path) || is_synche_marker_path(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,6 +147,18 @@ mod tests {
     #[test]
     fn is_git_path_empty() {
         assert!(!is_git_path(""));
+    }
+
+    #[test]
+    fn is_excluded_from_sync_matches_git_and_marker_components() {
+        assert!(is_excluded_from_sync(".git/config"));
+        assert!(is_excluded_from_sync("repo/.git"));
+        assert!(is_excluded_from_sync(".synche-folder"));
+        assert!(is_excluded_from_sync("sync/.synche-folder"));
+        assert!(is_excluded_from_sync("a/b/.synche-folder/notes.txt"));
+        assert!(!is_excluded_from_sync("sync/.synche-folders/notes.txt"));
+        assert!(!is_excluded_from_sync("sync/notes.txt"));
+        assert!(!is_excluded_from_sync(""));
     }
 
     /// SHA-256 of `b"hello world"`, the canonical known-answer vector.

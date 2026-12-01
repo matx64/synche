@@ -28,6 +28,13 @@ pub trait PersistenceInterface: Send + Sync + 'static {
     /// `cutoff_ms` (Unix millis), returning the number of rows removed.
     /// Live entries and tombstones with no timestamp are never touched.
     async fn gc_tombstones(&self, cutoff_ms: i64) -> PersistenceResult<u64>;
+    /// Records that the sync root `name` has been adopted (its
+    /// `.synche-folder` marker was observed or written).
+    async fn set_sync_dir_marker(&self, name: &str) -> PersistenceResult<()>;
+    /// Removes the adoption record for sync root `name`.
+    async fn clear_sync_dir_marker(&self, name: &str) -> PersistenceResult<()>;
+    /// Lists every adopted sync root name.
+    async fn list_sync_dir_markers(&self) -> PersistenceResult<Vec<String>>;
 }
 
 /// Result alias for fallible persistence calls.

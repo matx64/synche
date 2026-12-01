@@ -5,7 +5,7 @@ use crate::{
         CanonicalPath, EntryInfo, EntryKind, HandshakeData, MAX_TRUSTED_COUNTER, Peer,
         RelativePath, StagedTransfer, SyncDirectory, VersionCmp, VersionVector,
     },
-    utils::fs::{compute_hash, is_ds_store, is_git_path},
+    utils::fs::{SYNC_MARKER_NAME, compute_hash, is_ds_store, is_excluded_from_sync},
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -18,7 +18,7 @@ use tokio::{
     fs::{self},
     io,
 };
-use tracing::{trace, warn};
+use tracing::{error, trace, warn};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -93,39 +93,45 @@ impl<P: PersistenceInterface> EntryManager<P> {
     pub async fn init(&self) -> io::Result<()> {
         let mut filesystem_entries = HashMap::new();
         let mut unreconciled = Vec::new();
-
-        let roots_with_live_rows: HashSet<RelativePath> = self
-            .db
-            .list_all_entries()
-            .await?
-            .into_iter()
-            .filter(|entry| !entry.is_removed())
-            .map(|entry| entry.get_sync_dir())
-            .collect();
+        let markers: HashSet<String> = self.db.list_sync_dir_markers().await?.into_iter().collect();
 
         for dir in self.state.sync_dirs.read().await.values() {
             let path = dir.name.to_canonical(self.state.home_path());
+            let marker_abs = path.join(SYNC_MARKER_NAME);
+            let marker_present = tokio::fs::symlink_metadata(&marker_abs).await.is_ok();
+            let adopted = markers.contains(&dir.name.to_string());
 
-            if !path.exists() {
-                warn!(
-                    dir = %dir.name,
-                    "sync dir missing at startup; skipping metadata reconciliation for its rows"
-                );
-                unreconciled.push(dir.name.clone());
-                continue;
+            match (marker_present, adopted) {
+                (true, false) => {
+                    self.db.set_sync_dir_marker(&dir.name).await?;
+                }
+                (false, false) => {
+                    if path.exists() {
+                        tokio::fs::write(&marker_abs, SYNC_MARKER_NAME.as_bytes()).await?;
+                        self.db.set_sync_dir_marker(&dir.name).await?;
+                    } else {
+                        warn!(
+                            dir = %dir.name,
+                            "sync dir missing at startup; skipping metadata reconciliation for its rows"
+                        );
+                        unreconciled.push(dir.name.clone());
+                        continue;
+                    }
+                }
+                (false, true) => {
+                    error!(
+                        dir = %dir.name,
+                        "sync root is missing its marker file; pausing the folder. Remove and re-add it in the GUI to re-adopt it"
+                    );
+                    unreconciled.push(dir.name.clone());
+                    self.state.mark_dir_unreconciled(&dir.name).await;
+                    continue;
+                }
+                (true, true) => {}
             }
 
             let (entries, failed_dirs) = self.build_dir(path).await?;
             unreconciled.extend(failed_dirs);
-
-            if entries.len() <= 1 && roots_with_live_rows.contains(&dir.name) {
-                warn!(
-                    dir = %dir.name,
-                    "sync dir scan came back empty but live rows exist; skipping metadata reconciliation for its rows"
-                );
-                unreconciled.push(dir.name.clone());
-            }
-
             filesystem_entries.extend(entries);
         }
 
@@ -188,7 +194,7 @@ impl<P: PersistenceInterface> EntryManager<P> {
             let canonical = CanonicalPath::new(entry.path())?;
             let relative = RelativePath::new(&canonical, self.state.home_path())?;
 
-            if is_git_path(&relative) || self.is_ignored(&canonical, &relative).await {
+            if is_excluded_from_sync(&relative) || self.is_ignored(&canonical, &relative).await {
                 continue;
             }
 
@@ -255,7 +261,14 @@ impl<P: PersistenceInterface> EntryManager<P> {
                         || fs_entry.kind != entry.kind
                         || fs_entry.hash != entry.hash =>
                 {
-                    bump_local_counter(&mut entry.version, self.state.local_id())?;
+                    if let Err(err) = bump_local_counter(&mut entry.version, self.state.local_id())
+                    {
+                        if is_counter_exhausted(&err) {
+                            warn!(entry = %name, "version counter exhausted; skipping reconciliation");
+                            continue;
+                        }
+                        return Err(err);
+                    }
 
                     self.db
                         .insert_or_replace_entry(&EntryInfo {
@@ -312,6 +325,13 @@ impl<P: PersistenceInterface> EntryManager<P> {
         let path = name.to_canonical(self.state.home_path());
         fs::create_dir_all(&path).await?;
 
+        let marker_abs = path.join(SYNC_MARKER_NAME);
+        if tokio::fs::symlink_metadata(&marker_abs).await.is_err() {
+            tokio::fs::write(&marker_abs, SYNC_MARKER_NAME.as_bytes()).await?;
+        }
+        self.db.set_sync_dir_marker(&name).await?;
+        self.state.clear_unreconciled_dir(&name).await;
+
         let (dir_entries, _) = self.build_dir(path.clone()).await?;
 
         for (_, info) in dir_entries {
@@ -328,6 +348,8 @@ impl<P: PersistenceInterface> EntryManager<P> {
 
     pub async fn remove_sync_dir(&self, name: &RelativePath) -> io::Result<bool> {
         if self.state.sync_dirs.write().await.remove(name).is_some() {
+            self.db.clear_sync_dir_marker(name).await?;
+            self.state.clear_unreconciled_dir(name).await;
             self.purge_entries_under_dir(name).await?;
             Ok(true)
         } else {
@@ -400,10 +422,16 @@ impl<P: PersistenceInterface> EntryManager<P> {
     ) -> io::Result<EntryInfo> {
         if let Some(mut entry) = self.get_entry(name).await? {
             if entry.kind != kind || entry.hash != hash || entry.is_removed() {
+                if let Err(err) = bump_local_counter(&mut entry.version, self.state.local_id()) {
+                    if is_counter_exhausted(&err) {
+                        warn!(entry = %name, "version counter exhausted; skipping update");
+                        return Ok(entry);
+                    }
+                    return Err(err);
+                }
                 entry.kind = kind;
                 entry.hash = hash;
                 entry.deleted = false;
-                bump_local_counter(&mut entry.version, self.state.local_id())?;
                 self.db.insert_or_replace_entry(&entry).await?;
             }
 
@@ -425,9 +453,16 @@ impl<P: PersistenceInterface> EntryManager<P> {
         mut entry: EntryInfo,
         hash: Option<String>,
     ) -> io::Result<EntryInfo> {
+        if let Err(err) = bump_local_counter(&mut entry.version, self.state.local_id()) {
+            if is_counter_exhausted(&err) {
+                warn!(entry = %entry.name, "version counter exhausted; skipping update");
+                return Ok(entry);
+            }
+            return Err(err);
+        }
+
         entry.hash = hash;
         entry.deleted = false;
-        bump_local_counter(&mut entry.version, self.state.local_id())?;
 
         self.db.insert_or_replace_entry(&entry).await?;
         Ok(entry)
@@ -452,7 +487,7 @@ impl<P: PersistenceInterface> EntryManager<P> {
         let dirs = { self.state.sync_dirs.read().await.clone() };
 
         for (name, peer_entry) in peer_entries {
-            if is_git_path(&name) {
+            if is_excluded_from_sync(&name) {
                 continue;
             }
 
@@ -539,7 +574,7 @@ impl<P: PersistenceInterface> EntryManager<P> {
             return Ok(());
         };
         if claimed <= local_entry.version.get(&local_id).copied().unwrap_or(0)
-            || claimed >= MAX_TRUSTED_COUNTER
+            || claimed + 1 >= MAX_TRUSTED_COUNTER
         {
             return Ok(());
         }
@@ -642,7 +677,7 @@ impl<P: PersistenceInterface> EntryManager<P> {
         peer_id: Uuid,
         peer_entry: &EntryInfo,
     ) -> io::Result<VersionCmp> {
-        if is_git_path(&peer_entry.name) {
+        if is_excluded_from_sync(&peer_entry.name) {
             return Ok(VersionCmp::KeepSelf);
         }
 
@@ -737,6 +772,14 @@ impl<P: PersistenceInterface> EntryManager<P> {
 
         if !sanitized.is_live_file() {
             return Ok(CommitOutcome::Dropped("invalid transfer entry"));
+        }
+
+        if self
+            .state
+            .is_dir_unreconciled(&sanitized.name.sync_dir())
+            .await
+        {
+            return Ok(CommitOutcome::Dropped("sync folder is paused"));
         }
 
         if self.has_removed_ancestor_dir(&sanitized.name).await? {
@@ -947,7 +990,13 @@ impl<P: PersistenceInterface> EntryManager<P> {
     /// peer connects, letting the file silently resurrect from any peer
     /// that still has the live copy.
     pub async fn delete_and_update_entry(&self, mut entry: EntryInfo) -> io::Result<EntryInfo> {
-        bump_local_counter(&mut entry.version, self.state.local_id())?;
+        if let Err(err) = bump_local_counter(&mut entry.version, self.state.local_id()) {
+            if is_counter_exhausted(&err) {
+                warn!(entry = %entry.name, "version counter exhausted; skipping delete");
+                return Ok(entry);
+            }
+            return Err(err);
+        }
         entry.mark_removed();
 
         self.db.insert_or_replace_entry(&entry).await?;
@@ -1187,7 +1236,7 @@ impl<P: PersistenceInterface> EntryManager<P> {
             .list_all_entries()
             .await?
             .into_iter()
-            .filter(|f| !is_git_path(&f.name))
+            .filter(|f| !is_excluded_from_sync(&f.name))
             .map(|f| (f.name.clone(), f))
             .collect::<HashMap<RelativePath, EntryInfo>>();
 
@@ -1210,19 +1259,34 @@ impl<P: PersistenceInterface> EntryManager<P> {
 }
 
 /// Increment the local axis of a version vector with overflow checking.
+#[derive(Debug)]
+struct CounterExhausted;
+
+impl std::fmt::Display for CounterExhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("version counter exhausted")
+    }
+}
+
+impl std::error::Error for CounterExhausted {}
+
+fn is_counter_exhausted(err: &io::Error) -> bool {
+    err.get_ref()
+        .is_some_and(|cause| cause.is::<CounterExhausted>())
+}
+
 fn bump_local_counter(
     version: &mut crate::domain::VersionVector,
     local_id: Uuid,
 ) -> io::Result<()> {
     let v = version.entry(local_id).or_insert(0);
-    let next = v
-        .checked_add(1)
-        .ok_or_else(|| io::Error::other("version counter overflow"))?;
-    if next >= MAX_TRUSTED_COUNTER {
-        return Err(io::Error::other("version counter exhausted"));
+    match v.checked_add(1) {
+        Some(next) if next < MAX_TRUSTED_COUNTER => {
+            *v = next;
+            Ok(())
+        }
+        _ => Err(io::Error::other(CounterExhausted)),
     }
-    *v = next;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1283,6 +1347,18 @@ mod tests {
 
         async fn gc_tombstones(&self, _cutoff_ms: i64) -> PersistenceResult<u64> {
             Ok(0)
+        }
+
+        async fn set_sync_dir_marker(&self, _name: &str) -> PersistenceResult<()> {
+            Ok(())
+        }
+
+        async fn clear_sync_dir_marker(&self, _name: &str) -> PersistenceResult<()> {
+            Ok(())
+        }
+
+        async fn list_sync_dir_markers(&self) -> PersistenceResult<Vec<String>> {
+            Ok(Vec::new())
         }
     }
 
@@ -1442,12 +1518,19 @@ mod tests {
             version: HashMap::from([(local_id, crate::domain::MAX_TRUSTED_COUNTER - 1)]),
             deleted: false,
         };
-        assert!(
-            manager
-                .entry_modified(exhausted, Some("v2".into()))
-                .await
-                .is_err(),
-            "bumping at the counter cap must fail loudly instead of publishing a poisoned counter"
+        let skipped = manager
+            .entry_modified(exhausted, Some("v2".into()))
+            .await
+            .unwrap();
+        assert_eq!(
+            skipped.version.get(&local_id),
+            Some(&(crate::domain::MAX_TRUSTED_COUNTER - 1)),
+            "exhausted entry must be skipped without bumping"
+        );
+        assert_eq!(
+            skipped.hash.as_deref(),
+            Some("v1"),
+            "exhausted entry must keep its old hash"
         );
     }
 
@@ -1510,7 +1593,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn handle_conflict_writes_conflict_file_when_local_id_higher_and_file_exists() {
+    async fn metadata_decision_then_transfer_commit_materializes_exactly_one_conflict_copy() {
         let (env, _temp_dir, sync_dir, manager) = setup().await;
         let sync_root = add_sync_dir(&manager, &sync_dir).await;
         let local_id = manager.state.local_id();
@@ -1732,38 +1815,56 @@ mod tests {
         let sync_root = add_sync_dir(&manager, &sync_dir).await;
         let local_id = manager.state.local_id();
         let peer_id = Uuid::from_u128(u128::MAX);
-        let name = dir_relative(&sync_root, "rebuilt.txt");
 
-        manager
-            .insert_entry(EntryInfo {
+        for (claimed, expect_keep_other) in [
+            (5u64, false),
+            (crate::domain::MAX_TRUSTED_COUNTER - 1, true),
+        ] {
+            let name = dir_relative(&sync_root, &format!("rebuilt-{claimed}.txt"));
+
+            manager
+                .insert_entry(EntryInfo {
+                    name: name.clone(),
+                    kind: EntryKind::File,
+                    hash: Some("local-only".into()),
+                    version: HashMap::from([(local_id, 1)]),
+                    deleted: false,
+                })
+                .await
+                .unwrap();
+
+            let peer_entry = EntryInfo {
                 name: name.clone(),
                 kind: EntryKind::File,
-                hash: Some("local-only".into()),
-                version: HashMap::from([(local_id, 1)]),
+                hash: Some("peer-history".into()),
+                version: HashMap::from([(local_id, claimed), (peer_id, 3)]),
                 deleted: false,
-            })
-            .await
-            .unwrap();
+            };
 
-        let peer_entry = EntryInfo {
-            name,
-            kind: EntryKind::File,
-            hash: Some("peer-history".into()),
-            version: HashMap::from([(local_id, 5), (peer_id, 3)]),
-            deleted: false,
-        };
+            let cmp = manager.handle_metadata(peer_id, &peer_entry).await.unwrap();
+            let stored = manager
+                .get_entry(&name)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("row for {name} must survive"));
 
-        let cmp = manager.handle_metadata(peer_id, &peer_entry).await.unwrap();
-        assert!(matches!(cmp, VersionCmp::KeepSelf));
-
-        let stored = manager
-            .get_entry(&dir_relative(&sync_root, "rebuilt.txt"))
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.hash.as_deref(), Some("local-only"));
-        assert_eq!(stored.version.get(&local_id), Some(&6));
-        assert!(!stored.version.contains_key(&peer_id));
+            if expect_keep_other {
+                assert!(
+                    matches!(cmp, VersionCmp::KeepOther),
+                    "cap-adjacent claim must not conflict: claimed {claimed}"
+                );
+                assert_eq!(
+                    stored.version.get(&local_id),
+                    Some(&1),
+                    "cap-adjacent claim must not bump our axis"
+                );
+            } else {
+                assert!(matches!(cmp, VersionCmp::KeepSelf), "claimed {claimed}");
+                assert_eq!(stored.hash.as_deref(), Some("local-only"));
+                assert_eq!(stored.version.get(&local_id), Some(&(claimed + 1)));
+                assert!(!stored.version.contains_key(&peer_id));
+            }
+        }
     }
 
     #[tokio::test]
@@ -2347,25 +2448,37 @@ mod tests {
             .unwrap();
         fs::write(sync_dir.join("blocker"), b"plain file").unwrap();
 
-        let locked_live = dir_relative(&sync_root, "locked/hidden.txt");
+        let long_component = "x".repeat(300);
+        let unstatable_live: RelativePath =
+            format!("{sync_root}/{long_component}/hidden.txt").into();
         manager
-            .insert_entry(entry(locked_live.clone(), Some("locked"), peer_id))
+            .insert_entry(entry(unstatable_live.clone(), Some("locked"), peer_id))
             .await
             .unwrap();
-        fs::create_dir_all(sync_dir.join("locked")).unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(sync_dir.join("locked"), fs::Permissions::from_mode(0o000))
-                .unwrap();
-        }
 
-        manager.build_db(HashMap::new(), &[]).await.unwrap();
+        let capped_live = dir_relative(&sync_root, "capped.txt");
+        manager
+            .insert_entry(EntryInfo {
+                name: capped_live.clone(),
+                kind: EntryKind::File,
+                hash: Some("old".into()),
+                version: HashMap::from([(local_id, crate::domain::MAX_TRUSTED_COUNTER - 1)]),
+                deleted: false,
+            })
+            .await
+            .unwrap();
+        let capped_fs = EntryInfo {
+            name: capped_live.clone(),
+            kind: EntryKind::File,
+            hash: Some("fresh".into()),
+            version: HashMap::from([(local_id, 0)]),
+            deleted: false,
+        };
 
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(sync_dir.join("locked"), fs::Permissions::from_mode(0o755))
-                .unwrap();
-        }
+        manager
+            .build_db(HashMap::from([(capped_live.clone(), capped_fs)]), &[])
+            .await
+            .unwrap();
 
         let preserved = manager
             .get_entry(&gone_tombstone)
@@ -2394,13 +2507,30 @@ mod tests {
             .expect("structurally impossible path must tombstone");
         assert!(blocked.is_removed());
 
-        let locked = manager
-            .get_entry(&locked_live)
+        let unstatable = manager
+            .get_entry(&unstatable_live)
             .await
             .unwrap()
             .expect("unstatable path must leave its row untouched");
-        assert!(!locked.is_removed());
-        assert_eq!(locked.hash.as_deref(), Some("locked"));
+        assert!(!unstatable.is_removed());
+        assert_eq!(unstatable.hash.as_deref(), Some("locked"));
+
+        let capped = manager
+            .get_entry(&capped_live)
+            .await
+            .unwrap()
+            .expect("counter-exhausted row must survive reconciliation");
+        assert!(!capped.is_removed());
+        assert_eq!(
+            capped.hash.as_deref(),
+            Some("old"),
+            "exhausted row must keep its old hash"
+        );
+        assert_eq!(
+            capped.version.get(&local_id),
+            Some(&(crate::domain::MAX_TRUSTED_COUNTER - 1)),
+            "exhausted row must not bump"
+        );
 
         let data = manager.get_handshake_data().await.unwrap();
         assert!(data.entries.get(&missing_live).unwrap().is_removed());
@@ -2409,56 +2539,185 @@ mod tests {
 
     #[tokio::test]
     async fn init_does_not_tombstone_rows_when_sync_dir_root_is_missing() {
-        let (_env, temp_dir, sync_dir, manager) = setup().await;
-        let sync_root = add_sync_dir(&manager, &sync_dir).await;
         let peer_id = Uuid::new_v4();
 
-        let top = dir_relative(&sync_root, "a.txt");
-        let nested = dir_relative(&sync_root, "sub/b.txt");
-        manager
-            .insert_entry(entry(top.clone(), Some("a"), peer_id))
-            .await
-            .unwrap();
-        manager
-            .insert_entry(entry(nested.clone(), Some("b"), peer_id))
-            .await
-            .unwrap();
-
-        fs::remove_dir_all(&temp_dir).unwrap();
-
-        manager.init().await.unwrap();
-
-        for name in [&top, &nested] {
-            let stored = manager
-                .get_entry(name)
+        {
+            let (_env, temp_dir, sync_dir, manager) = setup().await;
+            let sync_root = add_sync_dir(&manager, &sync_dir).await;
+            manager.add_sync_dir(sync_root.clone()).await.unwrap();
+            let a = dir_relative(&sync_root, "a.txt");
+            let b = dir_relative(&sync_root, "sub/b.txt");
+            manager
+                .insert_entry(entry(a.clone(), Some("a"), peer_id))
                 .await
-                .unwrap()
-                .unwrap_or_else(|| panic!("row for {name} must survive a missing sync root"));
+                .unwrap();
+            manager
+                .insert_entry(entry(b.clone(), Some("b"), peer_id))
+                .await
+                .unwrap();
+
+            fs::remove_dir_all(&temp_dir).unwrap();
+
+            manager.init().await.unwrap();
+
+            for name in [&a, &b] {
+                let stored =
+                    manager.get_entry(name).await.unwrap().unwrap_or_else(|| {
+                        panic!("row for {name} must survive a missing sync root")
+                    });
+                assert!(
+                    !stored.is_removed(),
+                    "missing root must not tombstone {name}"
+                );
+            }
             assert!(
-                !stored.is_removed(),
-                "missing root must not tombstone {name}"
+                manager.state.is_dir_unreconciled(&sync_root).await,
+                "missing root must be marked unreconciled for runtime refusals"
             );
         }
 
-        fs::create_dir_all(&temp_dir).unwrap();
+        {
+            let (_env, temp_dir, sync_dir, manager) = setup().await;
+            let sync_root = add_sync_dir(&manager, &sync_dir).await;
+            manager.add_sync_dir(sync_root.clone()).await.unwrap();
+            let a = dir_relative(&sync_root, "a.txt");
+            manager
+                .insert_entry(entry(a.clone(), Some("a"), peer_id))
+                .await
+                .unwrap();
 
-        manager.init().await.unwrap();
+            fs::remove_dir_all(&temp_dir).unwrap();
+            fs::create_dir_all(&temp_dir).unwrap();
 
-        for name in [&top, &nested] {
+            manager.init().await.unwrap();
+
             let stored = manager
-                .get_entry(name)
+                .get_entry(&a)
                 .await
                 .unwrap()
-                .unwrap_or_else(|| panic!("row for {name} must survive an empty sync root"));
+                .unwrap_or_else(|| panic!("row for {a} must survive a recreated empty root"));
+            assert!(!stored.is_removed(), "empty root must not tombstone {a}");
             assert!(
-                !stored.is_removed(),
-                "empty-scan root must not tombstone {name}"
+                !temp_dir.path().join(SYNC_MARKER_NAME).exists(),
+                "case (c) must not re-create the marker"
             );
         }
 
-        let data = manager.get_handshake_data().await.unwrap();
-        assert!(data.entries.contains_key(&top));
-        assert!(data.entries.contains_key(&nested));
+        {
+            let (_env, temp_dir, sync_dir, manager) = setup().await;
+            let sync_root = add_sync_dir(&manager, &sync_dir).await;
+            manager.add_sync_dir(sync_root.clone()).await.unwrap();
+            let a = dir_relative(&sync_root, "a.txt");
+            manager
+                .insert_entry(entry(a.clone(), Some("a"), peer_id))
+                .await
+                .unwrap();
+
+            fs::remove_dir_all(&temp_dir).unwrap();
+            fs::create_dir_all(&temp_dir).unwrap();
+            fs::write(temp_dir.path().join("stray.txt"), b"stray").unwrap();
+
+            manager.init().await.unwrap();
+            manager.init().await.unwrap();
+
+            let stored = manager
+                .get_entry(&a)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("row for {a} must survive a stray file in its root"));
+            assert!(
+                !stored.is_removed(),
+                "root with one stray file must not tombstone {a}"
+            );
+            assert!(
+                !temp_dir.path().join(SYNC_MARKER_NAME).exists(),
+                "stray-file root must not be re-adopted"
+            );
+        }
+
+        {
+            let (_env, temp_dir, sync_dir, manager) = setup().await;
+            let sync_root = add_sync_dir(&manager, &sync_dir).await;
+            let a = dir_relative(&sync_root, "a.txt");
+            let b = dir_relative(&sync_root, "sub/b.txt");
+            manager
+                .insert_entry(entry(a.clone(), Some("stale-hash"), peer_id))
+                .await
+                .unwrap();
+            manager
+                .insert_entry(entry(b.clone(), Some("b"), peer_id))
+                .await
+                .unwrap();
+            fs::write(temp_dir.path().join("a.txt"), b"legacy contents").unwrap();
+
+            manager.init().await.unwrap();
+
+            assert!(
+                temp_dir.path().join(SYNC_MARKER_NAME).exists(),
+                "legacy root must be adopted with a marker"
+            );
+            let adopted = manager
+                .get_entry(&a)
+                .await
+                .unwrap()
+                .unwrap_or_else(|| panic!("legacy row for {a} must be reconciled"));
+            assert!(!adopted.is_removed());
+            assert_ne!(adopted.hash.as_deref(), Some("stale-hash"));
+            let gone = manager
+                .get_entry(&b)
+                .await
+                .unwrap()
+                .expect("legacy reconcile tombstones genuinely missing rows");
+            assert!(gone.is_removed());
+
+            fs::remove_dir_all(&temp_dir).unwrap();
+            manager.init().await.unwrap();
+            let still = manager
+                .get_entry(&a)
+                .await
+                .unwrap()
+                .expect("adopted row must survive a later missing root");
+            assert!(!still.is_removed());
+        }
+
+        {
+            let (env, temp_dir, sync_dir, manager) = setup().await;
+            let sync_root = add_sync_dir(&manager, &sync_dir).await;
+            manager.add_sync_dir(sync_root.clone()).await.unwrap();
+            let a = dir_relative(&sync_root, "a.txt");
+            manager
+                .insert_entry(entry(a.clone(), Some("a"), peer_id))
+                .await
+                .unwrap();
+
+            let marker_row: RelativePath = format!("{sync_root}/{SYNC_MARKER_NAME}").into();
+            assert!(
+                manager.get_entry(&marker_row).await.unwrap().is_none(),
+                "the root marker must never enter the entry map"
+            );
+
+            fs::remove_dir_all(&temp_dir).unwrap();
+            manager.init().await.unwrap();
+            assert!(
+                manager.state.is_dir_unreconciled(&sync_root).await,
+                "transfer refusal requires the unreconciled flag"
+            );
+
+            let staged = build_staged_transfer(manager.state.home_path(), b"payload").await;
+            let outcome = manager
+                .commit_staged_transfer(
+                    peer_id,
+                    entry(a.clone(), Some("payload-hash"), peer_id),
+                    staged,
+                )
+                .await
+                .unwrap();
+            let CommitOutcome::Dropped(reason) = outcome else {
+                panic!("transfer under an unreconciled root must be dropped, got {outcome:?}");
+            };
+            assert_eq!(reason, "sync folder is paused");
+            assert!(!a.to_canonical(env.state.home_path()).exists());
+        }
     }
 
     /// If a previously-tombstoned file is restored on disk

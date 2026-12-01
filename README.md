@@ -37,6 +37,8 @@
 > [!NOTE]
 > Synche is currently in alpha. It is fully functional but may contain bugs. Please avoid using it with critical data.
 >
+> If a synced folder goes missing or its drive is unmounted, Synche pauses it; remove and re-add it in the GUI after restoring it.
+>
 > Also, check out the **[Practical Example](docs/EXAMPLE.md)** to learn how to synchronize your first folder between two devices.
 
 You can either download a prebuilt binary or build it from source:

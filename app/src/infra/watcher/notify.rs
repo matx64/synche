@@ -1,7 +1,7 @@
 use crate::{
     application::{AppState, watcher::interface::FileWatcherInterface},
     domain::{CanonicalPath, ConfigWatcherEvent, HomeWatcherEvent, RelativePath, WatcherEventPath},
-    utils::fs::{is_ds_store, is_git_path},
+    utils::fs::{is_ds_store, is_excluded_from_sync},
 };
 use notify::{
     Config, Error, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher,
@@ -89,7 +89,7 @@ impl FileWatcherInterface for NotifyFileWatcher {
                         && let canonical = CanonicalPath::from_absolute(path)
                         && let Ok(relative) = RelativePath::new(&canonical, self.state.home_path())
                         && !is_ds_store(&canonical)
-                        && !is_git_path(&relative)
+                        && !is_excluded_from_sync(&relative)
                     {
                         match self.classify_path(&relative).await {
                             PathClassification::Ignored => continue,
