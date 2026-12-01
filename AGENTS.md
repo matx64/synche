@@ -12,7 +12,7 @@ The single Cargo workspace member is `app` (binary name `synche`).
 - `cargo test -p synche <name>` — run a single test by name substring (e.g. `cargo test -p synche test_validate_home_path_relative_path`).
 - `cargo fmt` / `cargo clippy` — required to be clean before PRs (per `docs/CONTRIBUTING.md`); prefer `just fmt` / `just lint`.
 - `just test` — full test gate (`cargo test -p synche --locked`); `just deny` — cargo-deny (advisories/licenses/bans/sources).
-- `just ci` — the full gate: `fmt-check`, `lint`, `test`, `deny`. Run it before opening a PR.
+- `just ci` — the full gate: `fmt-check`, `lint`, `test-budget`, `test`, `deny`. Run it before opening a PR.
 - `just dev` — runs `watchexec` to restart `cargo run -p synche` whenever `app/` or `gui/index.html` changes. Requires `just` and `watchexec` installed.
 - `just setup-hooks` — installs the git pre-commit hook (run once after cloning).
 
@@ -26,12 +26,16 @@ Run the gate after **every** change — no exceptions:
 just ci
 ```
 
-It runs `fmt-check` (rustfmt), `lint` (`cargo clippy -p synche --all-targets --locked -- -D warnings`), `test` (`cargo test -p synche --locked`), and `deny` (cargo-deny). All must pass with zero warnings and zero failures.
+It runs `fmt-check` (rustfmt), `lint` (`cargo clippy -p synche --all-targets --locked -- -D warnings`), `test-budget` (test-count ratchet), `test` (`cargo test -p synche --locked`), and `deny` (cargo-deny). All must pass with zero warnings and zero failures.
+
+### Test budget
+
+`.config/test-budget` caps the number of `#[test]`/`#[tokio::test]` attributes per source area (`scripts/test-budget.sh`, wired into `just ci` and CI). The budget is a ratchet pinned to exact current counts with no slack: to add a test, delete or merge one first. Only the maintainer raises the budget — agents never raise it.
 
 - If anything fails, fix the root cause before marking the task done.
 - Never silence a warning with `#[allow(...)]` without explicit approval from the user.
 
-**Enforcement split**: the local `pre-commit` hook (`.githooks/pre-commit`) runs `just fmt-check lint` only; `test` and `deny` are enforced by CI (`.github/workflows/ci.yml`) on pull requests and pushes to `main`. The agent checklist above is unchanged — still run `just ci` locally regardless of what the hooks gate.
+**Enforcement split**: the local `pre-commit` hook (`.githooks/pre-commit`) runs `just fmt-check lint` only; `test-budget`, `test`, and `deny` are enforced by CI (`.github/workflows/ci.yml`) on pull requests and pushes to `main`. The agent checklist above is unchanged — still run `just ci` locally regardless of what the hooks gate.
 
 ## Architecture
 

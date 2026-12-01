@@ -13,10 +13,13 @@ lint:
 test:
     cargo test -p synche --locked
 
+test-budget:
+    sh scripts/test-budget.sh
+
 deny:
     cargo deny check
 
-ci: fmt-check lint test deny
+ci: fmt-check lint test-budget test deny
 
 dev:
     #!/bin/sh
