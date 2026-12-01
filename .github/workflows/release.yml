@@ -98,7 +98,11 @@ jobs:
             zip -r "${{ matrix.archive_name }}" "$RELEASE_DIR"
           fi
 
-          sha256sum "${{ matrix.archive_name }}" > "${{ matrix.archive_name }}.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${{ matrix.archive_name }}" > "${{ matrix.archive_name }}.sha256"
+          else
+            shasum -a 256 "${{ matrix.archive_name }}" > "${{ matrix.archive_name }}.sha256"
+          fi
         shell: bash
 
       - name: Upload artifact

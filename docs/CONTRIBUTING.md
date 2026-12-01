@@ -45,13 +45,12 @@ Check the [Build Guide](BUILD.md). Optionally, you can use `watchexec + just` to
 
 > The `pre-commit` git hook (`just setup-hooks`) runs `just fmt-check lint`
 > locally on every commit for fast feedback. The full `just ci` gate is
-> enforced by CI (`.github/workflows/ci.yml`) on every push/merge to `main`.
+> enforced by CI (`.github/workflows/ci.yml`) on pull requests and pushes to `main`.
 
 ## Pull Request Process
 
 1.  Update the documentation if you are changing functionality.
-2.  Add tests for any new features or bug fixes.
-3.  Ensure `just ci` passes locally; CI runs the same gate when your change
-    lands on `main`.
+2.  Add a test only when it protects a contract (see `AGENTS.md`).
+3.  Ensure `just ci` passes locally; CI runs the same gate on your pull request.
 4.  Push your branch to your fork and submit a Pull Request to the `main` branch of the `matx64/synche` repository.
 5.  Provide a clear description of the changes and link to any relevant issues.

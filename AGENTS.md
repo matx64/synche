@@ -31,7 +31,7 @@ It runs `fmt-check` (rustfmt), `lint` (`cargo clippy -p synche --all-targets --l
 - If anything fails, fix the root cause before marking the task done.
 - Never silence a warning with `#[allow(...)]` without explicit approval from the user.
 
-**Enforcement split**: the local `pre-commit` hook (`.githooks/pre-commit`) runs `just fmt-check lint` only; `test` and `deny` are enforced by CI (`.github/workflows/ci.yml`) on every push/merge to `main`. The agent checklist above is unchanged — still run `just ci` locally regardless of what the hooks gate.
+**Enforcement split**: the local `pre-commit` hook (`.githooks/pre-commit`) runs `just fmt-check lint` only; `test` and `deny` are enforced by CI (`.github/workflows/ci.yml`) on pull requests and pushes to `main`. The agent checklist above is unchanged — still run `just ci` locally regardless of what the hooks gate.
 
 ## Architecture
 
@@ -173,6 +173,8 @@ Never construct a production `AppState` from a test (the binary builds it via `S
 ### Frontend
 
 `gui/index.html` is a single-page UI rendered via `minijinja` and served by axum; static assets in `gui/static/`. The server pushes live updates to the GUI over SSE using `ServerEvent` broadcast through `AppState::sse_sender()`. Variants currently include peer connect/disconnect, sync-directory add/remove, `ServerRestart`, and the per-entry `EntrySyncStarted` / `EntrySyncCompleted` / `EntrySyncFailed` events broadcast from the transport receiver path so the GUI can show live per-directory sync activity.
+
+Non-primitive minijinja context values (structs, `Uuid`, `IpAddr`) must be wrapped in `minijinja::value::Serde`.
 
 Design tokens live in `gui/static/tokens.css`; brand and styling rules are documented in `docs/DESIGN.md`.
 

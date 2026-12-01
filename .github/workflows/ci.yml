@@ -34,6 +34,22 @@ jobs:
       - name: cargo test
         run: cargo test -p synche --locked
 
+  msrv:
+    name: MSRV check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install MSRV toolchain
+        run: rustup toolchain install 1.88 --profile minimal
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo check
+        run: cargo +1.88 check -p synche --locked
+
   deny:
     name: cargo deny
     runs-on: ubuntu-latest
