@@ -2,8 +2,8 @@ use crate::{
     application::AppState,
     application::network::transport::interface::{TransportError, TransportResult},
     domain::{
-        EntryInfo, HandshakeData, MAX_TRUSTED_COUNTER, RelativePath, ServerEvent, StagedTransfer,
-        SyncDirectory, TransportData,
+        EntryInfo, HandshakeData, RelativePath, ServerEvent, StagedTransfer, SyncDirectory,
+        TransportData,
     },
     infra::network::tcp::{
         chunk::{
@@ -215,10 +215,8 @@ impl TcpReceiver {
             return true;
         }
 
-        entry
-            .version
-            .get(&source_id)
-            .is_some_and(|counter| *counter > MAX_TRUSTED_COUNTER)
+        entry.has_poisoned_counter()
+            || entry.has_untrusted_own_axis(self.state.local_id())
             || !self
                 .state
                 .claim_pending_request_for_staging(source_id, &entry.name)

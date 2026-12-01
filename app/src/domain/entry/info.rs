@@ -1,4 +1,6 @@
-use crate::domain::{RelativePath, VersionCmp, VersionVector};
+use crate::domain::{
+    MAX_TRUSTED_COUNTER, OWN_AXIS_HEADROOM, RelativePath, VersionCmp, VersionVector,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashSet;
 use uuid::Uuid;
@@ -72,6 +74,22 @@ impl EntryInfo {
     /// Returns `true` only for entries that are valid Transfer payloads.
     pub fn is_live_file(&self) -> bool {
         self.is_file() && !self.is_removed() && self.hash.is_some()
+    }
+
+    pub fn has_poisoned_counter(&self) -> bool {
+        self.version
+            .values()
+            .any(|counter| *counter >= MAX_TRUSTED_COUNTER)
+    }
+
+    /// Returns true if the entry claims our own axis at or above
+    /// `MAX_TRUSTED_COUNTER - OWN_AXIS_HEADROOM`. Such a claim would
+    /// push our counter into the range where honest peers start
+    /// rejecting our genuine edits, so it is rejected outright.
+    pub fn has_untrusted_own_axis(&self, local_id: Uuid) -> bool {
+        self.version
+            .get(&local_id)
+            .is_some_and(|counter| *counter >= MAX_TRUSTED_COUNTER - OWN_AXIS_HEADROOM)
     }
 
     pub fn get_sync_dir(&self) -> RelativePath {
