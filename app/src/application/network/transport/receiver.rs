@@ -247,8 +247,8 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
         peer_entry: EntryInfo,
     ) -> io::Result<()> {
         let entry_name = peer_entry.name.clone();
-        // Lock the comparison so a reset raise below cannot interleave
-        // with a concurrent commit of the same path.
+        // Serializes the comparison (and its merge persist) against
+        // concurrent commits of the same path.
         let (cmp, stored) = self
             .with_inflight_lock(&entry_name, || async {
                 let cmp = self
@@ -286,11 +286,8 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
                     self.create_received_dir(source_id, peer_entry).await
                 }
             }
-            // Our row beat the peer's entry. Broadcast only when the
-            // stored row genuinely dominates the peer's claimed vector —
-            // a reset raise or a merge. Sanitizer and near-cap rejects
-            // leave our axis below the claim, and echoing our row then
-            // would ping-pong forever against a forged sender.
+            // Broadcast only when our row dominates: sanitizer rejects
+            // and conflict-tiebreak KeepSelf must not echo.
             VersionCmp::KeepSelf => {
                 let dominates = stored.as_ref().is_some_and(|local| {
                     !local.is_removed()
@@ -582,12 +579,20 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
                     self.entry_manager.handle_metadata(peer_id, &entry).await?,
                     VersionCmp::KeepOther
                 ) {
-                    // Our row beat the peer's tombstone — a reset claim
-                    // or a stale delete. If it is live, send it back so
-                    // the peer revives the file instead of staying
-                    // deleted.
+                    // Sole site of the reset raise + revival broadcast
+                    // (handshake and metadata paths). Poisoned or
+                    // near-cap tombstones stay silent.
+                    let local_id = self.state.local_id();
+                    let claimed = entry.version.get(&local_id).copied().unwrap_or(0);
                     let revived = match self.entry_manager.get_entry(&entry.name).await? {
-                        Some(local) if !local.is_removed() => vec![local],
+                        Some(local)
+                            if !local.is_removed()
+                                && !entry.has_poisoned_counter()
+                                && local.version.get(&local_id).copied().unwrap_or(0)
+                                    >= claimed =>
+                        {
+                            vec![local]
+                        }
                         _ => Vec::new(),
                     };
                     return Ok::<Vec<EntryInfo>, io::Error>(revived);
@@ -2103,6 +2108,58 @@ mod tests {
         assert_eq!(revived.name, name);
         assert_eq!(revived.hash.as_deref(), Some("newer-local-live"));
         assert!(!revived.is_removed());
+        assert!(matches!(send_rx.try_recv(), Err(TryRecvError::Empty)));
+
+        // A poisoned tombstone claim on our axis is rejected by the
+        // sanitizer and must produce no revival broadcast.
+        let poison_name: RelativePath = "sync/poisoned-claim.txt".into();
+        let poison_file = env.home_path().join(&*poison_name);
+        tokio::fs::write(&poison_file, b"live bytes").await.unwrap();
+        entry_manager
+            .insert_entry(EntryInfo {
+                name: poison_name.clone(),
+                kind: EntryKind::File,
+                hash: Some("live".to_string()),
+                version: HashMap::from([(local_id, 3)]),
+                deleted: false,
+            })
+            .await
+            .unwrap();
+
+        let mut poisoned = EntryInfo {
+            name: poison_name.clone(),
+            kind: EntryKind::File,
+            hash: None,
+            version: HashMap::from([(
+                local_id,
+                crate::domain::MAX_TRUSTED_COUNTER - crate::domain::OWN_AXIS_HEADROOM,
+            )]),
+            deleted: false,
+        };
+        poisoned.mark_removed();
+
+        let poison_evt = TransportEvent {
+            payload: TransportData::Metadata(poisoned),
+            metadata: TransportMetadata {
+                source_id: peer,
+                source_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            },
+            staging: None,
+        };
+        receiver.handle_metadata(poison_evt).await.unwrap();
+
+        assert_eq!(
+            tokio::fs::read(&poison_file).await.unwrap(),
+            b"live bytes",
+            "a poisoned tombstone must not delete our live file"
+        );
+        let kept = entry_manager
+            .get_entry(&poison_name)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!kept.is_removed());
+        assert_eq!(kept.version.get(&local_id), Some(&3));
         assert!(matches!(send_rx.try_recv(), Err(TryRecvError::Empty)));
     }
 

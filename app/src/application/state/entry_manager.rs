@@ -17,7 +17,7 @@ use tokio::{
     fs::{self},
     io,
 };
-use tracing::{trace, warn};
+use tracing::{debug, trace, warn};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -710,8 +710,8 @@ impl<P: PersistenceInterface> EntryManager<P> {
                 .await
                 {
                     Ok(copy_path) => copy_path,
-                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Err(err),
-                    Err(_) => {
+                    Err(err) => {
+                        debug!(error = %err, "hard link failed; copying");
                         Self::copy_aside_as_conflict_copy(&path, self.state.local_id()).await?
                     }
                 };
