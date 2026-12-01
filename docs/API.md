@@ -1,10 +1,19 @@
 # HTTP API Reference
 
-Synche exposes a small HTTP API for managing sync directories and streaming real-time events to the GUI.  The server runs on port **42880** by default (configurable in `AppState`).
+Synche exposes a small HTTP API for managing sync directories and streaming real-time events to the GUI.  The server runs on port **42880** by default (configurable in `AppState`) and binds **`127.0.0.1`** — the GUI and API are reachable from the local machine only.  A different bind address can be set with the `--http-bind <ip>` CLI flag or an `[http] bind = "<ip>"` block in `config.toml` (CLI takes precedence over config); binding a non-loopback address exposes an **unauthenticated** API to the network and is logged as a warning.
 
 All requests use query parameters — there are no JSON request bodies.  Responses carry only an HTTP status code; error details are emitted to the server log.
 
 Every response from the server (GUI, API, SSE, static assets) carries an `X-Synche-Version` header set to the running crate version (e.g. `X-Synche-Version: 0.0.4-alpha`).  This lets scripted health checks read the version without parsing a JSON body.
+
+## Request guard
+
+Every request passes through a guard middleware that answers `403 Forbidden` when:
+
+- The `Host` header is not an allowed host. Allowed hosts are `localhost`, `127.0.0.1`, and `[::1]` at the server port, plus the configured bind address when it is a specific one. When the server binds an unspecified address (`0.0.0.0`/`::`), any IP-literal host (dotted IPv4 or bracketed IPv6) at the server port is accepted — including VPN, Tailscale, or DHCP addresses that appear after startup. IPv6 hosts are written in bracketed form (e.g. `[::1]:42880`). This blocks DNS-rebinding attacks: only literal IP hosts are accepted, so local hostnames (e.g. `machine.local` or MagicDNS names) stay rejected. A `Host` header without a port counts as port 80 and only matches a server actually running on port 80.
+- The method is state-changing (anything other than `GET`/`HEAD`/`OPTIONS`) and the request has no `Origin` header (or `Referer`, when `Origin` is absent) whose scheme + host + port matches an allowed host at the server port. A portless origin means the scheme default port (80 for http, 443 for https), so it only matches a server actually running on that port. Browsers attach `Origin` to POST `fetch`es, so the GUI's own requests pass; scripted `curl` calls must add the header, e.g. `curl -X POST -H 'Origin: http://127.0.0.1:42880' ...`.
+
+Every response also carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Content-Security-Policy: frame-ancestors 'none'`.
 
 > **Source:** [`app/src/infra/http/api.rs`](../app/src/infra/http/api.rs) · [`app/src/domain/sse.rs`](../app/src/domain/sse.rs)
 
@@ -218,7 +227,7 @@ Renders the Synche single-page UI as an HTML page.  The template receives the cu
 
 ### `GET /static/*` — Static assets
 
-Serves CSS, JavaScript, and other static files from `gui/static/`.  Returns `404 Not Found` if the requested file does not exist.
+Serves the CSS, JavaScript, fonts, and brand assets embedded in the binary (from `gui/static/` at build time).  Returns `404 Not Found` if the requested file does not exist.  The binary is self-contained and can run from any working directory; responses use `Cache-Control: no-cache` and carry an `ETag` derived from the asset hash, so requests with a matching `If-None-Match` get `304 Not Modified`.
 
 The GUI surfaces non-success `/api/*` responses with a reusable inline/toast error path.  The message includes the HTTP status and a short reason; network failures use a generic "Could not reach Synche." message.
 

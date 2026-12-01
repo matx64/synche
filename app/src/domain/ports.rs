@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 
 /// The three network ports the application binds.
 ///
@@ -30,6 +31,18 @@ pub struct PortOverrides {
     pub presence: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport: Option<u16>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct HttpOverrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bind: Option<IpAddr>,
+}
+
+impl HttpOverrides {
+    pub fn is_empty(&self) -> bool {
+        self.bind.is_none()
+    }
 }
 
 impl PortOverrides {

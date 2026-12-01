@@ -269,54 +269,10 @@ async fn sse_events<P: PersistenceInterface>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{application::persistence::interface::PersistenceResult, domain::EntryInfo};
+    use crate::{domain::EntryInfo, utils::test_support::MockPersistence};
     use axum::http::StatusCode;
     use std::time::Duration;
-    use tokio::sync::Mutex;
     use uuid::Uuid;
-
-    struct MockPersistence {
-        entries: Arc<Mutex<Vec<EntryInfo>>>,
-    }
-
-    impl MockPersistence {
-        fn new() -> Self {
-            Self {
-                entries: Arc::new(Mutex::new(vec![])),
-            }
-        }
-    }
-
-    #[async_trait::async_trait]
-    impl PersistenceInterface for MockPersistence {
-        async fn insert_or_replace_entry(&self, entry: &EntryInfo) -> PersistenceResult<()> {
-            self.entries.lock().await.push(entry.clone());
-            Ok(())
-        }
-
-        async fn get_entry(&self, name: &str) -> PersistenceResult<Option<EntryInfo>> {
-            Ok(self
-                .entries
-                .lock()
-                .await
-                .iter()
-                .find(|e| &*e.name == name)
-                .cloned())
-        }
-
-        async fn list_all_entries(&self) -> PersistenceResult<Vec<EntryInfo>> {
-            Ok(self.entries.lock().await.clone())
-        }
-
-        async fn delete_entry(&self, name: &str) -> PersistenceResult<()> {
-            self.entries.lock().await.retain(|e| &*e.name != name);
-            Ok(())
-        }
-
-        async fn gc_tombstones(&self, _cutoff_ms: i64) -> PersistenceResult<u64> {
-            Ok(0)
-        }
-    }
 
     async fn create_test_components() -> (
         crate::utils::test_support::TestEnv,

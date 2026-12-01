@@ -1,5 +1,5 @@
 use crate::{
-    domain::{CanonicalPath, ConfigDirectory, PortOverrides},
+    domain::{CanonicalPath, ConfigDirectory, HttpOverrides, PortOverrides},
     utils::{dirs::SyncheDirs, fs::default_home_dir},
 };
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,8 @@ pub struct Config {
     /// the serialized file when empty so the default `config.toml` stays minimal.
     #[serde(default, skip_serializing_if = "PortOverrides::is_empty")]
     pub ports: PortOverrides,
+    #[serde(default, skip_serializing_if = "HttpOverrides::is_empty")]
+    pub http: HttpOverrides,
     pub directory: Vec<ConfigDirectory>,
 }
 
@@ -54,6 +56,7 @@ impl Default for Config {
         Self {
             home_path: default_home_dir().unwrap(),
             ports: PortOverrides::default(),
+            http: HttpOverrides::default(),
             directory: vec![ConfigDirectory::new("Default Folder")],
         }
     }

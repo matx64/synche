@@ -1,13 +1,13 @@
 use crate::{
     domain::{
-        AppPorts, BroadcastChannel, CanonicalPath, Config, ConfigDirectory, Peer, PortOverrides,
-        RelativePath, ServerEvent, SyncDirectory,
+        AppPorts, BroadcastChannel, CanonicalPath, Config, ConfigDirectory, HttpOverrides, Peer,
+        PortOverrides, RelativePath, ServerEvent, SyncDirectory,
     },
     utils::dirs::SyncheDirs,
 };
 use std::{
     collections::{HashMap, HashSet},
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr},
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -33,6 +33,7 @@ const PENDING_REQUEST_TTL: Duration = Duration::from_secs(300);
 pub const DEFAULT_HTTP_PORT: u16 = 42880;
 pub const DEFAULT_PRESENCE_PORT: u16 = 42881;
 pub const DEFAULT_TRANSPORT_PORT: u16 = 42882;
+pub const DEFAULT_HTTP_BIND: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
 type PendingTransferKey = (Uuid, RelativePath);
 
@@ -59,6 +60,10 @@ pub(crate) fn resolve_ports(cli: &PortOverrides, cfg: &PortOverrides) -> AppPort
     }
 }
 
+pub(crate) fn resolve_http_bind(cli: Option<IpAddr>, cfg: Option<IpAddr>) -> IpAddr {
+    cli.or(cfg).unwrap_or(DEFAULT_HTTP_BIND)
+}
+
 /// Process-wide runtime hub shared as `Arc<AppState>` across every
 /// subsystem.
 ///
@@ -73,6 +78,7 @@ pub(crate) fn resolve_ports(cli: &PortOverrides, cfg: &PortOverrides) -> AppPort
 pub struct AppState {
     dirs: SyncheDirs,
     ports: AppPorts,
+    http_bind: IpAddr,
     local_id: Uuid,
     instance_id: Uuid,
     hostname: String,
@@ -112,16 +118,22 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// Build an `AppState` from explicit directories and CLI port overrides.
+    /// Build an `AppState` from explicit directories and CLI overrides.
     ///
     /// `main` builds `SyncheDirs::from_os()` (or `rooted_at` for `--config-dir`)
     /// once and threads it through `Synchronizer::run_default_with_restart`; tests
     /// construct their own `SyncheDirs` rooted in a per-test `TempDir` for
-    /// isolation. The effective ports are resolved here against the loaded config
-    /// with precedence CLI > config > default (see [`resolve_ports`]).
-    pub async fn new(dirs: SyncheDirs, cli_ports: PortOverrides) -> Arc<Self> {
+    /// isolation. The effective ports and HTTP bind are resolved here against
+    /// the loaded config with precedence CLI > config > default (see
+    /// [`resolve_ports`] and [`resolve_http_bind`]).
+    pub async fn new(
+        dirs: SyncheDirs,
+        cli_ports: PortOverrides,
+        cli_http: HttpOverrides,
+    ) -> Arc<Self> {
         let config = Config::init(&dirs).await.unwrap();
         let ports = resolve_ports(&cli_ports, &config.ports);
+        let http_bind = resolve_http_bind(cli_http.bind, config.http.bind);
 
         let local_ip = local_ip_address::local_ip().unwrap();
         let (local_id, instance_id) = Self::init_ids(&dirs).await.unwrap();
@@ -143,6 +155,7 @@ impl AppState {
         Arc::new(Self {
             dirs,
             ports,
+            http_bind,
             hostname,
             local_id,
             instance_id,
@@ -317,6 +330,10 @@ impl AppState {
         &self.ports
     }
 
+    pub fn http_bind(&self) -> IpAddr {
+        self.http_bind
+    }
+
     pub fn local_id(&self) -> Uuid {
         self.local_id
     }
@@ -404,10 +421,13 @@ impl AppState {
             name: name.to_owned(),
         });
 
+        let (ports, http) = self.current_config_overrides().await;
+
         self.write_config(&Config {
             directory,
             home_path: self.home_path.clone(),
-            ports: self.current_config_ports().await,
+            ports,
+            http,
         })
         .await
         .map(|_| true)
@@ -429,10 +449,13 @@ impl AppState {
                 .collect()
         };
 
+        let (ports, http) = self.current_config_overrides().await;
+
         self.write_config(&Config {
             directory,
             home_path: self.home_path.clone(),
-            ports: self.current_config_ports().await,
+            ports,
+            http,
         })
         .await
     }
@@ -453,10 +476,13 @@ impl AppState {
                 .collect()
         };
 
+        let (ports, http) = self.current_config_overrides().await;
+
         self.write_config(&Config {
             directory,
             home_path: new_home_path,
-            ports: self.current_config_ports().await,
+            ports,
+            http,
         })
         .await
     }
@@ -479,17 +505,12 @@ impl AppState {
         CanonicalPath::new(&path_buf)
     }
 
-    /// Reads the `[ports]` block currently on disk. `AppState` keeps only the
-    /// resolved `AppPorts`, not the original config block, so config rewrites
-    /// (dir add/remove, home_path change) must re-read it to avoid clobbering a
-    /// user-set `[ports]` block. Falls back to empty if the file is missing or
-    /// unparseable.
-    async fn current_config_ports(&self) -> PortOverrides {
+    async fn current_config_overrides(&self) -> (PortOverrides, HttpOverrides) {
         match fs::read_to_string(self.dirs.config_file()).await {
             Ok(contents) => toml::from_str::<Config>(&contents)
-                .map(|cfg| cfg.ports)
+                .map(|cfg| (cfg.ports, cfg.http))
                 .unwrap_or_default(),
-            Err(_) => PortOverrides::default(),
+            Err(_) => Default::default(),
         }
     }
 
@@ -556,7 +577,12 @@ mod tests {
         let env = test_env().await;
         let local_id1 = env.state.local_id();
 
-        let state2 = AppState::new(env.dirs.clone(), PortOverrides::ephemeral()).await;
+        let state2 = AppState::new(
+            env.dirs.clone(),
+            PortOverrides::ephemeral(),
+            HttpOverrides::default(),
+        )
+        .await;
         let local_id2 = state2.local_id();
 
         assert_eq!(

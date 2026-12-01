@@ -1,6 +1,6 @@
-use crate::domain::PortOverrides;
+use crate::domain::{HttpOverrides, PortOverrides};
 use clap::Parser;
-use std::path::PathBuf;
+use std::{net::IpAddr, path::PathBuf};
 
 /// Command-line arguments for the `synche` binary.
 ///
@@ -33,6 +33,11 @@ pub struct Cli {
     /// TCP port for peer transport — handshakes, metadata, transfers (default 42882).
     #[arg(long, value_name = "PORT")]
     pub transport_port: Option<u16>,
+
+    /// IP address the web GUI / HTTP API binds to (default 127.0.0.1). Use e.g.
+    /// 0.0.0.0 to expose the GUI on the LAN — the API has no authentication.
+    #[arg(long, value_name = "IP")]
+    pub http_bind: Option<IpAddr>,
 }
 
 impl Cli {
@@ -43,6 +48,14 @@ impl Cli {
             http: self.http_port,
             presence: self.presence_port,
             transport: self.transport_port,
+        }
+    }
+
+    /// Collects the HTTP bind flag into an [`HttpOverrides`]. Unset flags stay
+    /// `None` so they fall back to config and then defaults.
+    pub fn http_overrides(&self) -> HttpOverrides {
+        HttpOverrides {
+            bind: self.http_bind,
         }
     }
 }
