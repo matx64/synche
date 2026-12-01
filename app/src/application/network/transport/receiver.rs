@@ -6,7 +6,7 @@ use crate::{
         state::{DEFAULT_TRANSPORT_PORT, entry_manager::CommitOutcome},
     },
     domain::{
-        EntryInfo, MutexChannel, Peer, RelativePath, ServerEvent, TransportChannelData,
+        EntryInfo, EntryKind, MutexChannel, Peer, RelativePath, ServerEvent, TransportChannelData,
         TransportData, TransportEvent, VersionCmp,
     },
     utils::fs::is_git_path,
@@ -152,16 +152,23 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
 
         if is_syn {
             // Can't use send_tx because Response must be sent strictly BEFORE syncing
-            let data = self.entry_manager.get_handshake_data().await?;
-            self.try_send(
-                || {
-                    self.adapter
-                        .send(peer.endpoint(), TransportData::HandshakeAck(data.clone()))
-                        .map_err(|e| e.into())
-                },
-                peer.endpoint(),
-            )
-            .await;
+            match self.entry_manager.get_handshake_data().await {
+                Ok(data) => {
+                    self.try_send(
+                        || {
+                            self.adapter
+                                .send(peer.endpoint(), TransportData::HandshakeAck(data.clone()))
+                                .map_err(|e| e.into())
+                        },
+                        peer.endpoint(),
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    warn!(peer = ?peer.id, "skipping handshake after error: {err}");
+                    return Ok(());
+                }
+            }
         }
 
         info!(peer = ?peer.id, "syncing peer");
@@ -177,17 +184,30 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
                 self.apply_peer_tombstone(event.metadata.source_id, entry)
                     .await
             } else if entry.is_file() {
-                // Register the outstanding request BEFORE
-                // enqueuing it on the wire so the matching Transfer is
-                // recognized as solicited.
-                self.state
-                    .register_pending_request(peer.id, entry.name.clone())
-                    .await;
-                self.broadcast_sync_started(event.metadata.source_id, &entry);
-                self.send_tx
-                    .send(TransportChannelData::Request((peer.endpoint(), entry)))
-                    .await
-                    .map_err(io::Error::other)
+                // A live directory of ours at this path beats the peer's
+                // file (reset kind mismatch): the locked apply path
+                // raises our axis and broadcasts our dir so the peer
+                // moves its file aside. Never download onto a directory.
+                let ours_is_live_dir = matches!(
+                    self.entry_manager.get_entry(&name).await?,
+                    Some(local) if !local.is_removed() && local.kind == EntryKind::Directory
+                );
+                if ours_is_live_dir {
+                    self.apply_peer_tombstone(event.metadata.source_id, entry)
+                        .await
+                } else {
+                    // Register the outstanding request BEFORE
+                    // enqueuing it on the wire so the matching Transfer is
+                    // recognized as solicited.
+                    self.state
+                        .register_pending_request(peer.id, entry.name.clone())
+                        .await;
+                    self.broadcast_sync_started(event.metadata.source_id, &entry);
+                    self.send_tx
+                        .send(TransportChannelData::Request((peer.endpoint(), entry)))
+                        .await
+                        .map_err(io::Error::other)
+                }
             } else {
                 self.create_received_dir(event.metadata.source_id, entry)
                     .await
@@ -239,11 +259,25 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
         source_ip: IpAddr,
         peer_entry: EntryInfo,
     ) -> io::Result<()> {
-        match self
-            .entry_manager
-            .handle_metadata(source_id, &peer_entry)
-            .await?
-        {
+        let entry_name = peer_entry.name.clone();
+        // Lock the comparison so a reset raise below cannot interleave
+        // with a concurrent commit of the same path.
+        let (cmp, stored) = self
+            .with_inflight_lock(&entry_name, || async {
+                let cmp = self
+                    .entry_manager
+                    .handle_metadata(source_id, &peer_entry)
+                    .await?;
+                let stored = if matches!(cmp, VersionCmp::KeepSelf) {
+                    self.entry_manager.get_entry(&peer_entry.name).await?
+                } else {
+                    None
+                };
+                Ok::<_, io::Error>((cmp, stored))
+            })
+            .await?;
+
+        match cmp {
             VersionCmp::KeepOther => {
                 if peer_entry.is_file() {
                     // Register the outstanding request so
@@ -265,7 +299,18 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
                     self.create_received_dir(source_id, peer_entry).await
                 }
             }
-
+            // Our row beat the peer's entry — a reset raise (e.g. our
+            // directory against their file) or a stale edit. Broadcast
+            // the live row so the peer converges instead of stalling.
+            VersionCmp::KeepSelf => {
+                if let Some(local) = stored.filter(|entry| !entry.is_removed()) {
+                    self.send_tx
+                        .send(TransportChannelData::Metadata(local))
+                        .await
+                        .map_err(io::Error::other)?;
+                }
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
@@ -283,7 +328,19 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
             return Ok(());
         }
 
-        match self.entry_manager.get_entry(&requested_entry.name).await? {
+        let local_entry = match self.entry_manager.get_entry(&requested_entry.name).await {
+            Ok(entry) => entry,
+            Err(err) => {
+                warn!(
+                    peer = %event.metadata.source_id,
+                    entry = %requested_entry.name,
+                    "skipping peer request after error: {err}"
+                );
+                return Ok(());
+            }
+        };
+
+        match local_entry {
             Some(local_entry)
                 if local_entry.is_file()
                     && matches!(local_entry.compare(&requested_entry), VersionCmp::Equal) =>
@@ -970,6 +1027,78 @@ mod tests {
             TransportChannelData::Metadata(entry) => {
                 assert_eq!(entry.name, name);
                 assert!(entry.is_removed());
+            }
+            _ => panic!("unexpected outbound message"),
+        }
+        assert!(matches!(send_rx.try_recv(), Err(TryRecvError::Empty)));
+
+        // A reset tombstone claim (the peer claims our axis higher) must
+        // not delete our live file: the locked apply path raises our
+        // axis and broadcasts the live row so the peer revives it.
+        let reset_name: RelativePath = "sync/reset-claim.txt".into();
+        let reset_file = env.home_path().join(&*reset_name);
+        tokio::fs::write(&reset_file, b"live bytes").await.unwrap();
+        entry_manager
+            .insert_entry(EntryInfo {
+                name: reset_name.clone(),
+                kind: EntryKind::File,
+                hash: Some("live".to_string()),
+                version: HashMap::from([(local_id, 3)]),
+                deleted: false,
+            })
+            .await
+            .unwrap();
+
+        let mut reset_claim = EntryInfo {
+            name: reset_name.clone(),
+            kind: EntryKind::File,
+            hash: None,
+            version: HashMap::from([(local_id, 5)]),
+            deleted: false,
+        };
+        reset_claim.mark_removed();
+
+        let reset_evt = TransportEvent {
+            payload: TransportData::HandshakeAck(HandshakeData {
+                hostname: "remote".to_string(),
+                instance_id: Uuid::new_v4(),
+                transport_port: Some(52882),
+                sync_dirs: Vec::new(),
+                entries: HashMap::from([(reset_name.clone(), reset_claim)]),
+            }),
+            metadata: TransportMetadata {
+                source_id: peer,
+                source_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            },
+            staging: None,
+        };
+        receiver.handle_handshake(reset_evt).await.unwrap();
+
+        assert_eq!(
+            tokio::fs::read(&reset_file).await.unwrap(),
+            b"live bytes",
+            "a reset tombstone claim must not delete our live file"
+        );
+        let revived = entry_manager
+            .get_entry(&reset_name)
+            .await
+            .unwrap()
+            .expect("the live row must survive the reset claim");
+        assert!(!revived.is_removed());
+        assert_eq!(
+            revived.version.get(&local_id),
+            Some(&6),
+            "our axis must rise above the claim"
+        );
+
+        match send_rx
+            .try_recv()
+            .expect("the revived live row must be broadcast")
+        {
+            TransportChannelData::Metadata(entry) => {
+                assert_eq!(entry.name, reset_name);
+                assert!(!entry.is_removed());
+                assert_eq!(entry.version.get(&local_id), Some(&6));
             }
             _ => panic!("unexpected outbound message"),
         }

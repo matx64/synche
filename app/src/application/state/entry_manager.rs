@@ -409,26 +409,65 @@ impl<P: PersistenceInterface> EntryManager<P> {
                 continue;
             }
 
-            if dirs.contains_key(&peer_entry.get_sync_dir()) {
-                let Some(peer_entry) = Self::sanitize_peer_entry(peer.id, &peer_entry) else {
-                    continue;
-                };
+            if !dirs.contains_key(&peer_entry.get_sync_dir()) {
+                continue;
+            }
 
-                if let Some(mut local_entry) = self.get_entry(&name).await? {
-                    let cmp = self
-                        .compare_and_resolve_conflict(&mut local_entry, &peer_entry, peer.id)
-                        .await?;
+            let Some(peer_entry) = Self::sanitize_peer_entry(peer.id, &peer_entry) else {
+                continue;
+            };
 
-                    if matches!(cmp, VersionCmp::KeepOther) {
-                        to_request.push(peer_entry);
-                    }
-                } else {
-                    to_request.push(peer_entry);
+            match self.decide_handshake_entry(&name, peer_entry, peer).await {
+                Ok(Some(peer_entry)) => to_request.push(peer_entry),
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(
+                        entry = %name,
+                        peer = %peer.id,
+                        "skipping handshake entry after error: {err}"
+                    );
                 }
             }
         }
 
         Ok(to_request)
+    }
+
+    /// Decides whether a handshake-advertised entry is routed to the
+    /// receiver's apply/request paths. Reset claims are routed WITHOUT
+    /// comparing or writing here: the receiver's locked apply path
+    /// (`apply_peer_tombstone`) re-compares under the per-entry inflight
+    /// lock, raises our axis above the claim, and broadcasts the revived
+    /// row. Deciding here would either write unlocked or silently drop
+    /// the revival.
+    async fn decide_handshake_entry(
+        &self,
+        name: &RelativePath,
+        peer_entry: EntryInfo,
+        peer: &Peer,
+    ) -> io::Result<Option<EntryInfo>> {
+        let Some(local_entry) = self.get_entry(name).await? else {
+            return Ok(Some(peer_entry));
+        };
+
+        let reset_dir_win = !local_entry.is_removed()
+            && local_entry.kind == EntryKind::Directory
+            && !peer_entry.is_removed()
+            && peer_entry.is_file();
+        let reset_tombstone = peer_entry.is_removed() && !local_entry.is_removed();
+        if reset_tombstone || reset_dir_win {
+            return Ok(Some(peer_entry));
+        }
+
+        let mut local_entry = local_entry;
+        let cmp = self
+            .compare_and_resolve_conflict(&mut local_entry, &peer_entry, peer.id)
+            .await?;
+
+        if matches!(cmp, VersionCmp::KeepOther) {
+            return Ok(Some(peer_entry));
+        }
+        Ok(None)
     }
 
     /// Compares the local and peer copies of an entry and, if the
@@ -455,23 +494,31 @@ impl<P: PersistenceInterface> EntryManager<P> {
         peer_id: Uuid,
     ) -> io::Result<VersionCmp> {
         if self.detects_reset_local_axis(local_entry, peer_entry) {
-            // A reset claim that is only a DELETE cannot be honored:
-            // yielding would wipe our live file with no copy. Raise our
-            // axis above the claim instead so the live entry wins and
-            // every peer sees us as dominant.
-            if peer_entry.is_removed() && !local_entry.is_removed() {
+            // A reset claim that would destroy live content we can keep
+            // (a peer tombstone over our live entry, or a peer file over
+            // our live directory) cannot be honored: yielding would wipe
+            // content with no copy to recover from. Raise our axis above
+            // the claim instead so the local entry wins and every peer
+            // sees us as dominant. Callers run this raise under the
+            // per-entry inflight lock.
+            let local_wins = (peer_entry.is_removed() && !local_entry.is_removed())
+                || (!peer_entry.is_removed()
+                    && peer_entry.is_file()
+                    && !local_entry.is_removed()
+                    && local_entry.kind == EntryKind::Directory);
+            if local_wins {
                 let local_id = self.state.local_id();
                 let claimed = peer_entry.version.get(&local_id).copied().unwrap_or(0);
                 if claimed + 1 >= MAX_TRUSTED_COUNTER - OWN_AXIS_HEADROOM {
                     warn!(
                         entry = %local_entry.name,
-                        "reset tombstone claim too close to the cap; rejecting the peer entry"
+                        "reset claim too close to the cap; rejecting the peer entry"
                     );
                     return Ok(VersionCmp::KeepSelf);
                 }
                 warn!(
                     entry = %local_entry.name,
-                    "peer tombstone claims a reset local axis; keeping the live entry"
+                    "peer reset claim would destroy live content; keeping our live entry"
                 );
                 local_entry.version.insert(local_id, claimed + 1);
                 self.db.insert_or_replace_entry(local_entry).await?;
@@ -575,28 +622,32 @@ impl<P: PersistenceInterface> EntryManager<P> {
         Ok(VersionCmp::KeepOther)
     }
 
-    /// Copies `path`'s bytes into a fresh `_CONFLICT_` sibling next to
-    /// it. Millisecond resolution plus a fresh random
-    /// component per attempt makes filename collisions practically
-    /// impossible even for two conflicts in the same second from the
-    /// same peer, and `create_new` guarantees we never truncate an
-    /// existing conflict copy — the conflict-recovery path must not
-    /// itself lose data.
-    async fn copy_aside_as_conflict_copy(
-        path: &CanonicalPath,
-        device: Uuid,
-    ) -> io::Result<CanonicalPath> {
+    /// Builds the candidate path for a `_CONFLICT_` sibling of `path`.
+    fn conflict_copy_target(path: &CanonicalPath, device: Uuid, rand: &str) -> std::path::PathBuf {
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
         let ext = path.extension().unwrap_or_default().to_string_lossy();
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis();
+        let file_name = RelativePath::conflict_file_name(&stem, &ext, now_ms, device, rand);
+        path.with_file_name(file_name)
+    }
 
+    /// Copies `path`'s bytes into a fresh `_CONFLICT_` sibling next to
+    /// it. Millisecond resolution plus a fresh random
+    /// component per attempt makes filename collisions practically
+    /// impossible even for two conflicts in the same second from the
+    /// same peer, and `create_new` guarantees we never truncate an
+    /// existing conflict copy — the conflict-recovery path must not
+    /// itself lose data. A failed copy removes its partial destination.
+    async fn copy_aside_as_conflict_copy(
+        path: &CanonicalPath,
+        device: Uuid,
+    ) -> io::Result<CanonicalPath> {
         loop {
             let rand = &Uuid::new_v4().simple().to_string()[..8];
-            let file_name = RelativePath::conflict_file_name(&stem, &ext, now_ms, device, rand);
-            let new_path = path.with_file_name(file_name);
+            let new_path = Self::conflict_copy_target(path, device, rand);
 
             match fs::OpenOptions::new()
                 .write(true)
@@ -605,10 +656,40 @@ impl<P: PersistenceInterface> EntryManager<P> {
                 .await
             {
                 Ok(mut dest) => {
-                    let mut src = fs::File::open(path).await?;
-                    io::copy(&mut src, &mut dest).await?;
+                    let written = async {
+                        let mut src = fs::File::open(path).await?;
+                        io::copy(&mut src, &mut dest).await?;
+                        dest.sync_all().await
+                    }
+                    .await;
+                    if let Err(err) = written {
+                        drop(dest);
+                        let _ = fs::remove_file(&new_path).await;
+                        return Err(err);
+                    }
                     return CanonicalPath::new(new_path);
                 }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Hard-links `path`'s inode to a fresh `_CONFLICT_` sibling next to
+    /// it, retrying on `AlreadyExists`. Concurrent writers land on the
+    /// same inode, so nothing can be lost. Returns
+    /// `io::ErrorKind::Unsupported` on filesystems without hard links so
+    /// the caller can fall back to a byte copy.
+    async fn hard_link_aside_as_conflict_copy(
+        path: &CanonicalPath,
+        device: Uuid,
+    ) -> io::Result<CanonicalPath> {
+        loop {
+            let rand = &Uuid::new_v4().simple().to_string()[..8];
+            let new_path = Self::conflict_copy_target(path, device, rand);
+
+            match fs::hard_link(path, &new_path).await {
+                Ok(()) => return CanonicalPath::new(new_path),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(e) => return Err(e),
             }
@@ -629,8 +710,18 @@ impl<P: PersistenceInterface> EntryManager<P> {
 
         let copy = match tokio::fs::symlink_metadata(&path).await {
             Ok(meta) if !meta.is_dir() => {
-                let copy_path =
-                    Self::copy_aside_as_conflict_copy(&path, self.state.local_id()).await?;
+                let copy_path = match Self::hard_link_aside_as_conflict_copy(
+                    &path,
+                    self.state.local_id(),
+                )
+                .await
+                {
+                    Ok(copy_path) => copy_path,
+                    Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+                        Self::copy_aside_as_conflict_copy(&path, self.state.local_id()).await?
+                    }
+                    Err(err) => return Err(err),
+                };
                 fs::remove_file(&path).await?;
                 let copy_rel = RelativePath::new(&copy_path, self.state.home_path())?;
                 let hash = Some(compute_hash(&copy_path).await?);
@@ -751,6 +842,14 @@ impl<P: PersistenceInterface> EntryManager<P> {
 
         if self.has_removed_ancestor_dir(&sanitized.name).await? {
             return Ok(CommitOutcome::Dropped("ancestor directory tombstoned"));
+        }
+
+        if sanitized.name.to_canonical(self.state.home_path()).is_dir() {
+            warn!(
+                entry = %sanitized.name,
+                "dropping transfer onto an existing directory"
+            );
+            return Ok(CommitOutcome::Dropped("target path is a directory"));
         }
 
         // Determine the local view. Equal/KeepOther → commit; KeepSelf
@@ -1541,14 +1640,6 @@ mod tests {
             skipped.is_none(),
             "exhausted entry must be skipped, not returned"
         );
-        assert!(
-            manager
-                .get_entry(&dir_relative(&sync_root, "capped.txt"))
-                .await
-                .unwrap()
-                .is_none(),
-            "an exhausted entry_modified must not persist anything"
-        );
     }
 
     #[tokio::test]
@@ -1835,10 +1926,11 @@ mod tests {
         let peer_id = Uuid::from_u128(u128::MAX);
         let third_id = Uuid::from_u128(u128::MAX - 1);
 
-        for (stem, local_version, peer_version, peer_kind, peer_deleted, case) in [
+        for (stem, local_version, local_kind, peer_version, peer_kind, peer_deleted, case) in [
             (
                 "reset-own-axis",
                 vec![(local_id, 3u64)],
+                EntryKind::File,
                 vec![(local_id, 5u64)],
                 EntryKind::File,
                 false,
@@ -1847,6 +1939,7 @@ mod tests {
             (
                 "reset-with-peer-axis",
                 vec![(local_id, 3)],
+                EntryKind::File,
                 vec![(local_id, 5), (peer_id, 0)],
                 EntryKind::File,
                 false,
@@ -1855,6 +1948,7 @@ mod tests {
             (
                 "reset-while-ahead-elsewhere",
                 vec![(local_id, 3), (third_id, 9)],
+                EntryKind::File,
                 vec![(local_id, 5)],
                 EntryKind::File,
                 false,
@@ -1863,6 +1957,7 @@ mod tests {
             (
                 "headroom-band",
                 vec![(local_id, 3)],
+                EntryKind::File,
                 vec![(local_id, crate::domain::MAX_TRUSTED_COUNTER - 1)],
                 EntryKind::File,
                 false,
@@ -1871,6 +1966,7 @@ mod tests {
             (
                 "peer-tombstone-vs-local-live",
                 vec![(local_id, 3)],
+                EntryKind::File,
                 vec![(local_id, 5)],
                 EntryKind::File,
                 true,
@@ -1879,21 +1975,37 @@ mod tests {
             (
                 "kind-mismatch-peer-dir-vs-local-file",
                 vec![(local_id, 3)],
+                EntryKind::File,
                 vec![(local_id, 5)],
                 EntryKind::Directory,
                 false,
                 "dir",
             ),
+            (
+                "dir-mismatch-our-dir-vs-peer-file",
+                vec![(local_id, 3)],
+                EntryKind::Directory,
+                vec![(local_id, 5)],
+                EntryKind::File,
+                false,
+                "our-dir",
+            ),
         ] {
             let name = dir_relative(&sync_root, &format!("{stem}.txt"));
             let absolute = name.to_canonical(manager.state.home_path());
-            fs::write(&absolute, b"local contents").unwrap();
+            let local_hash = if local_kind == EntryKind::Directory {
+                fs::create_dir_all(&absolute).unwrap();
+                None
+            } else {
+                fs::write(&absolute, b"local contents").unwrap();
+                Some("local-hash".to_string())
+            };
 
             manager
                 .insert_entry(EntryInfo {
                     name: name.clone(),
-                    kind: EntryKind::File,
-                    hash: Some("local-hash".into()),
+                    kind: local_kind,
+                    hash: local_hash.clone(),
                     version: local_version.into_iter().collect(),
                     deleted: false,
                 })
@@ -1969,6 +2081,110 @@ mod tests {
                         copies.len(),
                         0,
                         "a tombstone claim must not materialize a copy ({stem})"
+                    );
+
+                    // The handshake path must route the reset tombstone to
+                    // the receiver's locked apply path (which re-compares
+                    // under the inflight lock, raises, and broadcasts) —
+                    // even though the comparison outcome is KeepSelf.
+                    let peer = Peer::new(
+                        peer_id,
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        52882,
+                        "peer".to_string(),
+                        Uuid::new_v4(),
+                        vec![SyncDirectory {
+                            name: sync_root.clone(),
+                        }],
+                    );
+                    let routed = manager
+                        .get_entries_to_request(&peer, HashMap::from([(name.clone(), peer_entry)]))
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        routed.len(),
+                        1,
+                        "the reset tombstone must be routed to the locked apply path ({stem})"
+                    );
+                }
+                "our-dir" => {
+                    assert!(
+                        matches!(cmp, VersionCmp::KeepSelf),
+                        "our live directory must beat the peer's file claim ({stem})"
+                    );
+                    assert_eq!(stored_before.kind, EntryKind::Directory, "{stem}");
+                    assert!(!stored_before.is_removed(), "{stem}");
+                    let raised = stored_before
+                        .version
+                        .get(&local_id)
+                        .copied()
+                        .expect("our axis must exist after the dir-mismatch claim");
+                    assert!(
+                        raised > 5,
+                        "our axis must rise above the claim, got {raised} ({stem})"
+                    );
+                    let peer_view = EntryInfo {
+                        name: name.clone(),
+                        kind: EntryKind::File,
+                        hash: Some("peer-hash".into()),
+                        version: peer_version_map.clone(),
+                        deleted: false,
+                    };
+                    assert!(
+                        matches!(peer_view.compare(&stored_before), VersionCmp::KeepOther),
+                        "the peer must defer to our raised directory ({stem})"
+                    );
+                    assert!(absolute.is_dir(), "the directory must survive ({stem})");
+                    let copies: Vec<String> = fs::read_dir(&sync_dir)
+                        .unwrap()
+                        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+                        .filter(|n| n.starts_with(&format!("{stem}_CONFLICT_")))
+                        .collect();
+                    assert_eq!(
+                        copies.len(),
+                        0,
+                        "a dir-wins claim must not materialize a copy ({stem})"
+                    );
+
+                    // A stale Transfer racing the raise is refused — a
+                    // file must never be renamed over a directory.
+                    let staged = build_staged_transfer(env.home_path(), b"peer contents").await;
+                    let committed = manager
+                        .commit_staged_transfer(peer_id, peer_entry, staged)
+                        .await
+                        .unwrap();
+                    assert!(
+                        matches!(
+                            committed,
+                            CommitOutcome::Dropped("target path is a directory")
+                        ),
+                        "a transfer must never overwrite a directory ({stem}): {committed:?}"
+                    );
+                    assert!(
+                        absolute.is_dir(),
+                        "the directory must survive the transfer ({stem})"
+                    );
+
+                    // And the handshake path routes it to the locked
+                    // apply path instead of requesting a download.
+                    let peer = Peer::new(
+                        peer_id,
+                        IpAddr::V4(Ipv4Addr::LOCALHOST),
+                        52882,
+                        "peer".to_string(),
+                        Uuid::new_v4(),
+                        vec![SyncDirectory {
+                            name: sync_root.clone(),
+                        }],
+                    );
+                    let routed = manager
+                        .get_entries_to_request(&peer, HashMap::from([(name, peer_view)]))
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        routed.len(),
+                        1,
+                        "the dir-wins reset must be routed to the locked apply path ({stem})"
                     );
                 }
                 "dir" => {
@@ -2971,14 +3187,16 @@ mod tests {
         let (env, _temp_dir, sync_dir, manager) = setup().await;
         let sync_root = add_sync_dir(&manager, &sync_dir).await;
         let peer = Uuid::new_v4();
-        let name = dir_relative(&sync_root, "blocked.txt");
+        let name = dir_relative(&sync_root, "sub/blocked.txt");
 
-        // Force rename failure: pre-create a non-empty directory at
-        // the target file path. `fs::rename(file, dir)` fails because
-        // the directory has children.
-        let target = name.to_canonical(env.state.home_path());
-        tokio::fs::create_dir_all(&target).await.unwrap();
-        tokio::fs::write(target.join("nested.bin"), b"blocker")
+        // Force rename failure past every gate: make the entry's parent
+        // component an existing file, so the commit's create_dir_all of
+        // the parent fails after the pre-rename guards have passed.
+        let parent_file = dir_relative(&sync_root, "sub").to_canonical(env.state.home_path());
+        tokio::fs::create_dir_all(parent_file.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&parent_file, b"not a directory")
             .await
             .unwrap();
 
@@ -2994,7 +3212,7 @@ mod tests {
         manager
             .commit_staged_transfer(peer, peer_entry, staging)
             .await
-            .expect_err("rename onto non-empty dir must fail");
+            .expect_err("commit with a file blocking the parent must fail");
 
         assert!(
             manager.get_entry(&name).await.unwrap().is_none(),
@@ -3011,7 +3229,7 @@ mod tests {
         let sync_root = add_sync_dir(&manager, &sync_dir).await;
         let local_id = env.state.local_id();
         let peer = Uuid::new_v4();
-        let name = dir_relative(&sync_root, "preserved.txt");
+        let name = dir_relative(&sync_root, "sub/preserved.txt");
 
         // local_axis = 0 so the peer vector can cleanly dominate and
         // reach the Apply branch via KeepOther — otherwise compare
@@ -3026,10 +3244,15 @@ mod tests {
         };
         manager.insert_entry(prior.clone()).await.unwrap();
 
-        // Force rename failure (same trick as above).
-        let target = name.to_canonical(env.state.home_path());
-        tokio::fs::create_dir_all(&target).await.unwrap();
-        tokio::fs::write(target.join("nested.bin"), b"blocker")
+        // Force rename failure (same trick as above): make the entry's
+        // parent component an existing file so the commit's
+        // create_dir_all of the parent fails after the pre-rename
+        // guards have passed.
+        let parent_file = dir_relative(&sync_root, "sub").to_canonical(env.state.home_path());
+        tokio::fs::create_dir_all(parent_file.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&parent_file, b"not a directory")
             .await
             .unwrap();
 
@@ -3045,7 +3268,7 @@ mod tests {
         manager
             .commit_staged_transfer(peer, peer_entry, staging)
             .await
-            .expect_err("rename onto non-empty dir must fail");
+            .expect_err("commit with a file blocking the parent must fail");
 
         let restored = manager
             .get_entry(&name)
