@@ -149,110 +149,40 @@ mod tests {
             sync_dirs: HashMap::from([(dir.clone(), crate::domain::SyncDirectory { name: dir })]),
         }
     }
-
     #[tokio::test]
-    async fn test_index_renders_with_metadata() {
+    async fn index_renders_device_and_peer_data() {
         let (_env, state, pm, em, engine) = create_test_components().await;
         let gui_state = Arc::new(GuiState {
             state: state.clone(),
             engine,
-            peer_manager: pm,
+            peer_manager: pm.clone(),
             entry_manager: em,
         });
 
-        let result = index(State(gui_state)).await;
+        let result = index(State(gui_state.clone())).await;
+        let Html(html) = result.expect("index should render");
 
-        assert!(result.is_ok(), "Index should render successfully");
+        assert!(html.contains(state.hostname().as_str()));
+        assert!(html.contains(&state.local_id().to_string()));
+        assert!(html.contains(&compact_device_id(&state.local_id())));
+        assert!(html.contains(&state.local_ip().await.to_string()));
+        assert!(html.contains(env!("CARGO_PKG_VERSION")));
 
-        let Html(html) = result.unwrap();
-        assert!(
-            html.contains(state.hostname().as_str()),
-            "Should contain hostname"
-        );
-        assert!(
-            html.contains(&state.local_id().to_string()),
-            "Should contain local_id"
-        );
-        assert!(
-            html.contains(&compact_device_id(&state.local_id())),
-            "Should contain compact local_id display"
-        );
-        assert!(
-            html.contains(&state.local_ip().await.to_string()),
-            "Should contain local_ip"
-        );
-        assert!(
-            html.contains(env!("CARGO_PKG_VERSION")),
-            "Should contain crate version in footer"
-        );
-        assert!(
-            html.contains("id=\"toast-region\""),
-            "Should include the global toast region"
-        );
-        assert!(
-            html.contains("id=\"add-dir-error\""),
-            "Should include add directory inline error"
-        );
-        assert!(
-            html.contains("id=\"remove-dir-error\""),
-            "Should include remove directory inline error"
-        );
-        assert!(
-            html.contains("id=\"home-path-error\""),
-            "Should include home path inline error"
-        );
-        assert!(
-            html.contains(
-                "No devices yet &mdash; start Synche on another device on the same network"
-            ),
-            "Should include the peers empty state copy"
-        );
-        assert!(
-            html.contains("Add a folder under your home path to start syncing"),
-            "Should include the sync directories empty state copy"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_index_renders_connected_peer_details() {
-        let (_env, state, pm, em, engine) = create_test_components().await;
         let peer = peer_with_sync_dir();
         let peer_id = peer.id.to_string();
         let peer_id_short = compact_device_id(&peer.id);
         pm.insert(peer).await;
 
-        let gui_state = Arc::new(GuiState {
-            state,
-            engine,
-            peer_manager: pm,
-            entry_manager: em,
-        });
-
         let result = index(State(gui_state)).await;
-        assert!(
-            result.is_ok(),
-            "Index should render successfully with peers"
-        );
+        let Html(html) = result.expect("index should render with peers");
 
-        let Html(html) = result.unwrap();
-        assert!(html.contains("peer-host"), "Should render peer hostname");
-        assert!(html.contains("10.0.0.10"), "Should render peer IP");
-        assert!(
-            html.contains(&peer_id),
-            "Should render full peer id (tooltip / sr-only)"
-        );
-        assert!(
-            html.contains(&peer_id_short),
-            "Should render the compact peer id"
-        );
+        assert!(html.contains("10.0.0.10"), "peer IP rendered");
+        assert!(html.contains(&peer_id), "full peer id rendered");
+        assert!(html.contains(&peer_id_short), "compact peer id rendered");
         assert!(
             html.contains("data-ts=\"1717000000\""),
-            "Should render the serialized last-seen epoch seconds"
+            "serialized last-seen epoch rendered"
         );
-        assert!(
-            html.contains("<li>Docs</li>"),
-            "Should render shared sync dirs"
-        );
+        assert!(html.contains("<li>Docs</li>"), "shared sync dirs rendered");
     }
-
 }

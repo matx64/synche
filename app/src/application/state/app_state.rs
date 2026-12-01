@@ -545,9 +545,8 @@ fn sweep_stale_requests(map: &mut HashMap<PendingTransferKey, Instant>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::utils::test_support::test_env;
+    use crate::utils::test_support::{test_env, test_env_with_dirs};
     use tempfile::TempDir;
-
 
     #[tokio::test]
     async fn test_local_id_persistence() {
@@ -571,205 +570,101 @@ mod tests {
     }
 
     #[test]
-    fn resolve_ports_falls_back_to_defaults_when_empty() {
-        let ports = resolve_ports(&PortOverrides::default(), &PortOverrides::default());
-        assert_eq!(ports.http, DEFAULT_HTTP_PORT);
-        assert_eq!(ports.presence, DEFAULT_PRESENCE_PORT);
-        assert_eq!(ports.transport, DEFAULT_TRANSPORT_PORT);
-    }
+    fn resolve_ports_precedence() {
+        let defaults = resolve_ports(&PortOverrides::default(), &PortOverrides::default());
+        assert_eq!(defaults.http, DEFAULT_HTTP_PORT);
+        assert_eq!(defaults.presence, DEFAULT_PRESENCE_PORT);
+        assert_eq!(defaults.transport, DEFAULT_TRANSPORT_PORT);
 
-    #[test]
-    fn resolve_ports_config_overrides_default() {
         let cfg = PortOverrides {
             http: Some(1111),
             presence: Some(2222),
             transport: Some(3333),
         };
-        let ports = resolve_ports(&PortOverrides::default(), &cfg);
-        assert_eq!(ports.http, 1111);
-        assert_eq!(ports.presence, 2222);
-        assert_eq!(ports.transport, 3333);
-    }
+        let from_cfg = resolve_ports(&PortOverrides::default(), &cfg);
+        assert_eq!(from_cfg.http, 1111);
+        assert_eq!(from_cfg.presence, 2222);
+        assert_eq!(from_cfg.transport, 3333);
 
-    #[test]
-    fn resolve_ports_cli_overrides_config_and_default() {
         let cli = PortOverrides {
             http: Some(9999),
             presence: None,
             transport: None,
         };
-        let cfg = PortOverrides {
+        let cfg_without_transport = PortOverrides {
             http: Some(1111),
             presence: Some(2222),
             transport: None,
         };
-        let ports = resolve_ports(&cli, &cfg);
-        // CLI wins for http.
-        assert_eq!(ports.http, 9999);
-        // Config wins for presence (CLI unset).
-        assert_eq!(ports.presence, 2222);
-        // Default wins for transport (both unset).
-        assert_eq!(ports.transport, DEFAULT_TRANSPORT_PORT);
+        let mixed = resolve_ports(&cli, &cfg_without_transport);
+        assert_eq!(mixed.http, 9999, "CLI wins where set");
+        assert_eq!(mixed.presence, 2222, "config wins where CLI is unset");
+        assert_eq!(
+            mixed.transport, DEFAULT_TRANSPORT_PORT,
+            "default wins where both are unset"
+        );
     }
 
     #[tokio::test]
-    async fn test_validate_home_path_creates_missing_dir() {
-        let temp = TempDir::new().unwrap();
-        let new_dir = temp.path().join("new_directory");
+    async fn validate_home_path() {
         let env = test_env().await;
-
-        assert!(!new_dir.exists(), "Directory should not exist initially");
-
-        let result = env
-            .state
-            .validate_home_path(new_dir.to_str().unwrap())
-            .await;
-        assert!(result.is_ok(), "Should create missing directory");
-
-        assert!(new_dir.exists(), "Directory should have been created");
-        assert!(new_dir.is_dir(), "Created path should be a directory");
-    }
-
-    #[tokio::test]
-    async fn test_validate_home_path_creates_nested_dirs() {
         let temp = TempDir::new().unwrap();
-        let nested_dir = temp.path().join("level1").join("level2").join("level3");
-        let env = test_env().await;
 
-        assert!(!nested_dir.exists());
-
-        let result = env
-            .state
-            .validate_home_path(nested_dir.to_str().unwrap())
-            .await;
-        assert!(result.is_ok(), "Should create nested directories");
-
-        assert!(nested_dir.exists());
-        assert!(nested_dir.is_dir());
-    }
-
-    #[tokio::test]
-    async fn test_validate_home_path_rejects_file() {
-        let temp = TempDir::new().unwrap();
         let file_path = temp.path().join("file.txt");
         tokio::fs::write(&file_path, "test content").await.unwrap();
-        let env = test_env().await;
 
-        assert!(file_path.exists());
-        assert!(file_path.is_file());
+        // (label, path segments under temp, expect_ok)
+        let cases = [
+            ("missing dir is created", vec!["new_directory"], true),
+            (
+                "nested dirs are created",
+                vec!["level1", "level2", "level3"],
+                true,
+            ),
+            ("path with spaces", vec!["my sync folder"], true),
+            ("existing dir is accepted", vec![], true),
+            ("existing file is rejected", vec!["file.txt"], false),
+        ];
 
-        let result = env
-            .state
-            .validate_home_path(file_path.to_str().unwrap())
-            .await;
-        assert!(result.is_err(), "Should reject file path");
+        for (label, segments, expect_ok) in cases {
+            let path = segments
+                .iter()
+                .fold(temp.path().to_path_buf(), |p, s| p.join(s));
+            let result = env.state.validate_home_path(path.to_str().unwrap()).await;
 
-        let err = result.unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(err.to_string().contains("not a directory"));
-    }
-
-    #[tokio::test]
-    async fn test_validate_home_path_accepts_unique_directory() {
-        // Previously this test wrote to `./test_relative` in the workspace
-        // CWD, which is process-global and races between concurrent tests.
-        // Test the same code path (`fs::create_dir_all` + `canonicalize`)
-        // with a guaranteed-unique absolute path instead.
-        let temp = TempDir::new().unwrap();
-        let unique = temp.path().join(format!("test_path_{}", Uuid::new_v4()));
-        let env = test_env().await;
-
-        let result = env.state.validate_home_path(unique.to_str().unwrap()).await;
-        assert!(result.is_ok(), "Should handle freshly-created paths");
-        assert!(unique.exists());
-    }
-
-    #[tokio::test]
-    async fn test_validate_home_path_with_spaces() {
-        let temp = TempDir::new().unwrap();
-        let dir_with_spaces = temp.path().join("my sync folder");
-        let env = test_env().await;
-
-        let result = env
-            .state
-            .validate_home_path(dir_with_spaces.to_str().unwrap())
-            .await;
-        assert!(result.is_ok(), "Should handle paths with spaces");
-
-        assert!(dir_with_spaces.exists());
-    }
-
-    #[tokio::test]
-    async fn test_validate_home_path_valid_existing_dir() {
-        let temp = TempDir::new().unwrap();
-        let env = test_env().await;
-
-        let result = env
-            .state
-            .validate_home_path(temp.path().to_str().unwrap())
-            .await;
-        assert!(result.is_ok(), "Should accept existing directory");
-
-        let canonical = result.unwrap();
-        assert!(canonical.exists());
-        assert!(canonical.is_dir());
-    }
-
-    #[tokio::test]
-    async fn test_contains_sync_dir_existing() {
-        let env = test_env().await;
-
-        let dirs: Vec<RelativePath> = env.state.sync_dirs.read().await.keys().cloned().collect();
-
-        if let Some(dir) = dirs.first() {
-            assert!(
-                env.state.contains_sync_dir(dir).await,
-                "Should find existing sync directory"
-            );
+            if expect_ok {
+                let canonical = result.unwrap_or_else(|e| panic!("{label}: {e}"));
+                assert!(canonical.exists(), "{label}");
+                assert!(canonical.is_dir(), "{label}");
+            } else {
+                let err = result.expect_err(label);
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{label}");
+                assert!(err.to_string().contains("not a directory"), "{label}");
+            }
         }
     }
 
     #[tokio::test]
-    async fn test_is_under_sync_dir_direct_child() {
-        let env = test_env().await;
-
-        let dirs: Vec<RelativePath> = env.state.sync_dirs.read().await.keys().cloned().collect();
-
-        if let Some(dir) = dirs.first() {
-            let child_path = RelativePath::from(format!(
-                "{}/subdir/file.txt",
-                <RelativePath as AsRef<str>>::as_ref(dir)
-            ));
-            assert!(
-                env.state.is_under_sync_dir(&child_path).await,
-                "File under sync dir should be detected"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_is_under_sync_dir_exact_match() {
-        let env = test_env().await;
-
-        let dirs: Vec<RelativePath> = env.state.sync_dirs.read().await.keys().cloned().collect();
-
-        if let Some(dir) = dirs.first() {
-            assert!(
-                env.state.is_under_sync_dir(dir).await,
-                "Sync dir itself should match is_under_sync_dir"
-            );
-        }
-    }
-
-    /// Verifies the component-aware boundary check. A configured sync dir
-    /// `foo` must NOT match a sibling path like `foobar/file.txt`.
-    #[tokio::test]
-    async fn is_under_sync_dir_does_not_match_string_prefix_siblings() {
-        let env = crate::utils::test_support::test_env_with_dirs(&["foo"]).await;
+    async fn sync_dir_scope_predicates() {
+        let env = test_env_with_dirs(&["foo"]).await;
 
         assert!(
-            env.state.is_under_sync_dir(&"foo/file.txt".into()).await,
-            "child path under foo/ should match"
+            env.state.contains_sync_dir(&"foo".into()).await,
+            "an exact configured dir matches contains_sync_dir"
+        );
+        assert!(
+            !env.state.contains_sync_dir(&"bar".into()).await,
+            "an unconfigured dir does not match"
+        );
+        assert!(
+            env.state.is_under_sync_dir(&"foo".into()).await,
+            "the sync dir itself matches is_under_sync_dir"
+        );
+        assert!(
+            env.state
+                .is_under_sync_dir(&"foo/subdir/file.txt".into())
+                .await,
+            "a direct child path matches"
         );
         assert!(
             !env.state.is_under_sync_dir(&"foobar/file.txt".into()).await,
@@ -778,23 +673,69 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_add_dir_to_config_duplicate_prevention() {
-        let env = test_env().await;
+    async fn config_rewrites_preserve_ports_and_http_blocks() {
+        let env = test_env_with_dirs(&["Default Folder"]).await;
+        let state = &env.state;
+        let config_file = env.dirs.config_file();
 
-        let dirs: Vec<RelativePath> = env.state.sync_dirs.read().await.keys().cloned().collect();
+        let seeded = format!(
+            "home_path = \"{}\"\n\
+             [ports]\nhttp = 1111\npresence = 2222\ntransport = 3333\n\
+             [http]\nbind = \"127.0.0.1\"\n\
+             [[directory]]\nname = \"Default Folder\"\n",
+            env.home_path().display()
+        );
+        tokio::fs::write(&config_file, &seeded).await.unwrap();
 
-        if let Some(existing_dir) = dirs.first() {
-            let result = env.state.add_dir_to_config(existing_dir).await;
-
-            assert!(result.is_ok(), "Should not error on duplicate");
+        let assert_preserved = |contents: String, rewrite: &str| {
+            assert!(contents.contains("[ports]"), "{rewrite} dropped [ports]");
             assert!(
-                !result.unwrap(),
-                "Should return false for duplicate directory"
+                contents.contains("http = 1111"),
+                "{rewrite} dropped ports.http"
             );
-        }
+            assert!(
+                contents.contains("presence = 2222"),
+                "{rewrite} dropped ports.presence"
+            );
+            assert!(
+                contents.contains("transport = 3333"),
+                "{rewrite} dropped ports.transport"
+            );
+            assert!(contents.contains("[http]"), "{rewrite} dropped [http]");
+            assert!(
+                contents.contains("bind = \"127.0.0.1\""),
+                "{rewrite} dropped http.bind"
+            );
+        };
+
+        let added: RelativePath = "Added Folder".into();
+        assert!(state.add_dir_to_config(&added).await.unwrap());
+        // In production the config watcher repopulates the in-memory map
+        // from the rewritten file; mirror that so the remove rewrite runs.
+        state.sync_dirs.write().await.insert(
+            added.clone(),
+            SyncDirectory {
+                name: added.clone(),
+            },
+        );
+        let contents = tokio::fs::read_to_string(&config_file).await.unwrap();
+        assert_preserved(contents.clone(), "add_dir_to_config");
+        assert!(contents.contains("Added Folder"));
+
+        state.remove_dir_from_config(&added).await.unwrap();
+        let contents = tokio::fs::read_to_string(&config_file).await.unwrap();
+        assert_preserved(contents.clone(), "remove_dir_from_config");
+        assert!(!contents.contains("Added Folder"));
+
+        let new_home = env.home_path().join("new-home");
+        state
+            .set_home_path_in_config(new_home.to_str().unwrap().to_string())
+            .await
+            .unwrap();
+        let contents = tokio::fs::read_to_string(&config_file).await.unwrap();
+        assert_preserved(contents.clone(), "set_home_path_in_config");
+        assert!(contents.contains("new-home"));
     }
-
-
 
     #[tokio::test]
     async fn remote_write_mark_round_trip() {
@@ -815,72 +756,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_request_claim_is_consumed_once() {
-        let env = test_env().await;
-        let peer = Uuid::new_v4();
-        let name: RelativePath = "sync/payload.bin".into();
-
-        env.state.register_pending_request(peer, name.clone()).await;
-
-        assert!(
-            env.state
-                .claim_pending_request_for_staging(peer, &name)
-                .await,
-            "live pending request should become a staging claim"
-        );
-        assert!(
-            env.state.take_pending_request(peer, &name).await,
-            "application should consume the staging claim"
-        );
-        assert!(
-            !env.state.take_pending_request(peer, &name).await,
-            "staging claim must be one-shot"
-        );
-    }
-
-    #[tokio::test]
-    async fn duplicate_pending_request_claims_fail() {
-        let env = test_env().await;
-        let peer = Uuid::new_v4();
-        let name: RelativePath = "sync/payload.bin".into();
-
-        env.state.register_pending_request(peer, name.clone()).await;
-        assert!(
-            env.state
-                .claim_pending_request_for_staging(peer, &name)
-                .await
-        );
-        assert!(
-            !env.state
-                .claim_pending_request_for_staging(peer, &name)
-                .await,
-            "a second transfer cannot reuse the same request"
-        );
-    }
-
-    #[tokio::test]
-    async fn expired_pending_request_cannot_be_claimed() {
+    async fn pending_request_claims() {
         let env = test_env().await;
         let state = &env.state;
         let peer = Uuid::new_v4();
-        let name: RelativePath = "sync/stale.bin".into();
+        let name: RelativePath = "sync/payload.bin".into();
 
-        {
-            let mut registry = state.pending_transfers.lock().await;
-            registry.requests.insert(
-                (peer, name.clone()),
-                Instant::now() - PENDING_REQUEST_TTL - Duration::from_secs(1),
-            );
-        }
-
+        state.register_pending_request(peer, name.clone()).await;
+        assert!(
+            state.claim_pending_request_for_staging(peer, &name).await,
+            "live pending request should become a staging claim"
+        );
         assert!(
             !state.claim_pending_request_for_staging(peer, &name).await,
-            "expired request must not become a staging claim"
+            "a second transfer cannot reuse the same request"
+        );
+        assert!(
+            state.take_pending_request(peer, &name).await,
+            "application should consume the staging claim"
         );
         assert!(
             !state.take_pending_request(peer, &name).await,
+            "staging claim must be one-shot"
+        );
+
+        let stale: RelativePath = "sync/stale.bin".into();
+        {
+            let mut registry = state.pending_transfers.lock().await;
+            registry.requests.insert(
+                (peer, stale.clone()),
+                Instant::now() - PENDING_REQUEST_TTL - Duration::from_secs(1),
+            );
+        }
+        assert!(
+            !state.claim_pending_request_for_staging(peer, &stale).await,
+            "expired request must not become a staging claim"
+        );
+        assert!(
+            !state.take_pending_request(peer, &stale).await,
             "expired request must not be consumed later"
         );
     }
-
 }

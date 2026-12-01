@@ -1460,40 +1460,40 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn build_dir_excludes_git_directory() {
-        let (_env, _temp_dir, sync_dir, manager) = setup().await;
+    /// A directory peer-vs-self conflict can't be materialized as a file,
+    /// so it falls through to the peer-wins branch. Use files so we can
+    /// also assert the on-disk conflict-file side effect.
+    fn dir_relative(sync_root: &RelativePath, leaf: &str) -> RelativePath {
+        format!("{}/{}", &**sync_root, leaf).into()
+    }
 
+    #[tokio::test]
+    async fn git_path_exclusion_boundaries() {
+        let (_env, _temp_dir, sync_dir, manager) = setup().await;
+        let sync_root = add_sync_dir(&manager, &sync_dir).await;
+        let peer_id = Uuid::new_v4();
+
+        // Scan boundary: `.git/` excluded, git-adjacent names survive.
         fs::write(sync_dir.join("notes.txt"), "hello").unwrap();
         fs::write(sync_dir.join(".gitignore"), "*.log").unwrap();
         fs::write(sync_dir.join(".gitattributes"), "* text=auto").unwrap();
-
         fs::create_dir_all(sync_dir.join(".git/objects/ab")).unwrap();
         fs::write(sync_dir.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
         fs::write(sync_dir.join(".git/config"), "[core]").unwrap();
         fs::write(sync_dir.join(".git/objects/ab/cdef"), "obj").unwrap();
 
         let entries = manager.build_dir(sync_dir).await.unwrap();
-
         let names: Vec<&str> = entries.keys().map(|p| p.as_ref()).collect();
-
         assert!(names.iter().any(|n| n.ends_with("/notes.txt")));
         assert!(names.iter().any(|n| n.ends_with("/.gitignore")));
         assert!(names.iter().any(|n| n.ends_with("/.gitattributes")));
-
         for name in &names {
             assert!(
                 !name.contains("/.git/") && !name.ends_with("/.git"),
                 "unexpected .git entry: {name}"
             );
         }
-    }
 
-    #[tokio::test]
-    async fn get_entries_to_request_ignores_git_peer_entries() {
-        let (_env, _temp_dir, sync_dir, manager) = setup().await;
-        let sync_root = add_sync_dir(&manager, &sync_dir).await;
-        let peer_id = Uuid::new_v4();
         let peer = Peer::new(
             peer_id,
             IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -1504,42 +1504,47 @@ mod tests {
                 name: sync_root.clone(),
             }],
         );
-
         let git_name: RelativePath = format!("{}/.git/config", &*sync_root).into();
         let normal_name: RelativePath = format!("{}/notes.txt", &*sync_root).into();
-        let git_entry = entry(git_name.clone(), Some("git-hash"), peer_id);
-        let normal_entry = entry(normal_name.clone(), Some("notes-hash"), peer_id);
-        let peer_entries =
-            HashMap::from([(git_name, git_entry), (normal_name.clone(), normal_entry)]);
 
-        let entries = manager
+        // Request-selection boundary: only the non-git entry is requested.
+        let peer_entries = HashMap::from([
+            (
+                git_name.clone(),
+                entry(git_name.clone(), Some("git-hash"), peer_id),
+            ),
+            (
+                normal_name.clone(),
+                entry(normal_name.clone(), Some("notes-hash"), peer_id),
+            ),
+        ]);
+        let to_request = manager
             .get_entries_to_request(&peer, peer_entries)
             .await
             .unwrap();
+        assert_eq!(to_request.len(), 1);
+        assert_eq!(to_request[0].name, normal_name);
 
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].name, normal_name);
-    }
-
-    #[tokio::test]
-    async fn handle_metadata_ignores_git_peer_entries() {
-        let (_env, _temp_dir, sync_dir, manager) = setup().await;
-        let sync_root = add_sync_dir(&manager, &sync_dir).await;
-        let peer_id = Uuid::new_v4();
-        let git_name: RelativePath = format!("{}/.git/config", &*sync_root).into();
-        let peer_entry = entry(git_name.clone(), Some("git-hash"), peer_id);
-
-        let cmp = manager.handle_metadata(peer_id, &peer_entry).await.unwrap();
-
+        // Metadata boundary: a git path is ignored and never persisted.
+        let cmp = manager
+            .handle_metadata(peer_id, &entry(git_name.clone(), Some("git-hash"), peer_id))
+            .await
+            .unwrap();
         assert!(matches!(cmp, VersionCmp::KeepSelf));
         assert!(manager.get_entry(&git_name).await.unwrap().is_none());
-    }
 
-    /// A directory peer-vs-self conflict can't be materialized as a file,
-    /// so it falls through to the peer-wins branch. Use files so we can
-    /// also assert the on-disk conflict-file side effect.
-    fn dir_relative(sync_root: &RelativePath, leaf: &str) -> RelativePath {
-        format!("{}/{}", &**sync_root, leaf).into()
+        // Handshake boundary: stale git rows are excluded from advertisement.
+        manager
+            .insert_entry(entry(git_name.clone(), Some("git-hash"), peer_id))
+            .await
+            .unwrap();
+        manager
+            .insert_entry(entry(normal_name.clone(), Some("notes-hash"), peer_id))
+            .await
+            .unwrap();
+        let data = manager.get_handshake_data().await.unwrap();
+        assert!(!data.entries.contains_key(&git_name));
+        assert!(data.entries.contains_key(&normal_name));
     }
 
     #[tokio::test]
@@ -1760,24 +1765,26 @@ mod tests {
         );
     }
 
+    /// When the local copy already dominates on every axis, the peer's
+    /// metadata is rejected (no overwrite, no conflict file).
     #[tokio::test]
-    async fn handle_conflict_removed_local_vs_live_peer_keeps_peer() {
+    async fn handle_conflict_delete_vs_edit() {
         let (_env, _temp_dir, sync_dir, manager) = setup().await;
         let sync_root = add_sync_dir(&manager, &sync_dir).await;
+        let local_id = manager.state.local_id();
         let peer_id = Uuid::new_v4();
-        let name = dir_relative(&sync_root, "x.txt");
 
-        let mut local = EntryInfo {
-            name: name.clone(),
+        // A local delete conflicting with a live peer edit keeps the peer.
+        let mut removed_local = EntryInfo {
+            name: dir_relative(&sync_root, "x.txt"),
             kind: EntryKind::File,
             hash: None,
-            version: HashMap::from([(manager.state.local_id(), 1)]),
+            version: HashMap::from([(local_id, 1)]),
             deleted: false,
         };
-        local.mark_removed();
-
-        let peer = EntryInfo {
-            name,
+        removed_local.mark_removed();
+        let peer_live = EntryInfo {
+            name: dir_relative(&sync_root, "x.txt"),
             kind: EntryKind::File,
             hash: Some("live-peer".into()),
             version: HashMap::from([(peer_id, 1)]),
@@ -1785,45 +1792,35 @@ mod tests {
         };
 
         let cmp = manager
-            .handle_conflict(&mut local, &peer, peer_id, true, false)
+            .handle_conflict(&mut removed_local, &peer_live, peer_id, true, false)
             .await
             .unwrap();
         assert!(matches!(cmp, VersionCmp::KeepOther));
-    }
 
-    #[tokio::test]
-    async fn handle_conflict_live_local_vs_removed_peer_keeps_local() {
-        let (_env, _temp_dir, sync_dir, manager) = setup().await;
-        let sync_root = add_sync_dir(&manager, &sync_dir).await;
-        let peer_id = Uuid::new_v4();
-        let name = dir_relative(&sync_root, "y.txt");
-
-        let mut local = EntryInfo {
-            name: name.clone(),
+        // A local edit conflicting with a peer delete keeps ours.
+        let mut local_live = EntryInfo {
+            name: dir_relative(&sync_root, "y.txt"),
             kind: EntryKind::File,
             hash: Some("live-local".into()),
-            version: HashMap::from([(manager.state.local_id(), 1)]),
+            version: HashMap::from([(local_id, 1)]),
             deleted: false,
         };
-        let mut peer = EntryInfo {
-            name,
+        let mut peer_delete = EntryInfo {
+            name: dir_relative(&sync_root, "y.txt"),
             kind: EntryKind::File,
             hash: None,
             version: HashMap::from([(peer_id, 1)]),
             deleted: false,
         };
-        peer.mark_removed();
+        peer_delete.mark_removed();
 
         let cmp = manager
-            .handle_conflict(&mut local, &peer, peer_id, true, false)
+            .handle_conflict(&mut local_live, &peer_delete, peer_id, true, false)
             .await
             .unwrap();
         assert!(matches!(cmp, VersionCmp::KeepSelf));
     }
 
-
-    /// When the local copy already dominates on every axis, the peer's
-    /// metadata is rejected (no overwrite, no conflict file).
     #[tokio::test]
     async fn handle_metadata_local_strictly_newer_returns_keep_self() {
         let (_env, _temp_dir, sync_dir, manager) = setup().await;
@@ -2588,7 +2585,6 @@ mod tests {
         assert_eq!(stored.version.get(&local_id), Some(&2));
     }
 
-
     /// A delayed watcher remove event can arrive after
     /// a peer tombstone has already been persisted and unmarked. That
     /// duplicate remove must be a no-op so it does not bump our local
@@ -2713,85 +2709,76 @@ mod tests {
         assert!(data.entries.contains_key(&gone_tombstone));
     }
 
-    /// If a previously-tombstoned file is restored on disk
-    /// (e.g. user pastes it back) before the next startup scan, the
-    /// existing hash-mismatch branch replaces the tombstone with the
-    /// live entry and bumps the local counter so the resurrection
-    /// dominates the tombstone for any peer that still holds it.
+    /// Tombstones must reach peers via the handshake entry
+    /// list so a late-joining or recently-online peer learns the delete
+    /// and removes its own live copy.
     #[tokio::test]
-    async fn build_db_resurrects_file_over_tombstone_when_present() {
+    async fn build_db_resurrection() {
         let (_env, _temp_dir, sync_dir, manager) = setup().await;
         let sync_root = add_sync_dir(&manager, &sync_dir).await;
         let local_id = manager.state.local_id();
-        let name = dir_relative(&sync_root, "restored.txt");
 
-        let mut tombstone = EntryInfo {
-            name: name.clone(),
+        // A file restored on disk replaces its tombstone and bumps the
+        // local counter so the resurrection dominates the prior tombstone.
+        let file_name = dir_relative(&sync_root, "restored.txt");
+        let mut file_tombstone = EntryInfo {
+            name: file_name.clone(),
             kind: EntryKind::File,
             hash: None,
             version: HashMap::from([(local_id, 1)]),
             deleted: false,
         };
-        tombstone.mark_removed();
-        manager.insert_entry(tombstone).await.unwrap();
+        file_tombstone.mark_removed();
+        manager.insert_entry(file_tombstone).await.unwrap();
 
         let live = EntryInfo {
-            name: name.clone(),
+            name: file_name.clone(),
             kind: EntryKind::File,
             hash: Some("live-again".into()),
             version: HashMap::from([(local_id, 0)]),
             deleted: false,
         };
         manager
-            .build_db(HashMap::from([(name.clone(), live)]))
+            .build_db(HashMap::from([(file_name.clone(), live)]))
             .await
             .unwrap();
 
-        let stored = manager.get_entry(&name).await.unwrap().unwrap();
+        let stored = manager.get_entry(&file_name).await.unwrap().unwrap();
         assert_eq!(stored.hash.as_deref(), Some("live-again"));
         assert!(!stored.is_removed());
         assert_eq!(stored.version.get(&local_id), Some(&2));
-    }
 
-    #[tokio::test]
-    async fn build_db_resurrects_directory_over_tombstone_when_present() {
-        let (_env, _temp_dir, sync_dir, manager) = setup().await;
-        let sync_root = add_sync_dir(&manager, &sync_dir).await;
-        let local_id = manager.state.local_id();
-        let name = dir_relative(&sync_root, "restored-dir");
-
-        let mut tombstone = EntryInfo {
-            name: name.clone(),
+        // Same resurrection semantics for a restored directory.
+        let dir_name = dir_relative(&sync_root, "restored-dir");
+        let mut dir_tombstone = EntryInfo {
+            name: dir_name.clone(),
             kind: EntryKind::Directory,
             hash: None,
             version: HashMap::from([(local_id, 1)]),
             deleted: false,
         };
-        tombstone.mark_removed();
-        manager.insert_entry(tombstone).await.unwrap();
+        dir_tombstone.mark_removed();
+        manager.insert_entry(dir_tombstone).await.unwrap();
 
         let live_dir = EntryInfo {
-            name: name.clone(),
+            name: dir_name.clone(),
             kind: EntryKind::Directory,
             hash: None,
             version: HashMap::from([(local_id, 0)]),
             deleted: false,
         };
         manager
-            .build_db(HashMap::from([(name.clone(), live_dir)]))
+            .build_db(HashMap::from([(dir_name.clone(), live_dir)]))
             .await
             .unwrap();
 
-        let stored = manager.get_entry(&name).await.unwrap().unwrap();
+        let stored = manager.get_entry(&dir_name).await.unwrap().unwrap();
         assert_eq!(stored.kind, EntryKind::Directory);
         assert_eq!(stored.hash, None);
         assert!(!stored.is_removed());
         assert_eq!(stored.version.get(&local_id), Some(&2));
     }
 
-    /// Tombstones must reach peers via the handshake entry
-    /// list so a late-joining or recently-online peer learns the delete
-    /// and removes its own live copy.
     #[tokio::test]
     async fn get_handshake_data_includes_tombstones() {
         let (_env, _temp_dir, sync_dir, manager) = setup().await;
@@ -2876,29 +2863,6 @@ mod tests {
         assert_eq!(stored_existing.version.get(&peer_id), Some(&7));
     }
 
-    #[tokio::test]
-    async fn get_handshake_data_excludes_stale_git_entries() {
-        let (_env, _temp_dir, sync_dir, manager) = setup().await;
-        let sync_root = add_sync_dir(&manager, &sync_dir).await;
-        let peer_id = Uuid::new_v4();
-        let git_name: RelativePath = format!("{}/.git/config", &*sync_root).into();
-        let normal_name: RelativePath = format!("{}/notes.txt", &*sync_root).into();
-
-        manager
-            .insert_entry(entry(git_name.clone(), Some("git-hash"), peer_id))
-            .await
-            .unwrap();
-        manager
-            .insert_entry(entry(normal_name.clone(), Some("notes-hash"), peer_id))
-            .await
-            .unwrap();
-
-        let data = manager.get_handshake_data().await.unwrap();
-
-        assert!(!data.entries.contains_key(&git_name));
-        assert!(data.entries.contains_key(&normal_name));
-    }
-
     /// Build a `StagedTransfer` for entry_manager tests. Keeps the
     /// staging directory under the test's own home so the per-test
     /// TempDir cleans it up if `Drop` ever misses (it shouldn't).
@@ -2911,7 +2875,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn copy_staging_to_target_via_temp_replaces_target_after_full_copy() {
+    async fn copy_staging_to_target_via_temp() {
         let env = crate::utils::test_support::test_env().await;
         let parent = env.home_path().join("sync");
         tokio::fs::create_dir_all(&parent).await.unwrap();
@@ -2929,22 +2893,18 @@ mod tests {
             staging.exists(),
             "cross-device fallback copies from staging; StagedTransfer drop cleans it"
         );
-    }
 
-    #[tokio::test]
-    async fn copy_staging_to_target_via_temp_preserves_target_on_copy_failure() {
-        let env = crate::utils::test_support::test_env().await;
-        let parent = env.home_path().join("sync");
-        tokio::fs::create_dir_all(&parent).await.unwrap();
-        let staging = env.home_path().join("missing-staging.bin");
-        let target = parent.join("payload.bin");
+        let missing = env.home_path().join("missing-staging.bin");
         tokio::fs::write(&target, b"old bytes").await.unwrap();
-
-        EntryManager::<SqliteDb>::copy_staging_to_target_via_temp(&staging, &target)
+        EntryManager::<SqliteDb>::copy_staging_to_target_via_temp(&missing, &target)
             .await
             .expect_err("missing staging source must fail");
 
-        assert_eq!(tokio::fs::read(&target).await.unwrap(), b"old bytes");
+        assert_eq!(
+            tokio::fs::read(&target).await.unwrap(),
+            b"old bytes",
+            "a failed copy must preserve the target"
+        );
         let leaked_temp = std::fs::read_dir(&parent).unwrap().any(|entry| {
             entry
                 .unwrap()
@@ -2955,94 +2915,95 @@ mod tests {
         assert!(!leaked_temp, "failed temp copy must be cleaned up");
     }
 
-    /// Metadata is persisted only after the staged file
-    /// has moved into `home_path`. If the move fails, the DB is still
-    /// untouched. Here there was no prior row, so no row should appear.
     #[tokio::test]
-    async fn commit_leaves_db_unchanged_when_rename_fails_no_prior_row() {
-        let (env, _temp_dir, sync_dir, manager) = setup().await;
-        let sync_root = add_sync_dir(&manager, &sync_dir).await;
-        let peer = Uuid::new_v4();
-        let name = dir_relative(&sync_root, "sub/blocked.txt");
+    async fn commit_rename_failure_ordering() {
+        // Metadata is persisted only after the staged bytes move, so a
+        // rename failure must leave the DB untouched on either branch.
+        // A file blocking the `sub` path component forces the failure.
 
-        let parent_file = dir_relative(&sync_root, "sub").to_canonical(env.state.home_path());
-        tokio::fs::create_dir_all(parent_file.parent().unwrap())
-            .await
-            .unwrap();
-        tokio::fs::write(&parent_file, b"not a directory")
-            .await
-            .unwrap();
+        // No prior row: none may appear.
+        {
+            let (env, _temp_dir, sync_dir, manager) = setup().await;
+            let sync_root = add_sync_dir(&manager, &sync_dir).await;
+            let peer = Uuid::new_v4();
+            let name = dir_relative(&sync_root, "sub/blocked.txt");
 
-        let peer_entry = EntryInfo {
-            name: name.clone(),
-            kind: EntryKind::File,
-            hash: Some("peer".into()),
-            version: HashMap::from([(peer, 1)]),
-            deleted: false,
-        };
-        let staging = build_staged_transfer(env.home_path(), b"payload").await;
+            let parent_file = dir_relative(&sync_root, "sub").to_canonical(env.state.home_path());
+            tokio::fs::create_dir_all(parent_file.parent().unwrap())
+                .await
+                .unwrap();
+            tokio::fs::write(&parent_file, b"not a directory")
+                .await
+                .unwrap();
 
-        manager
-            .commit_staged_transfer(peer, peer_entry, staging)
-            .await
-            .expect_err("commit with a file blocking the parent must fail");
+            let peer_entry = EntryInfo {
+                name: name.clone(),
+                kind: EntryKind::File,
+                hash: Some("peer".into()),
+                version: HashMap::from([(peer, 1)]),
+                deleted: false,
+            };
+            let staging = build_staged_transfer(env.home_path(), b"payload").await;
 
-        assert!(
-            manager.get_entry(&name).await.unwrap().is_none(),
-            "DB row must remain absent after rename failure when no prior row existed"
-        );
-    }
+            manager
+                .commit_staged_transfer(peer, peer_entry, staging)
+                .await
+                .expect_err("commit with a file blocking the parent must fail");
 
-    /// When a row already exists and the file move fails,
-    /// the previous row remains untouched because the new metadata has
-    /// not been written yet.
-    #[tokio::test]
-    async fn commit_preserves_prior_db_row_when_rename_fails() {
-        let (env, _temp_dir, sync_dir, manager) = setup().await;
-        let sync_root = add_sync_dir(&manager, &sync_dir).await;
-        let local_id = env.state.local_id();
-        let peer = Uuid::new_v4();
-        let name = dir_relative(&sync_root, "sub/preserved.txt");
+            assert!(
+                manager.get_entry(&name).await.unwrap().is_none(),
+                "DB row must remain absent after rename failure when no prior row existed"
+            );
+        }
 
-        let prior = EntryInfo {
-            name: name.clone(),
-            kind: EntryKind::File,
-            hash: Some("local-prior".into()),
-            version: HashMap::from([(local_id, 0), (peer, 2)]),
-            deleted: false,
-        };
-        manager.insert_entry(prior.clone()).await.unwrap();
+        // Prior row: it must survive untouched.
+        {
+            let (env, _temp_dir, sync_dir, manager) = setup().await;
+            let sync_root = add_sync_dir(&manager, &sync_dir).await;
+            let local_id = env.state.local_id();
+            let peer = Uuid::new_v4();
+            let name = dir_relative(&sync_root, "sub/preserved.txt");
 
-        let parent_file = dir_relative(&sync_root, "sub").to_canonical(env.state.home_path());
-        tokio::fs::create_dir_all(parent_file.parent().unwrap())
-            .await
-            .unwrap();
-        tokio::fs::write(&parent_file, b"not a directory")
-            .await
-            .unwrap();
+            let prior = EntryInfo {
+                name: name.clone(),
+                kind: EntryKind::File,
+                hash: Some("local-prior".into()),
+                version: HashMap::from([(local_id, 0), (peer, 2)]),
+                deleted: false,
+            };
+            manager.insert_entry(prior.clone()).await.unwrap();
 
-        let peer_entry = EntryInfo {
-            name: name.clone(),
-            kind: EntryKind::File,
-            hash: Some("peer-new".into()),
-            version: HashMap::from([(peer, 5)]),
-            deleted: false,
-        };
-        let staging = build_staged_transfer(env.home_path(), b"payload").await;
+            let parent_file = dir_relative(&sync_root, "sub").to_canonical(env.state.home_path());
+            tokio::fs::create_dir_all(parent_file.parent().unwrap())
+                .await
+                .unwrap();
+            tokio::fs::write(&parent_file, b"not a directory")
+                .await
+                .unwrap();
 
-        manager
-            .commit_staged_transfer(peer, peer_entry, staging)
-            .await
-            .expect_err("commit with a file blocking the parent must fail");
+            let peer_entry = EntryInfo {
+                name: name.clone(),
+                kind: EntryKind::File,
+                hash: Some("peer-new".into()),
+                version: HashMap::from([(peer, 5)]),
+                deleted: false,
+            };
+            let staging = build_staged_transfer(env.home_path(), b"payload").await;
 
-        let restored = manager
-            .get_entry(&name)
-            .await
-            .unwrap()
-            .expect("prior row must be restored after rename failure");
-        assert_eq!(restored.hash.as_deref(), Some("local-prior"));
-        assert_eq!(restored.version.get(&local_id), Some(&0));
-        assert_eq!(restored.version.get(&peer), Some(&2));
+            manager
+                .commit_staged_transfer(peer, peer_entry, staging)
+                .await
+                .expect_err("commit with a file blocking the parent must fail");
+
+            let restored = manager
+                .get_entry(&name)
+                .await
+                .unwrap()
+                .expect("prior row must be restored after rename failure");
+            assert_eq!(restored.hash.as_deref(), Some("local-prior"));
+            assert_eq!(restored.version.get(&local_id), Some(&0));
+            assert_eq!(restored.version.get(&peer), Some(&2));
+        }
     }
 
     #[tokio::test]
@@ -3312,31 +3273,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_conflict_rejects_non_conflict_path() {
+    async fn resolve_conflict_validation() {
         let (_env, _temp, sync_dir, manager) = setup().await;
         let sync_rel = add_sync_dir(&manager, &sync_dir).await;
+        let device = manager.state.local_id();
 
         let normal: RelativePath = format!("{sync_rel}/img.jpg").into();
         let err = manager
             .resolve_conflict(&normal, ResolveAction::KeepMine)
             .await
             .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
-    }
-
-    #[tokio::test]
-    async fn resolve_conflict_missing_entry_is_not_found() {
-        let (_env, _temp, sync_dir, manager) = setup().await;
-        let sync_rel = add_sync_dir(&manager, &sync_dir).await;
-        let device = manager.state.local_id();
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::InvalidInput,
+            "a non-conflict path must be rejected"
+        );
 
         let conflict_name = RelativePath::conflict_file_name("img", "jpg", 1, device, "a1b2c3d4");
         let conflict_rel: RelativePath = format!("{sync_rel}/{conflict_name}").into();
-
         let err = manager
             .resolve_conflict(&conflict_rel, ResolveAction::KeepMine)
             .await
             .unwrap_err();
-        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(
+            err.kind(),
+            io::ErrorKind::NotFound,
+            "a conflict path with no entry must be not-found"
+        );
     }
 }

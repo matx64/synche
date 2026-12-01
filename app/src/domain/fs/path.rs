@@ -217,7 +217,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn relative_path_rejects_unsafe_sync_paths() {
+    fn relative_path_safety() {
         // One representative input per hostile class the protocol decoder
         // must reject: empty, absolute, parent-directory
         // traversal in several forms, backslash separators, mixed
@@ -240,17 +240,14 @@ mod tests {
                 "expected reject: {path:?}"
             );
         }
-    }
 
-    #[test]
-    fn relative_path_accepts_normal_forward_slash_paths() {
         for path in ["sync", "sync/file.txt", "sync/nested/file.txt"] {
             assert!(RelativePath::from(path).is_safe_sync_path(), "{path}");
         }
     }
 
     #[test]
-    fn conflict_file_name_round_trips_through_origin() {
+    fn conflict_file_name_parsing() {
         let device = Uuid::new_v4();
         let cases = [
             // (dir, stem, ext, expected original file)
@@ -272,10 +269,7 @@ mod tests {
                 "origin mismatch for {conflict}"
             );
         }
-    }
 
-    #[test]
-    fn non_conflict_paths_are_not_misclassified() {
         for path in [
             "sync/file.txt",
             "sync/.gitignore",

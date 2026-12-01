@@ -208,92 +208,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn insert_emits_peer_connected_for_new_peer() {
+    async fn peer_lifecycle_events() {
         let (_env, pm, mut rx) = setup().await;
         let id = Uuid::new_v4();
+        let instance = Uuid::new_v4();
         let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
 
-        pm.insert(peer(id, Uuid::new_v4(), addr, vec![])).await;
-
+        // A new peer emits PeerConnected and is addressable by addr and
+        // endpoint (endpoint includes the transport port).
+        pm.insert(peer(id, instance, addr, vec![])).await;
         assert_eq!(drain_connect(&mut rx), Some(id));
         assert!(pm.exists(addr).await);
         assert!(
             pm.exists_endpoint(SocketAddr::new(addr, 52882)).await,
             "peer endpoint should include the transport port"
         );
-    }
 
-    #[tokio::test]
-    async fn insert_does_not_emit_event_for_refresh_of_known_peer() {
-        let (_env, pm, mut rx) = setup().await;
-        let id = Uuid::new_v4();
-        let instance = Uuid::new_v4();
-        let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
-
-        pm.insert(peer(id, instance, addr, vec![])).await;
-        assert_eq!(drain_connect(&mut rx), Some(id));
-
-        // Re-insert with same (id, instance) — should be a silent refresh.
+        // Re-insert with the same (id, instance) — a silent refresh.
         pm.insert(peer(id, instance, addr, vec![])).await;
         assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
-    }
 
-    #[tokio::test]
-    async fn insert_emits_peer_connected_again_when_instance_id_changes() {
-        let (_env, pm, mut rx) = setup().await;
-        let id = Uuid::new_v4();
-        let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
-
-        pm.insert(peer(id, Uuid::new_v4(), addr, vec![])).await;
-        assert_eq!(drain_connect(&mut rx), Some(id));
-
-        // Simulates a peer restart — same id, different instance_id.
-        pm.insert(peer(id, Uuid::new_v4(), addr, vec![])).await;
-        assert_eq!(drain_connect(&mut rx), Some(id));
-    }
-
-    #[tokio::test]
-    async fn seen_returns_true_only_for_matching_id_and_instance_pair() {
-        let (_env, pm, _rx) = setup().await;
-        let id = Uuid::new_v4();
-        let instance = Uuid::new_v4();
-        let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4));
-
-        pm.insert(peer(id, instance, addr, vec![])).await;
-
+        // seen matches only the exact (id, instance) pair.
         assert!(pm.seen(&id, &instance).await);
         assert!(!pm.seen(&id, &Uuid::new_v4()).await);
         assert!(!pm.seen(&Uuid::new_v4(), &instance).await);
-    }
 
-    #[tokio::test]
-    async fn remove_peer_emits_peer_disconnected_and_removes_from_state() {
-        let (_env, pm, mut rx) = setup().await;
-        let id = Uuid::new_v4();
-        let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
-
+        // Same id, different instance_id (peer restart): connected again.
         pm.insert(peer(id, Uuid::new_v4(), addr, vec![])).await;
-        let _ = drain_connect(&mut rx);
+        assert_eq!(drain_connect(&mut rx), Some(id));
 
+        // Removal by id emits PeerDisconnected and drops the peer.
         pm.remove_peer(id).await;
         assert_eq!(drain_disconnect(&mut rx), Some(id));
         assert!(!pm.exists(addr).await);
-    }
 
-    #[tokio::test]
-    async fn remove_peer_by_addr_emits_disconnected_and_removes() {
-        let (_env, pm, mut rx) = setup().await;
-        let id = Uuid::new_v4();
-        let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 6));
+        // Removal by addr behaves the same.
+        let second = Uuid::new_v4();
+        let addr2 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+        pm.insert(peer(second, Uuid::new_v4(), addr2, vec![])).await;
+        let _ = drain_connect(&mut rx);
+        pm.remove_peer_by_addr(addr2).await;
+        assert_eq!(drain_disconnect(&mut rx), Some(second));
+        assert!(!pm.exists(addr2).await);
 
-        pm.insert(peer(id, Uuid::new_v4(), addr, vec![])).await;
+        // Endpoint keying: removing one port must not remove the same IP
+        // on a different transport port.
+        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
+        let first = Uuid::new_v4();
+        let third = Uuid::new_v4();
+        let mut peer_a = peer(first, Uuid::new_v4(), ip, vec![]);
+        peer_a.transport_port = 42882;
+        let mut peer_b = peer(third, Uuid::new_v4(), ip, vec![]);
+        peer_b.transport_port = 52882;
+        pm.insert(peer_a).await;
+        pm.insert(peer_b).await;
+        let _ = drain_connect(&mut rx);
         let _ = drain_connect(&mut rx);
 
-        pm.remove_peer_by_addr(addr).await;
-        assert_eq!(drain_disconnect(&mut rx), Some(id));
-        assert!(!pm.exists(addr).await);
+        pm.remove_peer_by_endpoint(SocketAddr::new(ip, 52882)).await;
+        assert!(pm.exists_endpoint(SocketAddr::new(ip, 42882)).await);
+        assert!(!pm.exists_endpoint(SocketAddr::new(ip, 52882)).await);
+        assert_eq!(drain_disconnect(&mut rx), Some(third));
     }
-
 
     #[tokio::test]
     async fn get_peers_to_send_metadata_filters_by_sync_dir_membership() {
@@ -322,29 +298,4 @@ mod tests {
         let recipients = pm.get_peers_to_send_metadata(&entry).await;
         assert_eq!(recipients, vec![SocketAddr::new(sharing, 52882)]);
     }
-
-    #[tokio::test]
-    async fn remove_peer_by_endpoint_does_not_remove_same_ip_other_port() {
-        let (_env, pm, mut rx) = setup().await;
-        let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 11));
-        let first = Uuid::new_v4();
-        let second = Uuid::new_v4();
-
-        let mut peer_a = peer(first, Uuid::new_v4(), ip, vec![]);
-        peer_a.transport_port = 42882;
-        let mut peer_b = peer(second, Uuid::new_v4(), ip, vec![]);
-        peer_b.transport_port = 52882;
-
-        pm.insert(peer_a).await;
-        pm.insert(peer_b).await;
-        let _ = drain_connect(&mut rx);
-        let _ = drain_connect(&mut rx);
-
-        pm.remove_peer_by_endpoint(SocketAddr::new(ip, 52882)).await;
-
-        assert!(pm.exists_endpoint(SocketAddr::new(ip, 42882)).await);
-        assert!(!pm.exists_endpoint(SocketAddr::new(ip, 52882)).await);
-        assert_eq!(drain_disconnect(&mut rx), Some(second));
-    }
-
 }

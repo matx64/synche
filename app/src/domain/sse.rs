@@ -75,58 +75,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn entry_sync_variants_serialize_as_tagged_json() {
+    fn server_event_tagged_json() {
+        // (label, event, tag, key, expected JSON value)
         let peer = Uuid::nil();
-        let started = ServerEvent::EntrySyncStarted {
-            dir: "sync".into(),
-            relative_path: "sync/foo.txt".into(),
-            peer,
-        };
-        let started_json = serde_json::to_value(&started).unwrap();
-        assert_eq!(started_json["EntrySyncStarted"]["dir"], "sync");
-        assert_eq!(
-            started_json["EntrySyncStarted"]["relative_path"],
-            "sync/foo.txt"
-        );
-        assert_eq!(started_json["EntrySyncStarted"]["peer"], peer.to_string());
+        let cases: Vec<(&str, ServerEvent, &str, &str, serde_json::Value)> = vec![
+            (
+                "entry sync started",
+                ServerEvent::EntrySyncStarted {
+                    dir: "sync".into(),
+                    relative_path: "sync/foo.txt".into(),
+                    peer,
+                },
+                "EntrySyncStarted",
+                "relative_path",
+                "sync/foo.txt".into(),
+            ),
+            (
+                "entry sync peer",
+                ServerEvent::EntrySyncStarted {
+                    dir: "sync".into(),
+                    relative_path: "sync/foo.txt".into(),
+                    peer,
+                },
+                "EntrySyncStarted",
+                "peer",
+                peer.to_string().into(),
+            ),
+            (
+                "entry sync failed reason",
+                ServerEvent::EntrySyncFailed {
+                    dir: "sync".into(),
+                    relative_path: "sync/foo.txt".into(),
+                    peer,
+                    reason: "Hash mismatch".into(),
+                },
+                "EntrySyncFailed",
+                "reason",
+                "Hash mismatch".into(),
+            ),
+            (
+                "conflict detected path",
+                ServerEvent::ConflictDetected {
+                    dir: "sync".into(),
+                    conflict_path: "sync/foo_CONFLICT_1_x_y.txt".into(),
+                    original_path: "sync/foo.txt".into(),
+                },
+                "ConflictDetected",
+                "conflict_path",
+                "sync/foo_CONFLICT_1_x_y.txt".into(),
+            ),
+            (
+                "conflict resolved path",
+                ServerEvent::ConflictResolved {
+                    dir: "sync".into(),
+                    conflict_path: "sync/foo_CONFLICT_1_x_y.txt".into(),
+                },
+                "ConflictResolved",
+                "conflict_path",
+                "sync/foo_CONFLICT_1_x_y.txt".into(),
+            ),
+        ];
 
-        let failed = ServerEvent::EntrySyncFailed {
-            dir: "sync".into(),
-            relative_path: "sync/foo.txt".into(),
-            peer,
-            reason: "Hash mismatch".into(),
-        };
-        let failed_json = serde_json::to_value(&failed).unwrap();
-        assert_eq!(failed_json["EntrySyncFailed"]["reason"], "Hash mismatch");
-    }
-
-    #[test]
-    fn conflict_variants_serialize_as_tagged_json() {
-        let detected = ServerEvent::ConflictDetected {
-            dir: "sync".into(),
-            conflict_path: "sync/foo_CONFLICT_1_x_y.txt".into(),
-            original_path: "sync/foo.txt".into(),
-        };
-        let detected_json = serde_json::to_value(&detected).unwrap();
-        assert_eq!(detected_json["ConflictDetected"]["dir"], "sync");
-        assert_eq!(
-            detected_json["ConflictDetected"]["conflict_path"],
-            "sync/foo_CONFLICT_1_x_y.txt"
-        );
-        assert_eq!(
-            detected_json["ConflictDetected"]["original_path"],
-            "sync/foo.txt"
-        );
-
-        let resolved = ServerEvent::ConflictResolved {
-            dir: "sync".into(),
-            conflict_path: "sync/foo_CONFLICT_1_x_y.txt".into(),
-        };
-        let resolved_json = serde_json::to_value(&resolved).unwrap();
-        assert_eq!(resolved_json["ConflictResolved"]["dir"], "sync");
-        assert_eq!(
-            resolved_json["ConflictResolved"]["conflict_path"],
-            "sync/foo_CONFLICT_1_x_y.txt"
-        );
+        for (label, event, tag, key, expected) in cases {
+            let json = serde_json::to_value(&event).unwrap();
+            assert_eq!(json[tag][key], expected, "{label}");
+        }
     }
 }

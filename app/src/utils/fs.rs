@@ -112,27 +112,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn is_git_path_matches_exact_component() {
-        assert!(is_git_path(".git"));
-        assert!(is_git_path(".git/config"));
-        assert!(is_git_path("repo/.git"));
-        assert!(is_git_path("repo/.git/objects/ab/cdef"));
-        assert!(is_git_path("a/b/c/.git/HEAD"));
-    }
+    fn git_path_exclusion() {
+        let cases: [(&str, bool); 12] = [
+            (".git", true),
+            (".git/config", true),
+            ("repo/.git", true),
+            ("repo/.git/objects/ab/cdef", true),
+            ("a/b/c/.git/HEAD", true),
+            (".gitignore", false),
+            ("repo/.gitignore", false),
+            (".gitattributes", false),
+            ("repo/.github/workflows/ci.yml", false),
+            ("repo/git/something", false),
+            ("repo/foo.git/bar", false),
+            ("", false),
+        ];
 
-    #[test]
-    fn is_git_path_does_not_match_git_prefixed_names() {
-        assert!(!is_git_path(".gitignore"));
-        assert!(!is_git_path("repo/.gitignore"));
-        assert!(!is_git_path(".gitattributes"));
-        assert!(!is_git_path("repo/.github/workflows/ci.yml"));
-        assert!(!is_git_path("repo/git/something"));
-        assert!(!is_git_path("repo/foo.git/bar"));
-    }
-
-    #[test]
-    fn is_git_path_empty() {
-        assert!(!is_git_path(""));
+        for (path, expected) in cases {
+            assert_eq!(is_git_path(path), expected, "{path:?}");
+        }
     }
 
     /// SHA-256 of `b"hello world"`, the canonical known-answer vector.
@@ -154,8 +152,6 @@ mod tests {
 
         assert_eq!(hash, HELLO_WORLD_SHA256);
     }
-
-
 
     #[tokio::test]
     async fn compute_hash_under_concurrent_writes_returns_a_valid_hash() {
