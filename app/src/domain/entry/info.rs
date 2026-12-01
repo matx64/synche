@@ -76,20 +76,14 @@ impl EntryInfo {
         self.is_file() && !self.is_removed() && self.hash.is_some()
     }
 
+    /// Poisoned band: at or above `MAX_TRUSTED_COUNTER -
+    /// OWN_AXIS_HEADROOM` on ANY axis. A third-party claim in the band
+    /// would freeze that axis: honest edits from its real owner would
+    /// be rejected as dominated everywhere.
     pub fn has_poisoned_counter(&self) -> bool {
         self.version
             .values()
-            .any(|counter| *counter >= MAX_TRUSTED_COUNTER)
-    }
-
-    /// Returns true if the entry claims our own axis at or above
-    /// `MAX_TRUSTED_COUNTER - OWN_AXIS_HEADROOM`. Such a claim would
-    /// push our counter into the range where honest peers start
-    /// rejecting our genuine edits, so it is rejected outright.
-    pub fn has_untrusted_own_axis(&self, local_id: Uuid) -> bool {
-        self.version
-            .get(&local_id)
-            .is_some_and(|counter| *counter >= MAX_TRUSTED_COUNTER - OWN_AXIS_HEADROOM)
+            .any(|counter| *counter >= MAX_TRUSTED_COUNTER - OWN_AXIS_HEADROOM)
     }
 
     pub fn get_sync_dir(&self) -> RelativePath {

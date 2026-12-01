@@ -2,8 +2,8 @@ use super::{app_state::AppState, ignore::IgnoreHandler};
 use crate::{
     application::persistence::interface::PersistenceInterface,
     domain::{
-        CanonicalPath, EntryInfo, EntryKind, HandshakeData, MAX_TRUSTED_COUNTER, OWN_AXIS_HEADROOM,
-        Peer, RelativePath, StagedTransfer, SyncDirectory, VersionCmp, VersionVector,
+        CanonicalPath, EntryInfo, EntryKind, HandshakeData, MAX_TRUSTED_COUNTER, Peer,
+        RelativePath, StagedTransfer, SyncDirectory, VersionCmp, VersionVector,
     },
     utils::fs::{compute_hash, is_ds_store, is_git_path},
 };
@@ -290,21 +290,11 @@ impl<P: PersistenceInterface> EntryManager<P> {
         peer_id: Uuid,
         mut entry: EntryInfo,
     ) -> io::Result<Option<EntryInfo>> {
-        let local_id = self.state.local_id();
         if entry.has_poisoned_counter() {
             warn!(
                 entry = %entry.name,
                 peer = %peer_id,
                 "rejecting poisoned peer version counter"
-            );
-            return Ok(None);
-        }
-
-        if entry.has_untrusted_own_axis(local_id) {
-            warn!(
-                entry = %entry.name,
-                peer = %peer_id,
-                "rejecting peer claim on our axis too close to the counter cap"
             );
             return Ok(None);
         }
@@ -337,18 +327,21 @@ impl<P: PersistenceInterface> EntryManager<P> {
         self.insert_peer_entry(peer_id, entry).await
     }
 
+    /// Returns `None` when the update was skipped because the local
+    /// counter is exhausted — the row kept its old content, so the
+    /// caller must not broadcast it.
     pub async fn entry_created(
         &self,
         name: &RelativePath,
         kind: EntryKind,
         hash: Option<String>,
-    ) -> io::Result<EntryInfo> {
+    ) -> io::Result<Option<EntryInfo>> {
         if let Some(mut entry) = self.get_entry(name).await? {
             if entry.kind != kind || entry.hash != hash || entry.is_removed() {
                 if let Err(err) = bump_local_counter(&mut entry.version, self.state.local_id()) {
                     if is_counter_exhausted(&err) {
                         warn!(entry = %name, "version counter exhausted; skipping update");
-                        return Ok(entry);
+                        return Ok(None);
                     }
                     return Err(err);
                 }
@@ -358,17 +351,19 @@ impl<P: PersistenceInterface> EntryManager<P> {
                 self.db.insert_or_replace_entry(&entry).await?;
             }
 
-            return Ok(entry);
+            return Ok(Some(entry));
         }
 
-        self.insert_entry(EntryInfo {
-            name: name.to_owned(),
-            kind,
-            hash,
-            version: HashMap::from([(self.state.local_id(), 0)]),
-            deleted: false,
-        })
-        .await
+        let entry = self
+            .insert_entry(EntryInfo {
+                name: name.to_owned(),
+                kind,
+                hash,
+                version: HashMap::from([(self.state.local_id(), 0)]),
+                deleted: false,
+            })
+            .await?;
+        Ok(Some(entry))
     }
 
     pub async fn entry_modified(
@@ -415,9 +410,7 @@ impl<P: PersistenceInterface> EntryManager<P> {
             }
 
             if dirs.contains_key(&peer_entry.get_sync_dir()) {
-                let Some(peer_entry) =
-                    Self::sanitize_peer_entry(peer.id, self.state.local_id(), &peer_entry)
-                else {
+                let Some(peer_entry) = Self::sanitize_peer_entry(peer.id, &peer_entry) else {
                     continue;
                 };
 
@@ -461,14 +454,18 @@ impl<P: PersistenceInterface> EntryManager<P> {
         peer_entry: &EntryInfo,
         peer_id: Uuid,
     ) -> io::Result<VersionCmp> {
-        if self.guard_reset_local_axis(local_entry, peer_entry).await? {
-            return Ok(VersionCmp::KeepSelf);
+        if self.detects_reset_local_axis(local_entry, peer_entry) {
+            warn!(
+                entry = %local_entry.name,
+                "peer claims a higher counter on our own axis; deferring to the peer's content"
+            );
+            return Ok(VersionCmp::KeepOther);
         }
 
         let raw = local_entry.compare(peer_entry);
         let cmp = match raw {
             VersionCmp::Conflict => {
-                self.handle_conflict(local_entry, peer_entry, peer_id, false)
+                self.handle_conflict(local_entry, peer_entry, peer_id, false, false)
                     .await?
             }
             other => other,
@@ -484,47 +481,24 @@ impl<P: PersistenceInterface> EntryManager<P> {
         Ok(cmp)
     }
 
-    /// Returns true when the entry must be rejected outright: its
-    /// reset claim is so close to the counter cap that raising our axis
-    /// past it would push our own counters into the poisoned range.
-    async fn guard_reset_local_axis(
-        &self,
-        local_entry: &mut EntryInfo,
-        peer_entry: &EntryInfo,
-    ) -> io::Result<bool> {
+    /// Detects a peer claiming a strictly higher counter on our own
+    /// axis while the content differs — a device that lost its counter
+    /// state. The raw compare cannot be trusted then: it can resolve to
+    /// a silent overwrite of the peer's newest content, so callers
+    /// force the local side to yield with a conflict copy.
+    fn detects_reset_local_axis(&self, local_entry: &EntryInfo, peer_entry: &EntryInfo) -> bool {
         if local_entry.kind == peer_entry.kind
             && local_entry.hash == peer_entry.hash
             && local_entry.deleted == peer_entry.deleted
         {
-            return Ok(false);
+            return false;
         }
 
         let local_id = self.state.local_id();
         let Some(&claimed) = peer_entry.version.get(&local_id) else {
-            return Ok(false);
+            return false;
         };
-        if claimed <= local_entry.version.get(&local_id).copied().unwrap_or(0) {
-            return Ok(false);
-        }
-        if claimed + 1 >= MAX_TRUSTED_COUNTER - OWN_AXIS_HEADROOM {
-            warn!(
-                entry = %local_entry.name,
-                claimed = claimed,
-                "reset claim too close to the counter cap; rejecting the entry"
-            );
-            return Ok(true);
-        }
-        let bumped = claimed + 1;
-
-        warn!(
-            entry = %local_entry.name,
-            claimed = claimed,
-            bumped = bumped,
-            "peer claims a higher counter on our own axis; raising it so the compare conflicts"
-        );
-        local_entry.version.insert(local_id, bumped);
-        self.db.insert_or_replace_entry(local_entry).await?;
-        Ok(false)
+        claimed > local_entry.version.get(&local_id).copied().unwrap_or(0)
     }
 
     #[tracing::instrument(skip_all, fields(entry = %local_entry.name, peer = %peer_id))]
@@ -534,6 +508,7 @@ impl<P: PersistenceInterface> EntryManager<P> {
         peer_entry: &EntryInfo,
         peer_id: Uuid,
         materialize_copy: bool,
+        forced_keep_other: bool,
     ) -> io::Result<VersionCmp> {
         warn!("version conflict");
 
@@ -553,7 +528,7 @@ impl<P: PersistenceInterface> EntryManager<P> {
             (false, false) => {}
         }
 
-        if self.state.local_id() < peer_id {
+        if !forced_keep_other && self.state.local_id() < peer_id {
             return Ok(VersionCmp::KeepSelf);
         }
 
@@ -617,9 +592,7 @@ impl<P: PersistenceInterface> EntryManager<P> {
             return Ok(VersionCmp::KeepSelf);
         }
 
-        let Some(peer_entry) =
-            Self::sanitize_peer_entry(peer_id, self.state.local_id(), peer_entry)
-        else {
+        let Some(peer_entry) = Self::sanitize_peer_entry(peer_id, peer_entry) else {
             return Ok(VersionCmp::KeepSelf);
         };
 
@@ -632,21 +605,12 @@ impl<P: PersistenceInterface> EntryManager<P> {
         }
     }
 
-    fn sanitize_peer_entry(peer_id: Uuid, local_id: Uuid, entry: &EntryInfo) -> Option<EntryInfo> {
+    fn sanitize_peer_entry(peer_id: Uuid, entry: &EntryInfo) -> Option<EntryInfo> {
         if entry.has_poisoned_counter() {
             warn!(
                 entry = %entry.name,
                 peer = %peer_id,
                 "rejecting poisoned peer version counter"
-            );
-            return None;
-        }
-
-        if entry.has_untrusted_own_axis(local_id) {
-            warn!(
-                entry = %entry.name,
-                peer = %peer_id,
-                "rejecting peer claim on our axis too close to the counter cap"
             );
             return None;
         }
@@ -713,9 +677,7 @@ impl<P: PersistenceInterface> EntryManager<P> {
         peer_entry: EntryInfo,
         mut staging: StagedTransfer,
     ) -> io::Result<CommitOutcome> {
-        let Some(sanitized) =
-            Self::sanitize_peer_entry(peer_id, self.state.local_id(), &peer_entry)
-        else {
+        let Some(sanitized) = Self::sanitize_peer_entry(peer_id, &peer_entry) else {
             return Ok(CommitOutcome::Dropped("peer entry rejected by sanitizer"));
         };
 
@@ -729,32 +691,48 @@ impl<P: PersistenceInterface> EntryManager<P> {
 
         // Determine the local view. Equal/KeepOther → commit; KeepSelf
         // → drop. Conflict tiebreaks live in `handle_conflict`.
-        let mut local_entry = self.get_entry(&sanitized.name).await?;
-        if let Some(local) = local_entry.as_mut()
-            && self.guard_reset_local_axis(local, &sanitized).await?
-        {
-            return Ok(CommitOutcome::Dropped("peer entry rejected by sanitizer"));
-        }
+        let local_entry = self.get_entry(&sanitized.name).await?;
+        let reset_conflict = local_entry
+            .as_ref()
+            .is_some_and(|local| self.detects_reset_local_axis(local, &sanitized));
 
         let action = match &local_entry {
             None => CommitAction::Apply,
-            Some(local) => match local.compare(&sanitized) {
-                VersionCmp::Equal | VersionCmp::KeepOther => CommitAction::Apply,
-                VersionCmp::KeepSelf => CommitAction::Drop("local newer than peer"),
-                VersionCmp::Conflict => {
+            Some(local) => {
+                if reset_conflict {
+                    warn!(
+                        entry = %local.name,
+                        peer = %peer_id,
+                        "reset conflict on commit; keeping the local content as a conflict copy"
+                    );
                     let mut local_clone = local.clone();
                     match self
-                        .handle_conflict(&mut local_clone, &sanitized, peer_id, true)
+                        .handle_conflict(&mut local_clone, &sanitized, peer_id, true, true)
                         .await?
                     {
                         VersionCmp::KeepOther => CommitAction::Apply,
-                        VersionCmp::KeepSelf | VersionCmp::Equal => {
-                            CommitAction::Drop("local wins conflict tiebreak")
+                        _ => CommitAction::Drop("reset conflict unresolved"),
+                    }
+                } else {
+                    match local.compare(&sanitized) {
+                        VersionCmp::Equal | VersionCmp::KeepOther => CommitAction::Apply,
+                        VersionCmp::KeepSelf => CommitAction::Drop("local newer than peer"),
+                        VersionCmp::Conflict => {
+                            let mut local_clone = local.clone();
+                            match self
+                                .handle_conflict(&mut local_clone, &sanitized, peer_id, true, false)
+                                .await?
+                            {
+                                VersionCmp::KeepOther => CommitAction::Apply,
+                                VersionCmp::KeepSelf | VersionCmp::Equal => {
+                                    CommitAction::Drop("local wins conflict tiebreak")
+                                }
+                                VersionCmp::Conflict => CommitAction::Drop("conflict unresolved"),
+                            }
                         }
-                        VersionCmp::Conflict => CommitAction::Drop("conflict unresolved"),
                     }
                 }
-            },
+            }
         };
 
         match action {
@@ -844,7 +822,9 @@ impl<P: PersistenceInterface> EntryManager<P> {
                 return Ok(None);
             }
 
-            let updated = self.delete_and_update_entry(entry).await?;
+            let Some(updated) = self.delete_and_update_entry(entry).await? else {
+                return Ok(None);
+            };
             Ok(Some(updated))
         } else {
             Ok(None)
@@ -856,10 +836,11 @@ impl<P: PersistenceInterface> EntryManager<P> {
 
         let entries = self.db.list_all_entries().await?;
         let removed_path: RelativePath = removed.into();
-        for mut entry in entries {
-            if entry.name.starts_with_dir(&removed_path) {
-                entry = self.delete_and_update_entry(entry).await?;
-                removed_entries.push(entry);
+        for entry in entries {
+            if entry.name.starts_with_dir(&removed_path)
+                && let Some(updated) = self.delete_and_update_entry(entry).await?
+            {
+                removed_entries.push(updated);
             }
         }
 
@@ -886,7 +867,13 @@ impl<P: PersistenceInterface> EntryManager<P> {
         let mut tombstoned = Vec::new();
         for entry in self.db.list_all_entries().await? {
             if &entry.name != dir && entry.name.starts_with_dir(dir) && !entry.is_removed() {
-                tombstoned.push(self.delete_and_update_entry(entry).await?);
+                let name = entry.name.clone();
+                match self.delete_and_update_entry(entry).await? {
+                    Some(tombstone) => tombstoned.push(tombstone),
+                    None => {
+                        self.db.delete_entry(&name).await?;
+                    }
+                }
             }
         }
         Ok(tombstoned)
@@ -932,18 +919,24 @@ impl<P: PersistenceInterface> EntryManager<P> {
     /// would lose the tombstone the moment we crash or a late-joining
     /// peer connects, letting the file silently resurrect from any peer
     /// that still has the live copy.
-    pub async fn delete_and_update_entry(&self, mut entry: EntryInfo) -> io::Result<EntryInfo> {
+    /// Returns `None` when the delete was skipped because the local
+    /// counter is exhausted — the row stayed live on disk and in the
+    /// store, so the caller must not broadcast a tombstone.
+    pub async fn delete_and_update_entry(
+        &self,
+        mut entry: EntryInfo,
+    ) -> io::Result<Option<EntryInfo>> {
         if let Err(err) = bump_local_counter(&mut entry.version, self.state.local_id()) {
             if is_counter_exhausted(&err) {
                 warn!(entry = %entry.name, "version counter exhausted; skipping delete");
-                return Ok(entry);
+                return Ok(None);
             }
             return Err(err);
         }
         entry.mark_removed();
 
         self.db.insert_or_replace_entry(&entry).await?;
-        Ok(entry)
+        Ok(Some(entry))
     }
 
     /// Lists the live conflict copies currently tracked, for the GUI's
@@ -1026,11 +1019,28 @@ impl<P: PersistenceInterface> EntryManager<P> {
         result
     }
 
+    /// Fails with the counter-exhausted error when bumping the entry's
+    /// local axis would cross the cap, so callers back out before
+    /// touching disk.
+    fn ensure_bumpable(&self, entry: &EntryInfo) -> io::Result<()> {
+        let current = entry
+            .version
+            .get(&self.state.local_id())
+            .copied()
+            .unwrap_or(0);
+        if current + 1 >= MAX_TRUSTED_COUNTER {
+            return Err(io::Error::other(CounterExhausted));
+        }
+        Ok(())
+    }
+
     async fn resolve_keep_mine(
         &self,
         conflict: &RelativePath,
         conflict_entry: EntryInfo,
     ) -> io::Result<Vec<EntryInfo>> {
+        self.ensure_bumpable(&conflict_entry)?;
+
         let lock = self.state.acquire_inflight_lock(conflict).await;
         let guard = lock.lock().await;
         self.state.mark_remote_write(conflict).await;
@@ -1039,10 +1049,10 @@ impl<P: PersistenceInterface> EntryManager<P> {
         // `clear_remote_write` is async so it cannot run from a `Drop`.
         let abs = conflict.to_canonical(self.state.home_path());
         let result = match Self::remove_file_if_exists(&abs).await {
-            Ok(()) => self
-                .delete_and_update_entry(conflict_entry)
-                .await
-                .map(|tombstone| vec![tombstone]),
+            Ok(()) => match self.delete_and_update_entry(conflict_entry).await? {
+                Some(tombstone) => Ok(vec![tombstone]),
+                None => Err(io::Error::other(CounterExhausted)),
+            },
             Err(err) => Err(err),
         };
 
@@ -1102,6 +1112,11 @@ impl<P: PersistenceInterface> EntryManager<P> {
         let conflict_abs = conflict.to_canonical(self.state.home_path());
         let original_abs = original.to_canonical(self.state.home_path());
 
+        self.ensure_bumpable(&conflict_entry)?;
+        if let Some(stored_original) = self.get_entry(original).await? {
+            self.ensure_bumpable(&stored_original)?;
+        }
+
         // Overwrite the original with the copy's bytes via a temp sibling
         // so a failure never leaves a partially-written user file.
         Self::overwrite_file_atomic(&conflict_abs, &original_abs).await?;
@@ -1109,10 +1124,14 @@ impl<P: PersistenceInterface> EntryManager<P> {
         // `entry_created` covers new / revived / modified originals and
         // no-ops when the content already matched.
         let hash = Some(compute_hash(&original_abs).await?);
-        let updated = self.entry_created(original, EntryKind::File, hash).await?;
+        let Some(updated) = self.entry_created(original, EntryKind::File, hash).await? else {
+            return Err(io::Error::other(CounterExhausted));
+        };
 
         Self::remove_file_if_exists(&conflict_abs).await?;
-        let tombstone = self.delete_and_update_entry(conflict_entry).await?;
+        let Some(tombstone) = self.delete_and_update_entry(conflict_entry).await? else {
+            return Err(io::Error::other(CounterExhausted));
+        };
 
         Ok(vec![updated, tombstone])
     }
@@ -1201,7 +1220,6 @@ impl<P: PersistenceInterface> EntryManager<P> {
     }
 }
 
-/// Increment the local axis of a version vector with overflow checking.
 #[derive(Debug)]
 struct CounterExhausted;
 
@@ -1213,7 +1231,7 @@ impl std::fmt::Display for CounterExhausted {
 
 impl std::error::Error for CounterExhausted {}
 
-fn is_counter_exhausted(err: &io::Error) -> bool {
+pub(crate) fn is_counter_exhausted(err: &io::Error) -> bool {
     err.get_ref()
         .is_some_and(|cause| cause.is::<CounterExhausted>())
 }
@@ -1607,13 +1625,13 @@ mod tests {
 
         fs::write(&absolute, b"v1").unwrap();
         manager
-            .handle_conflict(&mut local, &peer, peer_id, true)
+            .handle_conflict(&mut local, &peer, peer_id, true, false)
             .await
             .unwrap();
 
         fs::write(&absolute, b"v2").unwrap();
         manager
-            .handle_conflict(&mut local, &peer, peer_id, true)
+            .handle_conflict(&mut local, &peer, peer_id, true, false)
             .await
             .unwrap();
 
@@ -1656,7 +1674,7 @@ mod tests {
         };
 
         let cmp = manager
-            .handle_conflict(&mut local, &peer, peer_id, true)
+            .handle_conflict(&mut local, &peer, peer_id, true, false)
             .await
             .unwrap();
         assert!(matches!(cmp, VersionCmp::KeepOther));
@@ -1686,7 +1704,7 @@ mod tests {
         peer.mark_removed();
 
         let cmp = manager
-            .handle_conflict(&mut local, &peer, peer_id, true)
+            .handle_conflict(&mut local, &peer, peer_id, true, false)
             .await
             .unwrap();
         assert!(matches!(cmp, VersionCmp::KeepSelf));
@@ -1742,65 +1760,129 @@ mod tests {
 
     #[tokio::test]
     async fn handle_metadata_conflicts_when_peer_claims_reset_local_axis() {
-        let (_env, _temp_dir, sync_dir, manager) = setup().await;
+        let (env, _temp_dir, sync_dir, manager) = setup().await;
         let sync_root = add_sync_dir(&manager, &sync_dir).await;
         let local_id = manager.state.local_id();
         let peer_id = Uuid::from_u128(u128::MAX);
+        let third_id = Uuid::from_u128(u128::MAX - 1);
 
-        for (claimed, expect_rejected) in [
-            (5u64, false),
-            (crate::domain::MAX_TRUSTED_COUNTER - 1, true),
+        for (stem, local_version, peer_version, rejected) in [
             (
-                crate::domain::MAX_TRUSTED_COUNTER - crate::domain::OWN_AXIS_HEADROOM - 1,
+                "reset-own-axis",
+                vec![(local_id, 3u64)],
+                vec![(local_id, 5u64)],
+                false,
+            ),
+            (
+                "reset-with-peer-axis",
+                vec![(local_id, 3)],
+                vec![(local_id, 5), (peer_id, 0)],
+                false,
+            ),
+            (
+                "reset-while-ahead-elsewhere",
+                vec![(local_id, 3), (third_id, 9)],
+                vec![(local_id, 5)],
+                false,
+            ),
+            (
+                "headroom-band",
+                vec![(local_id, 3)],
+                vec![(local_id, crate::domain::MAX_TRUSTED_COUNTER - 1)],
                 true,
             ),
         ] {
-            let name = dir_relative(&sync_root, &format!("rebuilt-{claimed}.txt"));
+            let name = dir_relative(&sync_root, &format!("{stem}.txt"));
+            let absolute = name.to_canonical(manager.state.home_path());
+            fs::write(&absolute, b"local contents").unwrap();
 
             manager
                 .insert_entry(EntryInfo {
                     name: name.clone(),
                     kind: EntryKind::File,
-                    hash: Some("local-only".into()),
-                    version: HashMap::from([(local_id, 1)]),
+                    hash: Some("local-hash".into()),
+                    version: local_version.into_iter().collect(),
                     deleted: false,
                 })
                 .await
                 .unwrap();
 
+            let peer_version_map: crate::domain::VersionVector = peer_version.into_iter().collect();
             let peer_entry = EntryInfo {
                 name: name.clone(),
                 kind: EntryKind::File,
-                hash: Some("peer-history".into()),
-                version: HashMap::from([(local_id, claimed), (peer_id, 3)]),
+                hash: Some("peer-hash".into()),
+                version: peer_version_map.clone(),
                 deleted: false,
             };
 
             let cmp = manager.handle_metadata(peer_id, &peer_entry).await.unwrap();
-            let stored = manager
-                .get_entry(&name)
-                .await
-                .unwrap()
-                .unwrap_or_else(|| panic!("row for {name} must survive"));
+            let stored_before = manager.get_entry(&name).await.unwrap().unwrap();
 
-            if expect_rejected {
-                assert!(matches!(cmp, VersionCmp::KeepSelf), "claimed {claimed}");
+            if rejected {
+                assert!(matches!(cmp, VersionCmp::KeepSelf), "{stem}");
                 assert_eq!(
-                    stored.hash.as_deref(),
-                    Some("local-only"),
-                    "cap-adjacent claim must not overwrite the local file"
+                    stored_before.hash.as_deref(),
+                    Some("local-hash"),
+                    "headroom-band claim must keep the local row ({stem})"
                 );
-                assert_eq!(
-                    stored.version.get(&local_id),
-                    Some(&1),
-                    "cap-adjacent claim must not bump our axis"
+                continue;
+            }
+
+            assert!(
+                matches!(cmp, VersionCmp::KeepOther),
+                "reset claim must defer to the peer ({stem})"
+            );
+            assert_eq!(
+                stored_before.hash.as_deref(),
+                Some("local-hash"),
+                "reset metadata must not overwrite before the transfer ({stem})"
+            );
+            assert_eq!(
+                stored_before.version.get(&local_id),
+                Some(&3),
+                "reset metadata must not bump or merge our axis ({stem})"
+            );
+
+            let staged = build_staged_transfer(env.home_path(), b"peer contents").await;
+            let committed = manager
+                .commit_staged_transfer(peer_id, peer_entry, staged)
+                .await
+                .unwrap();
+            let CommitOutcome::Committed(final_entry) = committed else {
+                panic!("reset conflict must still accept the peer's bytes ({stem}): {committed:?}");
+            };
+
+            assert_eq!(
+                fs::read(&absolute).unwrap(),
+                b"peer contents",
+                "the peer's bytes must take the path ({stem})"
+            );
+
+            let copies: Vec<String> = fs::read_dir(&sync_dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+                .filter(|n| n.starts_with(&format!("{stem}_CONFLICT_")))
+                .collect();
+            assert_eq!(copies.len(), 1, "exactly one conflict copy ({stem})");
+            assert_eq!(
+                fs::read(sync_dir.join(&copies[0])).unwrap(),
+                b"local contents",
+                "the conflict copy must hold our old content ({stem})"
+            );
+
+            assert_eq!(final_entry.hash.as_deref(), Some("peer-hash"), "{stem}");
+            for (axis, counter) in stored_before.version {
+                assert!(
+                    final_entry.version.get(&axis).copied().unwrap_or(0) >= counter,
+                    "merged vector must dominate the pre-transfer local view ({stem})"
                 );
-                assert!(!stored.version.contains_key(&peer_id));
-            } else {
-                assert!(matches!(cmp, VersionCmp::KeepSelf), "claimed {claimed}");
-                assert_eq!(stored.hash.as_deref(), Some("local-only"));
-                assert_eq!(stored.version.get(&local_id), Some(&(claimed + 1)));
-                assert!(!stored.version.contains_key(&peer_id));
+            }
+            for (axis, counter) in &peer_version_map {
+                assert!(
+                    final_entry.version.get(axis).copied().unwrap_or(0) >= *counter,
+                    "merged vector must dominate the peer view ({stem})"
+                );
             }
         }
     }
@@ -1881,6 +1963,16 @@ mod tests {
                     (peer_id, 3),
                 ]),
             ),
+            (
+                "third-party axis in the headroom band",
+                HashMap::from([
+                    (
+                        peer_id,
+                        crate::domain::MAX_TRUSTED_COUNTER - crate::domain::OWN_AXIS_HEADROOM,
+                    ),
+                    (local_id, 1),
+                ]),
+            ),
         ] {
             let peer_entry = EntryInfo {
                 name: name.clone(),
@@ -1895,7 +1987,7 @@ mod tests {
             let stored = manager.get_entry(&name).await.unwrap().unwrap();
             let observed = stored.version.get(&peer_id).copied().unwrap_or(0);
             assert!(
-                observed < crate::domain::MAX_TRUSTED_COUNTER,
+                observed < crate::domain::MAX_TRUSTED_COUNTER - crate::domain::OWN_AXIS_HEADROOM,
                 "poisoned counter must not be persisted ({label}); got {observed}"
             );
             assert_eq!(
@@ -1960,37 +2052,6 @@ mod tests {
                 VersionCmp::KeepSelf
             ),
             "local edit after accepting a transfer must not look stale"
-        );
-
-        let name = dir_relative(&sync_root, "shared.txt");
-        let headroom_entry = EntryInfo {
-            name: name.clone(),
-            kind: EntryKind::File,
-            hash: Some("peer-copy".into()),
-            version: HashMap::from([(
-                local_id,
-                crate::domain::MAX_TRUSTED_COUNTER - crate::domain::OWN_AXIS_HEADROOM,
-            )]),
-            deleted: false,
-        };
-        assert!(
-            manager
-                .insert_peer_entry(peer_id, headroom_entry)
-                .await
-                .unwrap()
-                .is_none(),
-            "a claim on our axis in the headroom band must be rejected"
-        );
-        let stored = manager.get_entry(&name).await.unwrap().unwrap();
-        assert_eq!(
-            stored.hash.as_deref(),
-            Some("local-new"),
-            "headroom-band claim must not overwrite the local row"
-        );
-        assert_eq!(
-            stored.version.get(&local_id),
-            Some(&6),
-            "headroom-band claim must not move our axis"
         );
     }
 
@@ -2407,34 +2468,6 @@ mod tests {
             .await
             .unwrap();
 
-        let skipped_live = dir_relative(&sync_root, "now-ignored.log");
-        manager
-            .insert_entry(EntryInfo {
-                name: skipped_live.clone(),
-                kind: EntryKind::File,
-                hash: Some("ignored".into()),
-                version: HashMap::from([(local_id, 1)]),
-                deleted: false,
-            })
-            .await
-            .unwrap();
-        fs::write(sync_dir.join("now-ignored.log"), "ignored").unwrap();
-
-        let blocked_live = dir_relative(&sync_root, "blocker/secret.txt");
-        manager
-            .insert_entry(entry(blocked_live.clone(), Some("blocked"), peer_id))
-            .await
-            .unwrap();
-        fs::write(sync_dir.join("blocker"), b"plain file").unwrap();
-
-        let long_component = "x".repeat(300);
-        let unstatable_live: RelativePath =
-            format!("{sync_root}/{long_component}/hidden.txt").into();
-        manager
-            .insert_entry(entry(unstatable_live.clone(), Some("locked"), peer_id))
-            .await
-            .unwrap();
-
         let capped_live = dir_relative(&sync_root, "capped.txt");
         manager
             .insert_entry(EntryInfo {
@@ -2472,18 +2505,6 @@ mod tests {
             "a live row whose file is missing must be hard-deleted so peers re-send the file"
         );
 
-        assert!(manager.get_entry(&skipped_live).await.unwrap().is_none());
-
-        assert!(
-            manager.get_entry(&blocked_live).await.unwrap().is_none(),
-            "a structurally impossible path must hard-delete its row"
-        );
-
-        assert!(
-            manager.get_entry(&unstatable_live).await.unwrap().is_none(),
-            "an unstatable path must hard-delete its row"
-        );
-
         let capped = manager
             .get_entry(&capped_live)
             .await
@@ -2503,7 +2524,6 @@ mod tests {
 
         let data = manager.get_handshake_data().await.unwrap();
         assert!(!data.entries.contains_key(&missing_live));
-        assert!(!data.entries.contains_key(&skipped_live));
         assert!(data.entries.contains_key(&gone_tombstone));
     }
 

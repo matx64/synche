@@ -216,7 +216,6 @@ impl TcpReceiver {
         }
 
         entry.has_poisoned_counter()
-            || entry.has_untrusted_own_axis(self.state.local_id())
             || !self
                 .state
                 .claim_pending_request_for_staging(source_id, &entry.name)

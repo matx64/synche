@@ -309,9 +309,7 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
             return Ok(());
         }
 
-        if received_entry.has_poisoned_counter()
-            || received_entry.has_untrusted_own_axis(self.state.local_id())
-        {
+        if received_entry.has_poisoned_counter() {
             warn!(
                 peer = %peer_id,
                 entry = %received_entry.name,
@@ -443,9 +441,18 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
 
     async fn create_received_dir(&self, peer_id: Uuid, dir: EntryInfo) -> io::Result<()> {
         let path = dir.name.to_canonical(self.state.home_path());
-        fs::create_dir_all(&path).await?;
 
-        let Some(dir) = self.entry_manager.insert_peer_entry(peer_id, dir).await? else {
+        let name = dir.name.clone();
+        self.state.mark_remote_write(&name).await;
+        let result = async {
+            fs::create_dir_all(&path).await?;
+
+            self.entry_manager.insert_peer_entry(peer_id, dir).await
+        }
+        .await;
+        self.state.clear_remote_write(&name).await;
+
+        let Some(dir) = result? else {
             return Ok(());
         };
 
