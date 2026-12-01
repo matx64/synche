@@ -202,7 +202,9 @@ impl<T: FileWatcherInterface, P: PersistenceInterface> FileWatcher<T, P> {
         let disk_hash = Some(compute_hash(&path.canonical).await?);
 
         if file.hash != disk_hash {
-            let file = self.entry_manager.entry_modified(file, disk_hash).await?;
+            let Some(file) = self.entry_manager.entry_modified(file, disk_hash).await? else {
+                return Ok(());
+            };
             self.send_metadata(file).await;
 
             if path.relative.ends_with(".gitignore") {

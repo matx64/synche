@@ -12,7 +12,10 @@ use crate::{
     utils::fs::is_git_path,
 };
 use futures::TryFutureExt;
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 use tokio::{fs, io, sync::mpsc::Sender};
 use tracing::{error, info, warn};
 use uuid::Uuid;
@@ -169,9 +172,10 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
             .await?;
 
         for entry in entries_to_request {
-            if entry.is_removed() {
+            let name = entry.name.clone();
+            let result = if entry.is_removed() {
                 self.apply_peer_tombstone(event.metadata.source_id, entry)
-                    .await?;
+                    .await
             } else if entry.is_file() {
                 // Register the outstanding request BEFORE
                 // enqueuing it on the wire so the matching Transfer is
@@ -183,10 +187,17 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
                 self.send_tx
                     .send(TransportChannelData::Request((peer.endpoint(), entry)))
                     .await
-                    .map_err(io::Error::other)?;
+                    .map_err(io::Error::other)
             } else {
                 self.create_received_dir(event.metadata.source_id, entry)
-                    .await?;
+                    .await
+            };
+            if let Err(err) = result {
+                warn!(
+                    peer = ?event.metadata.source_id,
+                    entry = %name,
+                    "skipping handshake entry after error: {err}"
+                );
             }
         }
         Ok(())
@@ -203,15 +214,34 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
             return Ok(());
         }
 
-        if peer_entry.is_removed() {
-            return self
-                .apply_peer_tombstone(event.metadata.source_id, peer_entry)
-                .await;
+        let source_id = event.metadata.source_id;
+        let source_ip = event.metadata.source_ip;
+        let entry_name = peer_entry.name.clone();
+        let result = if peer_entry.is_removed() {
+            self.apply_peer_tombstone(source_id, peer_entry).await
+        } else {
+            self.reconcile_live_metadata(source_id, source_ip, peer_entry)
+                .await
+        };
+        if let Err(err) = result {
+            warn!(
+                peer = %source_id,
+                entry = %entry_name,
+                "skipping peer metadata after error: {err}"
+            );
         }
+        Ok(())
+    }
 
+    async fn reconcile_live_metadata(
+        &self,
+        source_id: Uuid,
+        source_ip: IpAddr,
+        peer_entry: EntryInfo,
+    ) -> io::Result<()> {
         match self
             .entry_manager
-            .handle_metadata(event.metadata.source_id, &peer_entry)
+            .handle_metadata(source_id, &peer_entry)
             .await?
         {
             VersionCmp::KeepOther => {
@@ -220,20 +250,19 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
                     // the matching Transfer is recognized as solicited
                     // before any bytes hit disk.
                     self.state
-                        .register_pending_request(event.metadata.source_id, peer_entry.name.clone())
+                        .register_pending_request(source_id, peer_entry.name.clone())
                         .await;
-                    self.broadcast_sync_started(event.metadata.source_id, &peer_entry);
+                    self.broadcast_sync_started(source_id, &peer_entry);
                     let endpoint = self
                         .peer_manager
-                        .endpoint_for_peer(event.metadata.source_id, event.metadata.source_ip)
+                        .endpoint_for_peer(source_id, source_ip)
                         .await;
                     self.send_tx
                         .send(TransportChannelData::Request((endpoint, peer_entry)))
                         .await
                         .map_err(io::Error::other)
                 } else {
-                    self.create_received_dir(event.metadata.source_id, peer_entry)
-                        .await
+                    self.create_received_dir(source_id, peer_entry).await
                 }
             }
 
@@ -440,19 +469,29 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
     }
 
     async fn create_received_dir(&self, peer_id: Uuid, dir: EntryInfo) -> io::Result<()> {
-        let path = dir.name.to_canonical(self.state.home_path());
-
         let name = dir.name.clone();
         self.state.mark_remote_write(&name).await;
         let result = async {
-            fs::create_dir_all(&path).await?;
-
-            self.entry_manager.insert_peer_entry(peer_id, dir).await
+            // A file already at the path is moved aside as a conflict
+            // copy before `create_dir_all`, so the directory create can
+            // never clobber user content. Both writes happen inside the
+            // remote-write mark so the watcher stays quiet.
+            let copy = self.entry_manager.create_received_dir_entry(&dir).await?;
+            let inserted = self.entry_manager.insert_peer_entry(peer_id, dir).await?;
+            Ok::<(Option<EntryInfo>, Option<EntryInfo>), io::Error>((copy, inserted))
         }
         .await;
         self.state.clear_remote_write(&name).await;
 
-        let Some(dir) = result? else {
+        let (copy, inserted) = result?;
+        if let Some(copy) = copy {
+            self.send_tx
+                .send(TransportChannelData::Metadata(copy))
+                .await
+                .map_err(io::Error::other)?;
+        }
+
+        let Some(dir) = inserted else {
             return Ok(());
         };
 
@@ -488,7 +527,15 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
                     self.entry_manager.handle_metadata(peer_id, &entry).await?,
                     VersionCmp::KeepOther
                 ) {
-                    return Ok::<Vec<EntryInfo>, io::Error>(Vec::new());
+                    // Our row beat the peer's tombstone — a reset claim
+                    // or a stale delete. If it is live, send it back so
+                    // the peer revives the file instead of staying
+                    // deleted.
+                    let revived = match self.entry_manager.get_entry(&entry.name).await? {
+                        Some(local) if !local.is_removed() => vec![local],
+                        _ => Vec::new(),
+                    };
+                    return Ok::<Vec<EntryInfo>, io::Error>(revived);
                 }
 
                 let Some(entry) = self
@@ -538,8 +585,9 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
 
         for entry in applied {
             // A peer's tombstone for a conflict copy resolves it on this
-            // device — drop it from the Conflicts list live.
-            if entry.name.is_conflict_file() {
+            // device — drop it from the Conflicts list live. Revived live
+            // entries skip this; their file stays.
+            if entry.is_removed() && entry.name.is_conflict_file() {
                 self.state.broadcast_conflict_resolved(&entry.name);
             }
             self.send_tx
@@ -1917,6 +1965,17 @@ mod tests {
             tokio::fs::read(&home_file).await.unwrap(),
             b"newer local live bytes"
         );
+        // The stale tombstone is dropped, but our live row must be
+        // broadcast so the stale peer revives the file.
+        let TransportChannelData::Metadata(revived) = send_rx
+            .try_recv()
+            .expect("the beating live row must be broadcast")
+        else {
+            panic!("expected a Metadata broadcast for the live row");
+        };
+        assert_eq!(revived.name, name);
+        assert_eq!(revived.hash.as_deref(), Some("newer-local-live"));
+        assert!(!revived.is_removed());
         assert!(matches!(send_rx.try_recv(), Err(TryRecvError::Empty)));
     }
 
