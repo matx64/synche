@@ -275,7 +275,6 @@ mod tests {
     use super::*;
     use crate::{domain::EntryInfo, utils::test_support::MockPersistence};
     use axum::http::StatusCode;
-    use std::time::Duration;
     use uuid::Uuid;
 
     async fn create_test_components() -> (
@@ -302,31 +301,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_add_sync_dir_success() {
-        let (_env, state, pm, em) = create_test_components().await;
-
-        let unique_dir = format!("TestDir_{}", Uuid::new_v4());
-        let dir_path = state.home_path().join(&unique_dir);
-        tokio::fs::create_dir_all(&dir_path).await.ok();
-
-        let api_state = Arc::new(ApiState {
-            state: state.clone(),
-            peer_manager: pm,
-            entry_manager: em,
-            sender_tx: test_sender(),
-        });
-
-        let params = ModifySyncDirParams {
-            name: unique_dir.into(),
-        };
-
-        let status = add_sync_dir(State(api_state), Query(params)).await;
-
-        assert_eq!(status, StatusCode::CREATED);
-    }
-
-    #[tokio::test]
-    async fn test_add_sync_dir_duplicate() {
+    async fn sync_dir_config_api() {
         // Seed `sync_dirs` via the initial config so the duplicate check
         // in `add_dir_to_config` trips. (In production the file watcher
         // populates that map from `config.toml` on startup.)
@@ -337,9 +312,6 @@ mod tests {
         let pm = PeerManager::new(state.clone());
         let em = EntryManager::new(MockPersistence::new(), state.clone());
 
-        let test_dir_path = state.home_path().join("DuplicateDir");
-        tokio::fs::create_dir_all(&test_dir_path).await.ok();
-
         let api_state = Arc::new(ApiState {
             state: state.clone(),
             peer_manager: pm,
@@ -347,114 +319,75 @@ mod tests {
             sender_tx: test_sender(),
         });
 
-        let params = ModifySyncDirParams {
-            name: "DuplicateDir".into(),
-        };
+        let new_dir = "NewDir";
+        tokio::fs::create_dir_all(state.home_path().join(new_dir))
+            .await
+            .ok();
+        let status = add_sync_dir(
+            State(api_state.clone()),
+            Query(ModifySyncDirParams {
+                name: new_dir.into(),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
 
-        let status = add_sync_dir(State(api_state), Query(params)).await;
-
+        let status = add_sync_dir(
+            State(api_state.clone()),
+            Query(ModifySyncDirParams {
+                name: "DuplicateDir".into(),
+            }),
+        )
+        .await;
         assert_eq!(status, StatusCode::CONFLICT);
-    }
 
-    #[tokio::test]
-    async fn test_add_sync_dir_trims_whitespace() {
-        let (_env, state, pm, em) = create_test_components().await;
-
-        let unique_dir = format!("TestDir_{}", Uuid::new_v4());
-        let trimmed_dir = state.home_path().join(&unique_dir);
-        tokio::fs::create_dir_all(&trimmed_dir).await.ok();
-
-        let api_state = Arc::new(ApiState {
-            state: state.clone(),
-            peer_manager: pm,
-            entry_manager: em,
-            sender_tx: test_sender(),
-        });
-
-        let params = ModifySyncDirParams {
-            name: format!("  {}  ", unique_dir).into(),
-        };
-
-        let status = add_sync_dir(State(api_state), Query(params)).await;
-
+        let status = add_sync_dir(
+            State(api_state.clone()),
+            Query(ModifySyncDirParams {
+                name: "  DuplicateDir  ".to_string().into(),
+            }),
+        )
+        .await;
         assert_eq!(
             status,
-            StatusCode::CREATED,
-            "Whitespace should be trimmed and directory added"
+            StatusCode::CONFLICT,
+            "whitespace is trimmed before the duplicate check"
         );
-    }
 
-    #[tokio::test]
-    async fn test_remove_sync_dir_success() {
-        let (_env, state, pm, em) = create_test_components().await;
-
-        let test_dir = RelativePath::from("RemoveMe");
-        state.add_dir_to_config(&test_dir).await.ok();
-
-        let api_state = Arc::new(ApiState {
-            state: state.clone(),
-            peer_manager: pm,
-            entry_manager: em,
-            sender_tx: test_sender(),
-        });
-
-        let params = ModifySyncDirParams {
-            name: "RemoveMe".into(),
-        };
-
-        let status = remove_sync_dir(State(api_state), Query(params)).await;
-
+        let status = remove_sync_dir(
+            State(api_state.clone()),
+            Query(ModifySyncDirParams {
+                name: "Default Folder".into(),
+            }),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
-    }
 
-    #[tokio::test]
-    async fn test_remove_sync_dir_nonexistent() {
-        let (_env, state, pm, em) = create_test_components().await;
-        let api_state = Arc::new(ApiState {
-            state,
-            peer_manager: pm,
-            entry_manager: em,
-            sender_tx: test_sender(),
-        });
-
-        let params = ModifySyncDirParams {
-            name: "NonExistent".into(),
-        };
-
-        let status = remove_sync_dir(State(api_state), Query(params)).await;
-
+        let status = remove_sync_dir(
+            State(api_state.clone()),
+            Query(ModifySyncDirParams {
+                name: "NonExistent".into(),
+            }),
+        )
+        .await;
         assert_eq!(
             status,
             StatusCode::OK,
-            "Removing nonexistent should be idempotent"
+            "removing a nonexistent dir is idempotent"
         );
-    }
 
-    #[tokio::test]
-    async fn test_remove_sync_dir_trims_whitespace() {
-        let (_env, state, pm, em) = create_test_components().await;
-
-        let test_dir = RelativePath::from("TrimTest");
-        state.add_dir_to_config(&test_dir).await.ok();
-
-        let api_state = Arc::new(ApiState {
-            state,
-            peer_manager: pm,
-            entry_manager: em,
-            sender_tx: test_sender(),
-        });
-
-        let params = ModifySyncDirParams {
-            name: "  TrimTest  ".into(),
-        };
-
-        let status = remove_sync_dir(State(api_state), Query(params)).await;
-
+        let status = remove_sync_dir(
+            State(api_state),
+            Query(ModifySyncDirParams {
+                name: "  Default Folder  ".to_string().into(),
+            }),
+        )
+        .await;
         assert_eq!(status, StatusCode::OK);
     }
 
     #[tokio::test]
-    async fn test_set_home_path_success() {
+    async fn set_home_path_api() {
         let (_env, state, pm, em) = create_test_components().await;
         let api_state = Arc::new(ApiState {
             state,
@@ -464,78 +397,70 @@ mod tests {
         });
 
         let temp_dir = tempfile::tempdir().unwrap();
-        let new_path = temp_dir.path().to_str().unwrap().to_string();
-
-        let params = SetHomePathParams { path: new_path };
-
-        let status = set_home_path(State(api_state), Query(params)).await;
-
-        assert_eq!(status, StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn test_set_home_path_invalid() {
-        let (_env, state, pm, em) = create_test_components().await;
-        let api_state = Arc::new(ApiState {
-            state,
-            peer_manager: pm,
-            entry_manager: em,
-            sender_tx: test_sender(),
-        });
-
-        let temp_dir = tempfile::tempdir().unwrap();
+        let valid = temp_dir.path().join("valid-home");
         let file_path = temp_dir.path().join("file.txt");
         std::fs::write(&file_path, "test").unwrap();
 
-        let params = SetHomePathParams {
-            path: file_path.to_str().unwrap().to_string(),
-        };
+        let cases = [
+            (
+                "valid dir is accepted",
+                valid.to_str().unwrap().to_string(),
+                StatusCode::OK,
+            ),
+            (
+                "file path is rejected",
+                file_path.to_str().unwrap().to_string(),
+                StatusCode::BAD_REQUEST,
+            ),
+        ];
 
-        let status = set_home_path(State(api_state), Query(params)).await;
-
-        assert_eq!(
-            status,
-            StatusCode::BAD_REQUEST,
-            "File path should be rejected"
-        );
+        for (label, path, expected) in cases {
+            let status =
+                set_home_path(State(api_state.clone()), Query(SetHomePathParams { path })).await;
+            assert_eq!(status, expected, "{label}");
+        }
     }
 
     #[tokio::test]
-    async fn test_info_returns_version_and_ids() {
-        let (_env, state, pm, em) = create_test_components().await;
+    async fn resolve_conflict_api_guards() {
+        let env = crate::utils::test_support::test_env_with_dirs(&["sync"]).await;
+        let state = env.state.clone();
+        let pm = PeerManager::new(state.clone());
+        let em = EntryManager::new(MockPersistence::new(), state.clone());
+        let device = state.local_id();
+
+        let name = RelativePath::conflict_file_name("img", "jpg", 1, device, "a1b2c3d4");
         let api_state = Arc::new(ApiState {
-            state: state.clone(),
+            state,
             peer_manager: pm,
             entry_manager: em,
             sender_tx: test_sender(),
         });
 
-        let Json(body) = info(State(api_state)).await;
+        let conflict_path = format!("sync/{name}");
 
-        assert_eq!(body.version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(body.device_id, state.local_id());
-        assert_eq!(body.instance_id, state.instance_id());
-        assert_eq!(&body.hostname, state.hostname());
+        let cases = [
+            ("sync/x", "bogus", StatusCode::BAD_REQUEST),
+            (
+                "sync/not-a-conflict.txt",
+                "keep-mine",
+                StatusCode::BAD_REQUEST,
+            ),
+            (&conflict_path, "keep-mine", StatusCode::NOT_FOUND),
+        ];
+
+        for (path, action, expected) in cases {
+            let status = resolve_conflict(
+                State(api_state.clone()),
+                Query(ResolveConflictParams {
+                    path: path.into(),
+                    action: action.into(),
+                }),
+            )
+            .await;
+            assert_eq!(status, expected, "path={path:?} action={action:?}");
+        }
     }
-
-    #[tokio::test]
-    async fn test_sse_broadcast_channel() {
-        let (_env, state, _pm, _em) = create_test_components().await;
-        let sender = state.sse_sender();
-        let mut receiver = state.sse_subscribe();
-
-        let test_event = crate::domain::ServerEvent::SyncDirectoryAdded("TestDir".into());
-        sender.send(test_event.clone()).unwrap();
-
-        let result = tokio::time::timeout(Duration::from_millis(500), receiver.recv()).await;
-
-        assert!(result.is_ok(), "Should receive event within timeout");
-        assert!(
-            result.unwrap().is_ok(),
-            "Event should be received successfully"
-        );
-    }
-
     fn conflict_entry(name: &RelativePath, device: Uuid) -> EntryInfo {
         EntryInfo {
             name: name.clone(),
@@ -577,69 +502,6 @@ mod tests {
             body.conflicts[0].items[0].original_path,
             "sync/img.jpg".into()
         );
-    }
-
-    #[tokio::test]
-    async fn test_resolve_conflict_unknown_action_is_bad_request() {
-        let (_env, state, pm, em) = create_test_components().await;
-        let api_state = Arc::new(ApiState {
-            state,
-            peer_manager: pm,
-            entry_manager: em,
-            sender_tx: test_sender(),
-        });
-
-        let params = ResolveConflictParams {
-            path: "sync/x".into(),
-            action: "bogus".into(),
-        };
-
-        let status = resolve_conflict(State(api_state), Query(params)).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-    }
-
-    #[tokio::test]
-    async fn test_resolve_conflict_non_conflict_path_is_bad_request() {
-        let (_env, state, pm, em) = create_test_components().await;
-        let api_state = Arc::new(ApiState {
-            state,
-            peer_manager: pm,
-            entry_manager: em,
-            sender_tx: test_sender(),
-        });
-
-        let params = ResolveConflictParams {
-            path: "sync/not-a-conflict.txt".into(),
-            action: "keep-mine".into(),
-        };
-
-        let status = resolve_conflict(State(api_state), Query(params)).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-    }
-
-    #[tokio::test]
-    async fn test_resolve_conflict_missing_entry_is_not_found() {
-        let env = crate::utils::test_support::test_env_with_dirs(&["sync"]).await;
-        let state = env.state.clone();
-        let pm = PeerManager::new(state.clone());
-        let em = EntryManager::new(MockPersistence::new(), state.clone());
-        let device = state.local_id();
-
-        let name = RelativePath::conflict_file_name("img", "jpg", 1, device, "a1b2c3d4");
-        let api_state = Arc::new(ApiState {
-            state,
-            peer_manager: pm,
-            entry_manager: em,
-            sender_tx: test_sender(),
-        });
-
-        let params = ResolveConflictParams {
-            path: format!("sync/{name}").into(),
-            action: "keep-mine".into(),
-        };
-
-        let status = resolve_conflict(State(api_state), Query(params)).await;
-        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

@@ -31,6 +31,9 @@ jobs:
       - name: cargo clippy
         run: cargo clippy -p synche --all-targets --locked -- -D warnings
 
+      - name: test budget
+        run: sh scripts/test-budget.sh
+
       - name: cargo test
         run: cargo test -p synche --locked
 

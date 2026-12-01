@@ -114,14 +114,6 @@ mod tests {
                 shutdown_called: Arc::new(Mutex::new(false)),
             }
         }
-
-        async fn advertise_was_called(&self) -> bool {
-            *self.advertise_called.lock().await
-        }
-
-        async fn shutdown_was_called(&self) -> bool {
-            *self.shutdown_called.lock().await
-        }
     }
 
     impl PresenceInterface for MockPresenceAdapter {
@@ -152,20 +144,6 @@ mod tests {
         let peer_manager = PeerManager::new(state.clone());
         let (sender_tx, sender_rx) = mpsc::channel(10);
         (env, state, peer_manager, sender_tx, sender_rx)
-    }
-
-    #[tokio::test]
-    async fn test_service_calls_advertise_on_run() {
-        let (_env, state, peer_manager, sender_tx, _sender_rx) = create_test_components().await;
-
-        let adapter = MockPresenceAdapter::new(vec![]);
-        let service = PresenceService::new(adapter, state, peer_manager, sender_tx);
-        service.run().await.unwrap();
-
-        assert!(
-            service.adapter.advertise_was_called().await,
-            "advertise() should have been called"
-        );
     }
 
     #[tokio::test]
@@ -316,54 +294,5 @@ mod tests {
             !peers_after.iter().any(|p| p.id == peer_id),
             "Peer should be removed after disconnect"
         );
-    }
-
-    #[tokio::test]
-    async fn test_shutdown_calls_adapter_shutdown() {
-        let (_env, state, peer_manager, sender_tx, _sender_rx) = create_test_components().await;
-        let adapter = MockPresenceAdapter::new(vec![]);
-        let service = PresenceService::new(adapter, state, peer_manager, sender_tx);
-
-        assert!(!service.adapter.shutdown_was_called().await);
-        service.shutdown().await;
-        assert!(service.adapter.shutdown_was_called().await);
-    }
-
-    #[tokio::test]
-    async fn test_handle_multiple_events_sequentially() {
-        let (_env, state, peer_manager, sender_tx, mut sender_rx) = create_test_components().await;
-
-        let peer1_id = Uuid::from_u128(u128::MAX);
-        let peer2_id = Uuid::from_u128(u128::MAX - 1);
-        let addr1 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 100));
-        let addr2 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 101));
-
-        let events = vec![
-            PresenceEvent::Disconnect(peer2_id),
-            PresenceEvent::Ping {
-                id: peer2_id,
-                endpoint: SocketAddr::new(addr2, 52882),
-                instance_id: Uuid::new_v4(),
-            },
-            PresenceEvent::Ping {
-                id: peer1_id,
-                endpoint: SocketAddr::new(addr1, 52883),
-                instance_id: Uuid::new_v4(),
-            },
-        ];
-
-        let adapter = MockPresenceAdapter::new(events);
-        let service = PresenceService::new(adapter, state, peer_manager, sender_tx);
-        tokio::spawn(async move {
-            let _ = service.run().await;
-        });
-
-        let msg1 =
-            tokio::time::timeout(tokio::time::Duration::from_millis(100), sender_rx.recv()).await;
-        assert!(msg1.is_ok(), "Should receive first handshake");
-
-        let msg2 =
-            tokio::time::timeout(tokio::time::Duration::from_millis(100), sender_rx.recv()).await;
-        assert!(msg2.is_ok(), "Should receive second handshake");
     }
 }

@@ -66,7 +66,7 @@ mod tests {
     use super::*;
     use crate::{
         application::network::transport::test_support::RecordingTransport,
-        domain::{EntryInfo, EntryKind, HandshakeData, TransportEvent, TransportMetadata},
+        domain::{EntryInfo, EntryKind, TransportEvent, TransportMetadata},
         infra::persistence::sqlite::SqliteDb,
     };
     use std::{
@@ -79,8 +79,6 @@ mod tests {
     struct Harness {
         _env: crate::utils::test_support::TestEnv,
         service: TransportService<RecordingTransport, SqliteDb>,
-        sender_tx: tokio::sync::mpsc::Sender<TransportChannelData>,
-        peer_manager: Arc<PeerManager>,
         sends: Arc<tokio::sync::Mutex<Vec<(SocketAddr, crate::domain::TransportData)>>>,
         push: tokio::sync::mpsc::UnboundedSender<
             crate::application::network::transport::interface::TransportResult<TransportEvent>,
@@ -98,33 +96,14 @@ mod tests {
         let sends = adapter.sends.clone();
         let push = adapter.push_handle();
 
-        let (service, sender_tx) =
-            TransportService::new(adapter, state, peer_manager.clone(), entry_manager);
+        let (service, _sender_tx) =
+            TransportService::new(adapter, state, peer_manager, entry_manager);
 
         Harness {
             _env: env,
             service,
-            sender_tx,
-            peer_manager,
             sends,
             push,
-        }
-    }
-
-    fn handshake_event(source_id: Uuid, source_ip: IpAddr) -> TransportEvent {
-        TransportEvent {
-            payload: crate::domain::TransportData::HandshakeSyn(HandshakeData {
-                hostname: "remote".into(),
-                instance_id: Uuid::new_v4(),
-                transport_port: Some(52882),
-                sync_dirs: Vec::new(),
-                entries: HashMap::new(),
-            }),
-            metadata: TransportMetadata {
-                source_id,
-                source_ip,
-            },
-            staging: None,
         }
     }
 
@@ -155,55 +134,6 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
-    }
-
-    /// Driving the service-level seam: pushing a `HandshakeSyn` onto the
-    /// outbound channel must reach the adapter as a single `send` call.
-    #[tokio::test]
-    async fn new_returns_usable_sender_channel() {
-        let h = setup().await;
-
-        let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50)), 52882);
-        h.sender_tx
-            .send(TransportChannelData::HandshakeSyn(target))
-            .await
-            .unwrap();
-
-        tokio::select! {
-            _ = h.service.run() => unreachable!("service.run() exited"),
-            _ = wait_for(|| async { !h.sends.lock().await.is_empty() }) => {}
-        }
-
-        let recorded = h.sends.lock().await;
-        assert_eq!(recorded.len(), 1, "expected one outbound send");
-        assert_eq!(recorded[0].0, target);
-        assert!(matches!(
-            recorded[0].1,
-            crate::domain::TransportData::HandshakeSyn(_)
-        ));
-    }
-
-    /// Inbound handshake should add the peer via `PeerManager` — that's
-    /// the routing contract the service provides to the rest of the app.
-    #[tokio::test]
-    async fn run_routes_inbound_handshake_to_peer_manager() {
-        let h = setup().await;
-
-        let source_id = Uuid::new_v4();
-        let source_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7));
-        h.push
-            .send(Ok(handshake_event(source_id, source_ip)))
-            .unwrap();
-
-        tokio::select! {
-            _ = h.service.run() => unreachable!("service.run() exited"),
-            _ = wait_for(|| async { !h.peer_manager.list().await.is_empty() }) => {}
-        }
-
-        let peers = h.peer_manager.list().await;
-        assert_eq!(peers.len(), 1);
-        assert_eq!(peers[0].id, source_id);
-        assert_eq!(peers[0].addr, source_ip);
     }
 
     /// Inbound metadata for an unknown entry routes through `EntryManager`

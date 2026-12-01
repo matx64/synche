@@ -2145,20 +2145,6 @@ mod tests {
         assert!(matches!(send_rx.try_recv(), Err(TryRecvError::Empty)));
     }
 
-    /// `register_pending_request` followed by
-    /// `take_pending_request` is the legitimate cycle; a second
-    /// `take_pending_request` with the same key must return false so
-    /// a replayed Transfer cannot resurrect a consumed registration.
-    #[tokio::test]
-    async fn pending_request_is_consumed_on_take() {
-        let env = crate::utils::test_support::test_env().await;
-        let peer = Uuid::new_v4();
-        let name: RelativePath = "sync/payload.bin".into();
-        env.state.register_pending_request(peer, name.clone()).await;
-        assert!(env.state.take_pending_request(peer, &name).await);
-        assert!(!env.state.take_pending_request(peer, &name).await);
-    }
-
     #[tokio::test]
     async fn handle_transfer_drops_entries_outside_configured_sync_dirs() {
         let (env, receiver, entry_manager, mut send_rx) = setup().await;

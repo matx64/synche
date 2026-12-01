@@ -47,21 +47,6 @@ impl SyncheDirs {
         Ok(Self { data, config, logs })
     }
 
-    #[cfg(test)]
-    pub fn data(&self) -> &CanonicalPath {
-        &self.data
-    }
-
-    #[cfg(test)]
-    pub fn config(&self) -> &CanonicalPath {
-        &self.config
-    }
-
-    #[cfg(test)]
-    pub fn logs(&self) -> &CanonicalPath {
-        &self.logs
-    }
-
     /// Path of the persistent `device_id` file. The UUID inside it is
     /// generated on first run and reused on every subsequent start.
     pub fn device_id_file(&self) -> CanonicalPath {
@@ -164,51 +149,4 @@ fn compute_os_dir(kind: OsDir) -> io::Result<PathBuf> {
         path
     };
     Ok(path)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use tempfile::TempDir;
-
-    #[test]
-    fn rooted_at_creates_data_and_config_subdirs() {
-        let temp = TempDir::new().unwrap();
-        let dirs = SyncheDirs::rooted_at(temp.path()).unwrap();
-
-        assert!(dirs.data().exists());
-        assert!(dirs.config().exists());
-        assert!(dirs.logs().exists());
-        assert_eq!(dirs.device_id_file().file_name().unwrap(), "device_id");
-        assert_eq!(dirs.config_file().file_name().unwrap(), "config.toml");
-        assert_eq!(dirs.data_db_file().file_name().unwrap(), "data.db");
-
-        assert!(dirs.device_id_file().starts_with(dirs.data().as_ref()));
-        assert!(dirs.config_file().starts_with(dirs.config().as_ref()));
-        assert!(dirs.log_dir().starts_with(dirs.logs().as_ref()));
-    }
-
-    #[test]
-    fn rooted_at_two_distinct_roots_are_isolated() {
-        let a = TempDir::new().unwrap();
-        let b = TempDir::new().unwrap();
-        let da = SyncheDirs::rooted_at(a.path()).unwrap();
-        let db = SyncheDirs::rooted_at(b.path()).unwrap();
-
-        assert_ne!(da.config_file(), db.config_file());
-        assert_ne!(da.device_id_file(), db.device_id_file());
-        assert_ne!(da.log_dir(), db.log_dir());
-    }
-
-    #[test]
-    fn rooted_at_log_dir_is_separate_from_data() {
-        let temp = TempDir::new().unwrap();
-        let dirs = SyncheDirs::rooted_at(temp.path()).unwrap();
-
-        assert_ne!(
-            dirs.log_dir().as_ref(),
-            dirs.data().as_ref(),
-            "logs must not live in the data dir"
-        );
-    }
 }

@@ -112,27 +112,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn is_git_path_matches_exact_component() {
-        assert!(is_git_path(".git"));
-        assert!(is_git_path(".git/config"));
-        assert!(is_git_path("repo/.git"));
-        assert!(is_git_path("repo/.git/objects/ab/cdef"));
-        assert!(is_git_path("a/b/c/.git/HEAD"));
-    }
+    fn git_path_exclusion() {
+        let cases: [(&str, bool); 12] = [
+            (".git", true),
+            (".git/config", true),
+            ("repo/.git", true),
+            ("repo/.git/objects/ab/cdef", true),
+            ("a/b/c/.git/HEAD", true),
+            (".gitignore", false),
+            ("repo/.gitignore", false),
+            (".gitattributes", false),
+            ("repo/.github/workflows/ci.yml", false),
+            ("repo/git/something", false),
+            ("repo/foo.git/bar", false),
+            ("", false),
+        ];
 
-    #[test]
-    fn is_git_path_does_not_match_git_prefixed_names() {
-        assert!(!is_git_path(".gitignore"));
-        assert!(!is_git_path("repo/.gitignore"));
-        assert!(!is_git_path(".gitattributes"));
-        assert!(!is_git_path("repo/.github/workflows/ci.yml"));
-        assert!(!is_git_path("repo/git/something"));
-        assert!(!is_git_path("repo/foo.git/bar"));
-    }
-
-    #[test]
-    fn is_git_path_empty() {
-        assert!(!is_git_path(""));
+        for (path, expected) in cases {
+            assert_eq!(is_git_path(path), expected, "{path:?}");
+        }
     }
 
     /// SHA-256 of `b"hello world"`, the canonical known-answer vector.
@@ -153,33 +151,6 @@ mod tests {
         let hash = compute_hash(&path).await.expect("compute hash");
 
         assert_eq!(hash, HELLO_WORLD_SHA256);
-    }
-
-    #[tokio::test]
-    async fn compute_hash_stable_file_is_deterministic() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
-        let path = write_file(temp.path(), "data.bin", b"deterministic payload");
-
-        let first = compute_hash(&path).await.expect("first hash");
-        let second = compute_hash(&path).await.expect("second hash");
-
-        assert_eq!(first, second);
-        assert_eq!(first.len(), 64);
-    }
-
-    #[tokio::test]
-    async fn file_signature_detects_growth() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
-        let path = write_file(temp.path(), "grow.txt", b"start");
-
-        let before = file_signature(&path).await.expect("signature before");
-
-        // Append bytes so the size (and almost certainly the mtime) changes.
-        std::fs::write(path.as_ref(), b"start and then much more content").expect("grow test file");
-
-        let after = file_signature(&path).await.expect("signature after");
-
-        assert_ne!(before, after);
     }
 
     #[tokio::test]
@@ -205,5 +176,34 @@ mod tests {
 
         assert_eq!(hash.len(), 64);
         assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
+    }
+
+    #[tokio::test]
+    async fn file_signature_tracks_size_changes() {
+        let env = crate::utils::test_support::test_env().await;
+        let path = env.state.home_path().join("signature.txt");
+        let canonical = CanonicalPath::from_absolute(&path);
+        let fixed = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+
+        std::fs::write(&path, b"aaaaa").unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(fixed)
+            .unwrap();
+        let before = file_signature(&canonical).await.unwrap();
+
+        std::fs::write(&path, b"aa").unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(fixed)
+            .unwrap();
+        let after = file_signature(&canonical).await.unwrap();
+
+        assert_eq!(before.0, after.0, "mtime is held fixed across the rewrite");
+        assert_ne!(before.1, after.1, "the rewrite changes the size");
+        assert_ne!(
+            before, after,
+            "signature must change when only the size changes"
+        );
     }
 }

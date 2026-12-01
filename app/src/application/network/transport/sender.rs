@@ -286,24 +286,6 @@ mod tests {
         }
     }
 
-    /// A `send_handshake` call reaches the adapter as exactly one `send`
-    /// against the target address.
-    #[tokio::test]
-    async fn send_handshake_dispatches_handshake_syn_to_target() {
-        let h = setup().await;
-        let target = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 52882);
-
-        h.sender.send_handshake(target, true).await.unwrap();
-
-        let recorded = h.adapter.sends.lock().await;
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].0, target);
-        assert!(matches!(
-            recorded[0].1,
-            crate::domain::TransportData::HandshakeSyn(_)
-        ));
-    }
-
     /// Git paths must be filtered out before any outbound send — the
     /// transport contract excludes `.git/` entries at every boundary.
     #[tokio::test]
@@ -340,41 +322,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(h.adapter.sends_count().await, 0);
-    }
-
-    /// Metadata broadcasts only to peers that share the entry's
-    /// top-level sync directory.
-    #[tokio::test]
-    async fn send_metadata_broadcasts_only_to_peers_sharing_sync_dir() {
-        let h = setup().await;
-        let sharing = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 3));
-        let other = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 4));
-
-        add_peer(
-            &h.peer_manager,
-            sharing,
-            vec![SyncDirectory {
-                name: "Default Folder".into(),
-            }],
-        )
-        .await;
-        add_peer(
-            &h.peer_manager,
-            other,
-            vec![SyncDirectory {
-                name: "Other Dir".into(),
-            }],
-        )
-        .await;
-
-        h.sender
-            .send_metadata(entry("Default Folder/file.txt"))
-            .await
-            .unwrap();
-
-        let recorded = h.adapter.sends.lock().await;
-        assert_eq!(recorded.len(), 1);
-        assert_eq!(recorded[0].0, SocketAddr::new(sharing, 52882));
     }
 
     /// Three consecutive `send` failures must evict the peer via

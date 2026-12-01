@@ -41,7 +41,7 @@ Check the [Build Guide](BUILD.md). Optionally, you can use `watchexec + just` to
     ```bash
     just ci
     ```
-    The individual recipes are `just fmt` (format), `just lint` (clippy), `just test` (test suite), and `just deny` (dependency advisories/licenses).
+    The individual recipes are `just fmt` (format), `just lint` (clippy), `just test-budget` (test-count ratchet), `just test` (test suite), and `just deny` (dependency advisories/licenses).
 
 > The `pre-commit` git hook (`just setup-hooks`) runs `just fmt-check lint`
 > locally on every commit for fast feedback. The full `just ci` gate is
@@ -50,7 +50,9 @@ Check the [Build Guide](BUILD.md). Optionally, you can use `watchexec + just` to
 ## Pull Request Process
 
 1.  Update the documentation if you are changing functionality.
-2.  Add a test only when it protects a contract (see `AGENTS.md`).
+2.  Add a test only when it protects a contract (see `AGENTS.md`). The
+    test-count budget in `.config/test-budget` is a ratchet: adding a test
+    requires deleting or merging one first, and only the maintainer raises it.
 3.  Ensure `just ci` passes locally; CI runs the same gate on your pull request.
 4.  Push your branch to your fork and submit a Pull Request to the `main` branch of the `matx64/synche` repository.
 5.  Provide a clear description of the changes and link to any relevant issues.
