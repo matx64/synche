@@ -42,8 +42,8 @@ Rules:
 
 ## Color tokens
 
-Defined in `gui/static/tokens.css` — the single source of design tokens for
-the GUI. Light is the default; dark follows `prefers-color-scheme` and
+Defined in `gui/static/tokens.css`, the source of design tokens for the GUI.
+Light is the default; dark follows `prefers-color-scheme` and
 `data-theme="light"|"dark"` on `<html>` overrides either way.
 
 | Token | Use | Light | Dark |
@@ -109,7 +109,7 @@ controls, 600 headings and names, 700 only for display.
 | `--control-sm` | 24px |
 | `--control-md` | 28px |
 | `--control-lg` | 32px |
-| `--shadow-popover` | popover elevation |
+| `--shadow-popover` | `0 8px 24px -8px rgb(0 0 0 / 0.18)` plus a 1px border ring |
 | `--focus-ring` | focus outline on light/dark |
 
 Compact by default: 28 px controls, 4 px spacing grid, 5 px radius on
@@ -129,7 +129,7 @@ to follow the OS again.
 | `docs/assets/brand/` | README lockups, adaptive mark, readme banners (PNG + SVG), og-image and GitHub social preview SVG sources |
 | `gui/static/brand/` | favicons, app icon SVG, PNG icons (touch/192/512/maskable), adaptive mark, `site.webmanifest` |
 | `gui/static/fonts/` | Geist and Geist Mono variable fonts, `fonts.css`, `OFL.txt` |
-| `gui/static/tokens.css` | design tokens (single source of truth for the GUI) |
+| `gui/static/tokens.css` | design tokens for the GUI |
 
 Regenerating PNGs from the SVG sources in `docs/assets/brand`:
 
@@ -139,7 +139,17 @@ rsvg-convert -w 1280 -h 320 readme-banner-light.svg -o readme-banner-light.png
 
 Any browser works too (open the SVG, screenshot at native size). The social
 SVGs use live Geist text, so the Geist font must be installed for the text to
-render; the tracked PNGs were produced with it.
+render; the tracked PNGs were produced with it. Only the README banner PNGs
+are tracked. Render the og-image and GitHub social preview PNGs from their
+SVGs (1200×630 and 1280×640) before uploading them.
+
+## Current state
+
+The GUI loads `tokens.css` and the fonts, but `gui/static/style.css` still
+redefines `--font-sans`, `--font-mono`, `--space-*`, `--radius-sm/md/lg` and
+`--focus-ring` with older values, and wins because it loads later. Geist is
+therefore not rendered yet. The GUI redesign removes these overrides so
+`tokens.css` becomes the only source.
 
 ## License
 
