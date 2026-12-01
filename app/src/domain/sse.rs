@@ -76,7 +76,6 @@ mod tests {
 
     #[test]
     fn server_event_tagged_json() {
-        // (label, event, tag, full expected tagged JSON, one row per variant)
         let peer = Uuid::nil();
         let cases: Vec<(&str, ServerEvent, &str, serde_json::Value)> = vec![
             (

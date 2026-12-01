@@ -879,10 +879,6 @@ mod tests {
         assert_eq!(fs::read(&original_path).await.unwrap(), b"original");
     }
 
-    /// One row per malformed-frame shape the decoder must reject. The
-    /// same byte pattern is fed to both the handshake and the entry-info
-    /// decoder paths; caps differ per frame, so the expected error
-    /// fragment differs for the length rows.
     #[tokio::test]
     async fn read_data_rejects_malformed_frames() {
         let env = crate::utils::test_support::test_env().await;
@@ -897,7 +893,6 @@ mod tests {
         let mut invalid_utf8 = (2u32).to_be_bytes().to_vec();
         invalid_utf8.extend_from_slice(&[0xFF, 0xFE]);
 
-        // (label, kind, bytes, expected error fragment; None = any rejection)
         let cases: [(&str, TcpStreamKind, Vec<u8>, Option<&str>); 9] = [
             (
                 "handshake length over cap",

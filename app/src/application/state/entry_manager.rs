@@ -1460,9 +1460,6 @@ mod tests {
         }
     }
 
-    /// A directory peer-vs-self conflict can't be materialized as a file,
-    /// so it falls through to the peer-wins branch. Use files so we can
-    /// also assert the on-disk conflict-file side effect.
     fn dir_relative(sync_root: &RelativePath, leaf: &str) -> RelativePath {
         format!("{}/{}", &**sync_root, leaf).into()
     }
@@ -2947,12 +2944,8 @@ mod tests {
         assert!(!leaked_temp, "failed temp copy must be cleaned up");
     }
 
-    /// Metadata is persisted only after the staged bytes move, so a
-    /// rename failure (forced by a file blocking the `sub` component)
-    /// must leave the DB untouched on either branch.
     #[tokio::test]
     async fn commit_rename_failure_ordering() {
-        // No prior row: none may appear.
         {
             let (env, _temp_dir, sync_dir, manager) = setup().await;
             let sync_root = add_sync_dir(&manager, &sync_dir).await;
@@ -2987,7 +2980,6 @@ mod tests {
             );
         }
 
-        // Prior row: it must survive untouched.
         {
             let (env, _temp_dir, sync_dir, manager) = setup().await;
             let sync_root = add_sync_dir(&manager, &sync_dir).await;

@@ -217,13 +217,9 @@ mod tests {
 
     #[test]
     fn entry_compare_tombstone_semantics() {
-        // (a, b, whether compare must call them Equal)
         let live_dir = dir("d");
         let mut dead_dir = dir("d");
         dead_dir.mark_removed();
-        // Both sides below share `hash: None` and `kind: Directory` for the
-        // first row, so comparison would short-circuit to `Equal` without
-        // the `deleted` term.
         let mut tomb_a = file("a.txt", Some("abc"));
         let mut tomb_b = file("a.txt", Some("def"));
         tomb_a.mark_removed();
@@ -247,9 +243,6 @@ mod tests {
 
     #[test]
     fn tombstone_wire_compat() {
-        // Outbound: a tombstone serializes with the legacy hash for
-        // mixed-version peers without mutating the runtime value; a live
-        // entry serializes its real hash with `deleted: false`.
         let mut tombstone = file("a.txt", Some("abc"));
         tombstone.mark_removed();
 
@@ -266,7 +259,6 @@ mod tests {
         assert_eq!(value["deleted"], false);
         assert_eq!(value["hash"], "abc");
 
-        // Inbound: one row per legacy payload shape.
         let tombstone_json = serde_json::to_string(&tombstone).unwrap();
         let cases: [(&str, &str, bool, Option<&str>); 3] = [
             ("round trip through serde", &tombstone_json, true, None),

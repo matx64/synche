@@ -204,8 +204,6 @@ mod tests {
         assert!(result.is_err());
     }
 
-    /// Create then remove on the same path inside one debounce window:
-    /// the last event wins, so the buffer flushes only the remove.
     #[tokio::test]
     async fn test_debounce_mixed_event_types_same_path() {
         let buffer = Arc::new(WatcherBuffer::default());

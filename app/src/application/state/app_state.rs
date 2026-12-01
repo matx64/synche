@@ -613,7 +613,6 @@ mod tests {
         let file_path = temp.path().join("file.txt");
         tokio::fs::write(&file_path, "test content").await.unwrap();
 
-        // (label, path segments under temp, expect_ok)
         let cases = [
             ("missing dir is created", vec!["new_directory"], true),
             (
@@ -710,8 +709,6 @@ mod tests {
 
         let added: RelativePath = "Added Folder".into();
         assert!(state.add_dir_to_config(&added).await.unwrap());
-        // In production the config watcher repopulates the in-memory map
-        // from the rewritten file; mirror that so the remove rewrite runs.
         state.sync_dirs.write().await.insert(
             added.clone(),
             SyncDirectory {
@@ -797,8 +794,6 @@ mod tests {
             "expired request must not be consumed later"
         );
 
-        // Cap pressure: one registration sweeps every expired request and
-        // keeps fresh ones (at most the oldest single entry is evicted).
         let sweep_stale: [RelativePath; 2] = ["sync/swept-a.bin".into(), "sync/swept-b.bin".into()];
         {
             let mut registry = state.pending_transfers.lock().await;

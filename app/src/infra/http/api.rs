@@ -401,7 +401,6 @@ mod tests {
         let file_path = temp_dir.path().join("file.txt");
         std::fs::write(&file_path, "test").unwrap();
 
-        // (label, path, expected status)
         let cases = [
             (
                 "valid dir is accepted",
@@ -440,7 +439,6 @@ mod tests {
 
         let conflict_path = format!("sync/{name}");
 
-        // (path, action, expected status)
         let cases = [
             ("sync/x", "bogus", StatusCode::BAD_REQUEST),
             (
