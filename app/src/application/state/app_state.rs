@@ -60,9 +60,6 @@ pub(crate) fn resolve_ports(cli: &PortOverrides, cfg: &PortOverrides) -> AppPort
     }
 }
 
-/// Resolves the HTTP bind address with precedence CLI > config > default
-/// (`127.0.0.1`). Loopback keeps the GUI private to the machine; a
-/// non-loopback bind exposes an unauthenticated API on the network.
 pub(crate) fn resolve_http_bind(cli: Option<IpAddr>, cfg: Option<IpAddr>) -> IpAddr {
     cli.or(cfg).unwrap_or(DEFAULT_HTTP_BIND)
 }
@@ -508,11 +505,6 @@ impl AppState {
         CanonicalPath::new(&path_buf)
     }
 
-    /// Reads the `[ports]` and `[http]` blocks currently on disk. `AppState`
-    /// keeps only the resolved `AppPorts` and bind address, not the original
-    /// config blocks, so config rewrites (dir add/remove, home_path change)
-    /// must re-read them to avoid clobbering user-set blocks. Falls back to
-    /// empty if the file is missing or unparseable.
     async fn current_config_overrides(&self) -> (PortOverrides, HttpOverrides) {
         match fs::read_to_string(self.dirs.config_file()).await {
             Ok(contents) => toml::from_str::<Config>(&contents)

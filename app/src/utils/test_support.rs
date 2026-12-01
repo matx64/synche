@@ -30,8 +30,6 @@ pub struct TestEnv {
     pub state: Arc<AppState>,
 }
 
-/// In-memory [`PersistenceInterface`] shared by HTTP-layer tests so each
-/// module does not re-declare the same mock.
 pub struct MockPersistence {
     entries: Arc<Mutex<Vec<EntryInfo>>>,
 }

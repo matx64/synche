@@ -30,10 +30,6 @@ const FRAME_OPTIONS_HEADER_VALUE: HeaderValue = HeaderValue::from_static("DENY")
 const CSP_HEADER: HeaderName = HeaderName::from_static("content-security-policy");
 const CSP_HEADER_VALUE: HeaderValue = HeaderValue::from_static("frame-ancestors 'none'");
 
-/// Binds the HTTP listener on the configured address and port and serves
-/// the GUI and JSON API behind the request guard. Runs until the
-/// listener errors or the task is cancelled by the synchronizer's
-/// `tokio::select!`.
 pub async fn run<P: PersistenceInterface>(
     state: Arc<AppState>,
     peer_manager: Arc<PeerManager>,
@@ -69,10 +65,6 @@ pub async fn run<P: PersistenceInterface>(
     axum::serve(listener, router).await
 }
 
-/// Applies the request guard (DNS-rebinding + origin checks), the
-/// version header, and request tracing to the composed routes. The
-/// guard's allowlist is derived from the bound address/port so the same
-/// rules apply wherever the server is bound.
 fn served_router(router: Router, bind: IpAddr, port: u16) -> Router {
     let guard = Arc::new(RequestGuard::new(bind, port));
     router
