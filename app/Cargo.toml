@@ -2,33 +2,34 @@
 name = "synche"
 version = "0.0.7-alpha"
 edition = "2024"
+rust-version = "1.88"
+license = "MIT"
 
 [dependencies]
-axum = { version = "0.8.6", features = ["ws"] }
+axum = { version = "0.8.6" }
 hostname = "0.4.1"
 ignore = "0.4.23"
 local-ip-address = "0.6.5"
 mdns-sd = "0.16.0"
-minijinja = "2.12.0"
+minijinja = { version = "3", features = ["serde"] }
 notify = "8.2.0"
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1.0.140"
 sha2 = "0.10.9"
 tokio = { version = "1.44.2", features = ["full"] }
-tower-http = { version = "0.6.6", features = ["fs", "trace"] }
+tower-http = { version = "0.7", features = ["fs", "trace"] }
 tracing = "0.1.41"
 tracing-subscriber = { version = "0.3.19", features = ["env-filter", "fmt", "registry", "ansi"] }
 tracing-appender = "0.2.3"
 uuid = { version = "1.17.0", features = ["serde", "v4"] }
 walkdir = "2.5.0"
 futures = "0.3.31"
-futures-util = { version = "0.3.31" }
 async-stream = "0.3.6"
 sqlx = { version = "0.8.6", features = ["sqlite", "runtime-tokio"] }
 async-trait = "0.1.89"
-toml = { version = "0.9.8", features = ["serde"] }
-dirs = "6.0.0"
-clap = { version = "4.6.1", features = ["derive"] }
+toml = { version = "1", features = ["serde"] }
+dirs = "7"
+clap = { version = "4.6", features = ["derive"] }
 
 [dev-dependencies]
 tempfile = "3.23.0"

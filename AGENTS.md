@@ -10,7 +10,9 @@ The single Cargo workspace member is `app` (binary name `synche`).
 - `cargo build --release` — release build; binary at `target/release/synche`.
 - `cargo test -p synche` — run all tests.
 - `cargo test -p synche <name>` — run a single test by name substring (e.g. `cargo test -p synche test_validate_home_path_relative_path`).
-- `cargo fmt` / `cargo clippy` — required to be clean before PRs (per `docs/CONTRIBUTING.md`).
+- `cargo fmt` / `cargo clippy` — required to be clean before PRs (per `docs/CONTRIBUTING.md`); prefer `just fmt` / `just lint`.
+- `just test` — full test gate (`cargo test -p synche --locked`); `just deny` — cargo-deny (advisories/licenses/bans/sources).
+- `just ci` — the full gate: `fmt-check`, `lint`, `test`, `deny`. Run it before opening a PR.
 - `just dev` — runs `watchexec` to restart `cargo run -p synche` whenever `app/` or `gui/index.html` changes. Requires `just` and `watchexec` installed.
 - `just setup-hooks` — installs the git pre-commit hook (run once after cloning).
 
@@ -18,20 +20,18 @@ Running the binary serves the web GUI at `http://localhost:42880`. Default ports
 
 ## Pre-commit checklist (mandatory)
 
-Run both commands after **every** change — no exceptions:
+Run the gate after **every** change — no exceptions:
 
 ```sh
-cargo clippy -p synche -- -D warnings
-cargo test -p synche
+just ci
 ```
 
-Both must exit with **zero warnings and zero failures**.
+It runs `fmt-check` (rustfmt), `lint` (`cargo clippy -p synche --all-targets --locked -- -D warnings`), `test` (`cargo test -p synche --locked`), and `deny` (cargo-deny). All must pass with zero warnings and zero failures.
 
-- `-D warnings` promotes every Clippy warning to a hard error so nothing slips through.
-- If either command fails, fix the root cause before marking the task done.
+- If anything fails, fix the root cause before marking the task done.
 - Never silence a warning with `#[allow(...)]` without explicit approval from the user.
 
-**Enforcement split**: the local `pre-commit` hook (`.githooks/pre-commit`) runs `cargo fmt --check` + `cargo clippy` only; `cargo test` is enforced by CI (`.github/workflows/ci.yml`) on every push/merge to `main`. The agent checklist above (clippy **and** test before done) is unchanged — still run both locally regardless of what the hooks gate.
+**Enforcement split**: the local `pre-commit` hook (`.githooks/pre-commit`) runs `just fmt-check lint` only; `test` and `deny` are enforced by CI (`.github/workflows/ci.yml`) on every push/merge to `main`. The agent checklist above is unchanged — still run `just ci` locally regardless of what the hooks gate.
 
 ## Architecture
 

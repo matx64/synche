@@ -2,7 +2,7 @@ use crate::application::{
     AppState, EntryManager, PeerManager, persistence::interface::PersistenceInterface,
 };
 use axum::{Router, extract::State, http::StatusCode, response::Html, routing::get};
-use minijinja::{Environment, context};
+use minijinja::{Environment, context, value::Serde};
 use serde::Serialize;
 use std::sync::Arc;
 use tower_http::services::ServeDir;
@@ -81,12 +81,12 @@ async fn index<P: PersistenceInterface>(
 
     let rendered = tmpl
         .render(context! {
-            dirs => dirs,
+            dirs => Serde(&dirs),
             hostname => state.state.hostname(),
-            local_id => state.state.local_id(),
+            local_id => Serde(&state.state.local_id()),
             local_id_short => compact_device_id(&state.state.local_id()),
-            peers => peers,
-            local_ip => state.state.local_ip().await,
+            peers => Serde(&peers),
+            local_ip => Serde(&state.state.local_ip().await),
             home_path => state.state.home_path().display().to_string(),
             version => env!("CARGO_PKG_VERSION"),
         })
