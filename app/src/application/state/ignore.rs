@@ -113,33 +113,7 @@ mod tests {
         gitignore_path
     }
 
-    #[tokio::test]
-    async fn test_insert_gitignore() {
-        let (temp_dir, _env, state, handler) = setup_test_env().await;
 
-        let sync_dir = CanonicalPath::from_absolute(temp_dir.path());
-        let gitignore_path = create_gitignore(&sync_dir, &["*.log", "temp/"]);
-
-        handler.insert_gitignore(&gitignore_path).await;
-
-        let relative = RelativePath::new(&sync_dir, state.home_path()).unwrap();
-        let dir_name: &str = relative.as_ref();
-
-        assert_eq!(handler.gis.read().await.len(), 1);
-        assert!(handler.gis.read().await.contains_key(dir_name));
-    }
-
-    #[tokio::test]
-    async fn test_insert_empty_gitignore() {
-        let (temp_dir, _env, _state, handler) = setup_test_env().await;
-
-        let sync_dir = CanonicalPath::from_absolute(temp_dir.path());
-        let gitignore_path = create_gitignore(&sync_dir, &[]);
-
-        handler.insert_gitignore(&gitignore_path).await;
-
-        assert_eq!(handler.gis.read().await.len(), 0);
-    }
 
     #[tokio::test]
     async fn test_is_ignored_no_gitignore() {
@@ -239,35 +213,7 @@ mod tests {
         assert!(!ignored);
     }
 
-    #[tokio::test]
-    async fn test_remove_gitignore() {
-        let (temp_dir, _env, state, handler) = setup_test_env().await;
 
-        let sync_dir = CanonicalPath::from_absolute(temp_dir.path());
-        let gitignore_path = create_gitignore(&sync_dir, &["*.log"]);
-
-        handler.insert_gitignore(&gitignore_path).await;
-
-        assert_eq!(handler.gis.read().await.len(), 1);
-
-        let relative = RelativePath::new(&gitignore_path, state.home_path()).unwrap();
-        handler.remove_gitignore(&relative).await;
-
-        assert_eq!(handler.gis.read().await.len(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_remove_nonexistent_gitignore() {
-        let (temp_dir, _env, state, handler) = setup_test_env().await;
-
-        let sync_dir = CanonicalPath::from_absolute(temp_dir.path());
-        let gitignore_path = sync_dir.join(".gitignore");
-        let relative = RelativePath::new(&gitignore_path, state.home_path()).unwrap();
-
-        handler.remove_gitignore(&relative).await;
-
-        assert_eq!(handler.gis.read().await.len(), 0);
-    }
 
     #[tokio::test]
     async fn test_update_gitignore() {

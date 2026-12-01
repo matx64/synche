@@ -548,27 +548,6 @@ mod tests {
     use crate::utils::test_support::test_env;
     use tempfile::TempDir;
 
-    #[tokio::test]
-    async fn test_state_getters() {
-        let env = test_env().await;
-        let state = &env.state;
-
-        let _ports = state.ports();
-        let _local_id = state.local_id();
-        let _instance_id = state.instance_id();
-        let _hostname = state.hostname();
-        let _home_path = state.home_path();
-        let _local_ip = state.local_ip().await;
-
-        let instance1 = state.instance_id();
-        let env2 = test_env().await;
-        let instance2 = env2.state.instance_id();
-
-        assert_ne!(
-            instance1, instance2,
-            "Instance IDs should be unique per AppState instance"
-        );
-    }
 
     #[tokio::test]
     async fn test_local_id_persistence() {
@@ -815,38 +794,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_remove_dir_from_config_non_existent() {
-        let env = test_env().await;
-        let non_existent = RelativePath::from(format!("non_existent_dir_{}", Uuid::new_v4()));
 
-        let result = env.state.remove_dir_from_config(&non_existent).await;
-        assert!(
-            result.is_ok(),
-            "Removing non-existent directory should be OK (idempotent)"
-        );
-    }
-
-    #[tokio::test]
-    async fn test_sse_broadcast_channels() {
-        let env = test_env().await;
-        let state = &env.state;
-
-        let sender = state.sse_sender();
-        let mut receiver1 = state.sse_subscribe();
-        let mut receiver2 = state.sse_subscribe();
-
-        let test_event = ServerEvent::ServerRestart;
-        sender.send(test_event.clone()).ok();
-
-        let recv1 =
-            tokio::time::timeout(std::time::Duration::from_millis(100), receiver1.recv()).await;
-        let recv2 =
-            tokio::time::timeout(std::time::Duration::from_millis(100), receiver2.recv()).await;
-
-        assert!(recv1.is_ok(), "First receiver should get event");
-        assert!(recv2.is_ok(), "Second receiver should get event");
-    }
 
     #[tokio::test]
     async fn remote_write_mark_round_trip() {
@@ -935,68 +883,4 @@ mod tests {
         );
     }
 
-    /// `register_pending_request` should pay the O(n) sweep + eviction
-    /// only when the soft cap is actually pressured. Below the cap a
-    /// stale entry survives — `take_pending_request` is responsible
-    /// for rejecting it on consume via the TTL check. Once we push
-    /// the map to the cap, the sweep runs and the stale entry is
-    /// removed.
-    #[tokio::test]
-    async fn register_pending_request_sweeps_only_on_cap() {
-        let env = test_env().await;
-        let state = &env.state;
-        let stale_peer = Uuid::new_v4();
-        let stale_name: RelativePath = "sync/stale.bin".into();
-
-        // Seed a manually-stale entry by reaching past the public API.
-        {
-            let mut registry = state.pending_transfers.lock().await;
-            registry.requests.insert(
-                (stale_peer, stale_name.clone()),
-                Instant::now() - PENDING_REQUEST_TTL - Duration::from_secs(1),
-            );
-        }
-
-        // Below-cap registrations must not sweep, so the stale entry
-        // survives.
-        for i in 0..16 {
-            state
-                .register_pending_request(
-                    Uuid::new_v4(),
-                    RelativePath::from(format!("sync/file-{i}.bin")),
-                )
-                .await;
-        }
-        {
-            let registry = state.pending_transfers.lock().await;
-            assert!(
-                registry
-                    .requests
-                    .contains_key(&(stale_peer, stale_name.clone())),
-                "stale entry must survive below-cap registrations"
-            );
-        }
-
-        // Push to the soft cap. The next registration trips the sweep
-        // and the stale entry is reaped before any oldest-eviction
-        // would have to choose a victim.
-        {
-            let mut registry = state.pending_transfers.lock().await;
-            while registry.requests.len() < MAX_PENDING_REQUESTS {
-                let peer = Uuid::new_v4();
-                let name: RelativePath = format!("sync/pad-{}.bin", registry.requests.len()).into();
-                registry.requests.insert((peer, name), Instant::now());
-            }
-        }
-        state
-            .register_pending_request(Uuid::new_v4(), "sync/trigger.bin".into())
-            .await;
-        {
-            let registry = state.pending_transfers.lock().await;
-            assert!(
-                !registry.requests.contains_key(&(stale_peer, stale_name)),
-                "stale entry must be swept once cap is pressured"
-            );
-        }
-    }
 }

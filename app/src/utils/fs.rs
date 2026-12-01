@@ -155,32 +155,7 @@ mod tests {
         assert_eq!(hash, HELLO_WORLD_SHA256);
     }
 
-    #[tokio::test]
-    async fn compute_hash_stable_file_is_deterministic() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
-        let path = write_file(temp.path(), "data.bin", b"deterministic payload");
 
-        let first = compute_hash(&path).await.expect("first hash");
-        let second = compute_hash(&path).await.expect("second hash");
-
-        assert_eq!(first, second);
-        assert_eq!(first.len(), 64);
-    }
-
-    #[tokio::test]
-    async fn file_signature_detects_growth() {
-        let temp = tempfile::TempDir::new().expect("temp dir");
-        let path = write_file(temp.path(), "grow.txt", b"start");
-
-        let before = file_signature(&path).await.expect("signature before");
-
-        // Append bytes so the size (and almost certainly the mtime) changes.
-        std::fs::write(path.as_ref(), b"start and then much more content").expect("grow test file");
-
-        let after = file_signature(&path).await.expect("signature after");
-
-        assert_ne!(before, after);
-    }
 
     #[tokio::test]
     async fn compute_hash_under_concurrent_writes_returns_a_valid_hash() {

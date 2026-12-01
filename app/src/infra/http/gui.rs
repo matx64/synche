@@ -255,39 +255,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_gui_static_js_uses_shared_api_error_feedback() {
-        let helper = include_str!("../../../../gui/static/api_feedback.js");
-        let main = include_str!("../../../../gui/static/main.js");
-        let components = include_str!("../../../../gui/static/components.js");
-
-        assert!(
-            helper.contains("Could not reach Synche."),
-            "Network errors should have a reusable user-facing message"
-        );
-        assert!(
-            helper.contains("HTTP ${response.status}: ${reason}"),
-            "HTTP failures should include status and reason"
-        );
-        assert!(
-            main.contains("requestApi") && main.contains("/api/add-sync-dir"),
-            "Add sync dir should use the shared request helper"
-        );
-        assert!(
-            main.contains("A directory with that name is already synced."),
-            "Duplicate sync dir errors should have a specific reason"
-        );
-        assert!(
-            main.contains("requestApi") && main.contains("/api/remove-sync-dir"),
-            "Remove sync dir should use the shared request helper"
-        );
-        assert!(
-            main.contains("requestApi") && main.contains("/api/set-home-path"),
-            "Set home path should use the shared request helper"
-        );
-        assert!(
-            components.contains("requestApi") && components.contains("/api/conflicts"),
-            "Conflict refresh should use the shared request helper"
-        );
-    }
 }

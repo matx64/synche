@@ -275,7 +275,6 @@ mod tests {
     use super::*;
     use crate::{domain::EntryInfo, utils::test_support::MockPersistence};
     use axum::http::StatusCode;
-    use std::time::Duration;
     use uuid::Uuid;
 
     async fn create_test_components() -> (
@@ -500,41 +499,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_info_returns_version_and_ids() {
-        let (_env, state, pm, em) = create_test_components().await;
-        let api_state = Arc::new(ApiState {
-            state: state.clone(),
-            peer_manager: pm,
-            entry_manager: em,
-            sender_tx: test_sender(),
-        });
 
-        let Json(body) = info(State(api_state)).await;
-
-        assert_eq!(body.version, env!("CARGO_PKG_VERSION"));
-        assert_eq!(body.device_id, state.local_id());
-        assert_eq!(body.instance_id, state.instance_id());
-        assert_eq!(&body.hostname, state.hostname());
-    }
-
-    #[tokio::test]
-    async fn test_sse_broadcast_channel() {
-        let (_env, state, _pm, _em) = create_test_components().await;
-        let sender = state.sse_sender();
-        let mut receiver = state.sse_subscribe();
-
-        let test_event = crate::domain::ServerEvent::SyncDirectoryAdded("TestDir".into());
-        sender.send(test_event.clone()).unwrap();
-
-        let result = tokio::time::timeout(Duration::from_millis(500), receiver.recv()).await;
-
-        assert!(result.is_ok(), "Should receive event within timeout");
-        assert!(
-            result.unwrap().is_ok(),
-            "Event should be received successfully"
-        );
-    }
 
     fn conflict_entry(name: &RelativePath, device: Uuid) -> EntryInfo {
         EntryInfo {

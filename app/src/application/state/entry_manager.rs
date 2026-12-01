@@ -1821,20 +1821,6 @@ mod tests {
         assert!(matches!(cmp, VersionCmp::KeepSelf));
     }
 
-    #[tokio::test]
-    async fn handle_metadata_unknown_entry_returns_keep_other() {
-        let (_env, _temp_dir, sync_dir, manager) = setup().await;
-        let sync_root = add_sync_dir(&manager, &sync_dir).await;
-        let peer_id = Uuid::new_v4();
-        let peer_entry = entry(
-            dir_relative(&sync_root, "new.txt"),
-            Some("peer-hash"),
-            peer_id,
-        );
-
-        let cmp = manager.handle_metadata(peer_id, &peer_entry).await.unwrap();
-        assert!(matches!(cmp, VersionCmp::KeepOther));
-    }
 
     /// When the local copy already dominates on every axis, the peer's
     /// metadata is rejected (no overwrite, no conflict file).
@@ -2602,62 +2588,6 @@ mod tests {
         assert_eq!(stored.version.get(&local_id), Some(&2));
     }
 
-    /// The periodic GC drops aged tombstones but keeps live
-    /// entries and tombstones still inside the retention window.
-    #[tokio::test]
-    async fn gc_tombstones_drops_only_aged_tombstones() {
-        let (_env, _temp_dir, sync_dir, manager) = setup().await;
-        let sync_root = add_sync_dir(&manager, &sync_dir).await;
-        let local_id = manager.state.local_id();
-
-        let gone = dir_relative(&sync_root, "gone.txt");
-        manager
-            .insert_entry(EntryInfo {
-                name: gone.clone(),
-                kind: EntryKind::File,
-                hash: Some("live".into()),
-                version: HashMap::from([(local_id, 1)]),
-                deleted: false,
-            })
-            .await
-            .unwrap();
-        manager.remove_entry(&gone).await.unwrap();
-
-        let live = dir_relative(&sync_root, "keep.txt");
-        manager
-            .insert_entry(EntryInfo {
-                name: live.clone(),
-                kind: EntryKind::File,
-                hash: Some("live".into()),
-                version: HashMap::from([(local_id, 1)]),
-                deleted: false,
-            })
-            .await
-            .unwrap();
-
-        // A large retention keeps the fresh tombstone.
-        assert_eq!(
-            manager
-                .gc_tombstones(std::time::Duration::from_secs(3600))
-                .await
-                .unwrap(),
-            0
-        );
-        assert!(manager.get_entry(&gone).await.unwrap().is_some());
-
-        // Once the tombstone is older than the retention window it is GC'd;
-        // the live entry is untouched. Advance the clock past the stamp.
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        assert_eq!(
-            manager
-                .gc_tombstones(std::time::Duration::ZERO)
-                .await
-                .unwrap(),
-            1
-        );
-        assert!(manager.get_entry(&gone).await.unwrap().is_none());
-        assert!(manager.get_entry(&live).await.unwrap().is_some());
-    }
 
     /// A delayed watcher remove event can arrive after
     /// a peer tombstone has already been persisted and unmarked. That

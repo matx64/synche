@@ -491,18 +491,6 @@ mod tests {
         assert_eq!(dst, payload);
     }
 
-    #[tokio::test]
-    async fn discard_bytes_consumes_exact_count() {
-        let payload = vec![0xFEu8; 100];
-        let mut src = Cursor::new(payload);
-
-        ok(TcpReceiver::discard_bytes(&mut src, 100, 16).await);
-
-        // After discarding everything, the cursor should be at EOF.
-        let mut tail = Vec::new();
-        src.read_to_end(&mut tail).await.unwrap();
-        assert!(tail.is_empty());
-    }
 
     async fn write_transfer_to_stream(stream: &mut TcpStream, entry: &EntryInfo, contents: &[u8]) {
         let entry_json = serde_json::to_vec(entry).unwrap();

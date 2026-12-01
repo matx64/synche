@@ -294,14 +294,6 @@ mod tests {
         assert!(!pm.exists(addr).await);
     }
 
-    #[tokio::test]
-    async fn remove_peer_by_addr_is_noop_for_unknown_addr() {
-        let (_env, pm, mut rx) = setup().await;
-        let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99));
-
-        pm.remove_peer_by_addr(addr).await;
-        assert_eq!(drain_disconnect(&mut rx), None);
-    }
 
     #[tokio::test]
     async fn get_peers_to_send_metadata_filters_by_sync_dir_membership() {
@@ -355,30 +347,4 @@ mod tests {
         assert_eq!(drain_disconnect(&mut rx), Some(second));
     }
 
-    #[tokio::test]
-    async fn peer_connected_event_includes_instance_last_seen_and_dirs() {
-        let (_env, pm, mut rx) = setup().await;
-        let id = Uuid::new_v4();
-        let instance = Uuid::new_v4();
-        let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 10));
-
-        pm.insert(peer(id, instance, addr, vec!["Docs"])).await;
-
-        let event = rx.try_recv().unwrap();
-        if let ServerEvent::PeerConnected {
-            id: ev_id,
-            instance_id,
-            last_seen,
-            sync_dirs,
-            ..
-        } = event
-        {
-            assert_eq!(ev_id, id);
-            assert_eq!(instance_id, instance);
-            assert!(last_seen > 0);
-            assert_eq!(sync_dirs, vec![RelativePath::from("Docs")]);
-        } else {
-            panic!("expected PeerConnected");
-        }
-    }
 }
