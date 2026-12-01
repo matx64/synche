@@ -254,21 +254,6 @@ kbd {
     height: auto;
 }
 
-/* Logo variants swap by theme. Using a media query per scheme (rather than a
-   base `display:none` + dark override) keeps this independent of source order,
-   and `light` also covers browsers reporting no active preference. */
-@media (prefers-color-scheme: light) {
-    .brand-logo-on-dark {
-        display: none;
-    }
-}
-
-@media (prefers-color-scheme: dark) {
-    .brand-logo-on-light {
-        display: none;
-    }
-}
-
 .brand-wordmark {
     color: var(--text-color);
     font-size: var(--font-size-2xl);

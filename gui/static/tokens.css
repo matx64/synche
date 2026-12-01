@@ -1,0 +1,106 @@
+/* Synche design tokens.
+   Light is the default; dark follows the OS, and data-theme on <html> overrides either way. */
+:root {
+  color-scheme: light dark;
+  --font-sans: "Geist", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  --text-xs: 11px;
+  --leading-xs: 16px;
+  --text-sm: 12px;
+  --leading-sm: 16px;
+  --text-base: 13px;
+  --leading-base: 20px;
+  --text-md: 15px;
+  --leading-md: 22px;
+  --text-lg: 18px;
+  --leading-lg: 24px;
+  --text-xl: 24px;
+  --leading-xl: 30px;
+  --weight-regular: 400;
+  --weight-medium: 500;
+  --weight-semibold: 600;
+  --weight-bold: 700;
+  --space-0: 0;
+  --space-1: 2px;
+  --space-2: 4px;
+  --space-3: 6px;
+  --space-4: 8px;
+  --space-5: 10px;
+  --space-6: 12px;
+  --space-8: 16px;
+  --space-10: 20px;
+  --space-12: 24px;
+  --space-16: 32px;
+  --radius-sm: 3px;
+  --radius-md: 5px;
+  --radius-lg: 8px;
+  --radius-full: 999px;
+  --control-sm: 24px;
+  --control-md: 28px;
+  --control-lg: 32px;
+  --shadow-popover: 0 8px 24px -8px rgb(0 0 0 / 0.18), 0 0 0 1px var(--color-border);
+  --focus-ring: 0 0 0 2px var(--color-bg), 0 0 0 4px var(--color-sync);
+}
+
+:root,
+[data-theme="light"] {
+  color-scheme: light;
+  --color-bg: #FAFAFA;
+  --color-surface: #FFFFFF;
+  --color-surface-2: #F1F1F2;
+  --color-border: #E4E4E7;
+  --color-text: #0A0A0B;
+  --color-muted: #5F5F66;
+  --color-faint: #C4C4CA;
+  --color-primary: #0A0A0B;
+  --color-on-primary: #FFFFFF;
+  --color-sync: #0E9F6E;
+  --color-sync-text: #0A7A54;
+  --color-sync-soft: #E3F6EE;
+  --color-conflict: #6D28D9;
+  --color-conflict-soft: #F3EDFF;
+  --color-danger: #C41A48;
+  --color-danger-soft: #FDE8EE;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --color-bg: #0A0A0B;
+    --color-surface: #111113;
+    --color-surface-2: #1A1A1D;
+    --color-border: #27272A;
+    --color-text: #F4F4F5;
+    --color-muted: #9A9AA3;
+    --color-faint: #3F3F46;
+    --color-primary: #F4F4F5;
+    --color-on-primary: #0A0A0B;
+    --color-sync: #3DDC97;
+    --color-sync-text: #5BE6A8;
+    --color-sync-soft: #0F2A1F;
+    --color-conflict: #C4A5FF;
+    --color-conflict-soft: #231A38;
+    --color-danger: #FF6B8F;
+    --color-danger-soft: #2B1018;
+  }
+}
+
+[data-theme="dark"] {
+  color-scheme: dark;
+  --color-bg: #0A0A0B;
+  --color-surface: #111113;
+  --color-surface-2: #1A1A1D;
+  --color-border: #27272A;
+  --color-text: #F4F4F5;
+  --color-muted: #9A9AA3;
+  --color-faint: #3F3F46;
+  --color-primary: #F4F4F5;
+  --color-on-primary: #0A0A0B;
+  --color-sync: #3DDC97;
+  --color-sync-text: #5BE6A8;
+  --color-sync-soft: #0F2A1F;
+  --color-conflict: #C4A5FF;
+  --color-conflict-soft: #231A38;
+  --color-danger: #FF6B8F;
+  --color-danger-soft: #2B1018;
+}
