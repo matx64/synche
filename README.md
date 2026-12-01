@@ -1,19 +1,16 @@
-<h1>
-  <p align="center">
+<p align="center">
     <picture>
-      <source
-        media="(prefers-color-scheme: dark)"
-        srcset="/gui/static/icon.svg"
-      />
-      <source
-        media="(prefers-color-scheme: light)"
-        srcset="/gui/static/icon-dark.svg"
-      />
-      <img alt="Synche logo" src="/gui/static/icon-dark.svg" width="128" />
+        <source
+            media="(prefers-color-scheme: dark)"
+            srcset="docs/assets/brand/synche-lockup-on-dark.svg"
+        />
+        <img
+            alt="Synche"
+            src="docs/assets/brand/synche-lockup-on-light.svg"
+            width="280"
+        />
     </picture>
-    <br>Synche
-  </p>
-</h1>
+</p>
 
 **Synche** is an open-source, peer-to-peer file synchronization tool that runs entirely on your local network — like Dropbox or Syncthing, but with no cloud, servers, or accounts.
 
@@ -48,5 +45,6 @@ You can either download a prebuilt binary or build it from source:
 
 -   **[Architecture Guide](docs/ARCHITECTURE.md)** — how Synche works under the hood.
 -   **[HTTP API Reference](docs/API.md)** — endpoints and events.
+-   **[Design & Brand](docs/DESIGN.md)** — design tokens, logo set, and asset locations.
 
 This project is in active development, and contributions are welcome — see the **[Contributing Guide](docs/CONTRIBUTING.md)**.
