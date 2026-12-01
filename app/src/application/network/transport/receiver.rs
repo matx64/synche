@@ -6,7 +6,7 @@ use crate::{
         state::{DEFAULT_TRANSPORT_PORT, entry_manager::CommitOutcome},
     },
     domain::{
-        EntryInfo, EntryKind, MutexChannel, Peer, RelativePath, ServerEvent, TransportChannelData,
+        EntryInfo, MutexChannel, Peer, RelativePath, ServerEvent, TransportChannelData,
         TransportData, TransportEvent, VersionCmp,
     },
     utils::fs::is_git_path,
@@ -184,30 +184,17 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
                 self.apply_peer_tombstone(event.metadata.source_id, entry)
                     .await
             } else if entry.is_file() {
-                // A live directory of ours at this path beats the peer's
-                // file (reset kind mismatch): the locked apply path
-                // raises our axis and broadcasts our dir so the peer
-                // moves its file aside. Never download onto a directory.
-                let ours_is_live_dir = matches!(
-                    self.entry_manager.get_entry(&name).await?,
-                    Some(local) if !local.is_removed() && local.kind == EntryKind::Directory
-                );
-                if ours_is_live_dir {
-                    self.apply_peer_tombstone(event.metadata.source_id, entry)
-                        .await
-                } else {
-                    // Register the outstanding request BEFORE
-                    // enqueuing it on the wire so the matching Transfer is
-                    // recognized as solicited.
-                    self.state
-                        .register_pending_request(peer.id, entry.name.clone())
-                        .await;
-                    self.broadcast_sync_started(event.metadata.source_id, &entry);
-                    self.send_tx
-                        .send(TransportChannelData::Request((peer.endpoint(), entry)))
-                        .await
-                        .map_err(io::Error::other)
-                }
+                // Register the outstanding request BEFORE
+                // enqueuing it on the wire so the matching Transfer is
+                // recognized as solicited.
+                self.state
+                    .register_pending_request(peer.id, entry.name.clone())
+                    .await;
+                self.broadcast_sync_started(event.metadata.source_id, &entry);
+                self.send_tx
+                    .send(TransportChannelData::Request((peer.endpoint(), entry)))
+                    .await
+                    .map_err(io::Error::other)
             } else {
                 self.create_received_dir(event.metadata.source_id, entry)
                     .await
@@ -299,11 +286,22 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
                     self.create_received_dir(source_id, peer_entry).await
                 }
             }
-            // Our row beat the peer's entry — a reset raise (e.g. our
-            // directory against their file) or a stale edit. Broadcast
-            // the live row so the peer converges instead of stalling.
+            // Our row beat the peer's entry. Broadcast only when the
+            // stored row genuinely dominates the peer's claimed vector —
+            // a reset raise or a merge. Sanitizer and near-cap rejects
+            // leave our axis below the claim, and echoing our row then
+            // would ping-pong forever against a forged sender.
             VersionCmp::KeepSelf => {
-                if let Some(local) = stored.filter(|entry| !entry.is_removed()) {
+                let dominates = stored.as_ref().is_some_and(|local| {
+                    !local.is_removed()
+                        && local.version.iter().all(|(axis, counter)| {
+                            *counter >= peer_entry.version.get(axis).copied().unwrap_or(0)
+                        })
+                        && peer_entry.version.iter().all(|(axis, counter)| {
+                            local.version.get(axis).copied().unwrap_or(0) >= *counter
+                        })
+                });
+                if dominates && let Some(local) = stored {
                     self.send_tx
                         .send(TransportChannelData::Metadata(local))
                         .await
