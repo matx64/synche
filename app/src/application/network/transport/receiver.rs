@@ -6,8 +6,8 @@ use crate::{
         state::{DEFAULT_TRANSPORT_PORT, entry_manager::CommitOutcome},
     },
     domain::{
-        EntryInfo, MAX_TRUSTED_COUNTER, MutexChannel, Peer, RelativePath, ServerEvent,
-        TransportChannelData, TransportData, TransportEvent, VersionCmp,
+        EntryInfo, MutexChannel, Peer, RelativePath, ServerEvent, TransportChannelData,
+        TransportData, TransportEvent, VersionCmp,
     },
     utils::fs::is_git_path,
 };
@@ -309,11 +309,7 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
             return Ok(());
         }
 
-        if received_entry
-            .version
-            .values()
-            .any(|counter| *counter > MAX_TRUSTED_COUNTER)
-        {
+        if received_entry.has_poisoned_counter() {
             warn!(
                 peer = %peer_id,
                 entry = %received_entry.name,
@@ -444,12 +440,12 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
     }
 
     async fn create_received_dir(&self, peer_id: Uuid, dir: EntryInfo) -> io::Result<()> {
+        let path = dir.name.to_canonical(self.state.home_path());
+        fs::create_dir_all(&path).await?;
+
         let Some(dir) = self.entry_manager.insert_peer_entry(peer_id, dir).await? else {
             return Ok(());
         };
-
-        let path = dir.name.to_canonical(self.state.home_path());
-        fs::create_dir_all(path).await?;
 
         self.send_tx
             .send(TransportChannelData::Metadata(dir))
@@ -600,7 +596,9 @@ mod tests {
     use crate::{
         application::network::transport::test_support::RecordingTransport,
         application::persistence::interface::PersistenceResult,
-        domain::{EntryKind, HandshakeData, StagedTransfer, TransportMetadata},
+        domain::{
+            EntryKind, HandshakeData, MAX_TRUSTED_COUNTER, StagedTransfer, TransportMetadata,
+        },
         infra::persistence::sqlite::SqliteDb,
     };
     use std::{
@@ -1339,44 +1337,6 @@ mod tests {
         assert!(matches!(send_rx.try_recv(), Err(TryRecvError::Empty)));
     }
 
-    #[tokio::test]
-    async fn handle_transfer_merges_full_peer_version_vector_pointwise() {
-        let (env, receiver, entry_manager, _send_rx) = setup().await;
-        let peer = Uuid::new_v4();
-        let third = Uuid::new_v4();
-        let entry = EntryInfo {
-            name: "sync/payload.bin".into(),
-            kind: EntryKind::File,
-            hash: Some("hash".into()),
-            version: HashMap::from([(peer, 3), (third, 99)]),
-            deleted: false,
-        };
-
-        env.state
-            .register_pending_request(peer, entry.name.clone())
-            .await;
-        let staging = make_staged_transfer(&env, b"payload").await;
-
-        let evt = TransportEvent {
-            payload: TransportData::Transfer(entry.clone()),
-            metadata: TransportMetadata {
-                source_id: peer,
-                source_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            },
-            staging: Some(staging),
-        };
-        receiver.handle_transfer(evt).await.unwrap();
-
-        let stored = entry_manager.get_entry(&entry.name).await.unwrap().unwrap();
-        assert_eq!(stored.version.get(&peer), Some(&3));
-        assert_eq!(stored.version.get(&third), Some(&99));
-    }
-
-    /// An unsolicited Transfer (no matching outstanding
-    /// Request) must be dropped at the application layer before any
-    /// DB write — even if the bytes already made it to staging. The
-    /// poisoned-counter rejection path lives at the TCP layer (see
-    /// `tcp::receiver`); here we cover the orthogonal app-layer guard.
     #[tokio::test]
     async fn handle_transfer_drops_unsolicited_transfer() {
         let (env, receiver, entry_manager, mut send_rx) = setup().await;

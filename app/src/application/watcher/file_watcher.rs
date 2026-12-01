@@ -180,7 +180,7 @@ impl<T: FileWatcherInterface, P: PersistenceInterface> FileWatcher<T, P> {
     }
 
     async fn handle_create_dir(&self, path: WatcherEventPath) -> io::Result<()> {
-        let dir_entries = self.entry_manager.build_dir(path.canonical).await?;
+        let (dir_entries, _) = self.entry_manager.build_dir(path.canonical).await?;
 
         for (relative, info) in dir_entries {
             let entry = self
