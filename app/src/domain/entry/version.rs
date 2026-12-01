@@ -16,11 +16,6 @@ pub type VersionVector = HashMap<Uuid, u64>;
 /// poisoning our state.
 pub const MAX_TRUSTED_COUNTER: u64 = u64::MAX / 2;
 
-/// Counters at or above `MAX_TRUSTED_COUNTER - OWN_AXIS_HEADROOM` on
-/// any axis are rejected as poisoned. A device that lost its counter
-/// state to a crash could otherwise be talked all the way to the cap,
-/// where honest peers would start rejecting its genuine edits — and a
-/// forged third-party claim in the band would freeze that axis.
 pub const OWN_AXIS_HEADROOM: u64 = 1 << 32;
 
 /// The outcome of comparing two `EntryInfo` version vectors.

@@ -327,9 +327,6 @@ impl<P: PersistenceInterface> EntryManager<P> {
         self.insert_peer_entry(peer_id, entry).await
     }
 
-    /// Returns `None` when the update was skipped because the local
-    /// counter is exhausted — the row kept its old content, so the
-    /// caller must not broadcast it.
     pub async fn entry_created(
         &self,
         name: &RelativePath,
@@ -433,13 +430,6 @@ impl<P: PersistenceInterface> EntryManager<P> {
         Ok(to_request)
     }
 
-    /// Decides whether a handshake-advertised entry is routed to the
-    /// receiver's apply/request paths. A reset tombstone is routed
-    /// WITHOUT comparing or writing here: the receiver's locked apply
-    /// path (`apply_peer_tombstone`) re-compares under the per-entry
-    /// inflight lock, raises our axis above the claim, and broadcasts
-    /// the revived row. Deciding here would either write unlocked or
-    /// silently drop the revival.
     async fn decide_handshake_entry(
         &self,
         name: &RelativePath,
@@ -489,11 +479,6 @@ impl<P: PersistenceInterface> EntryManager<P> {
         peer_id: Uuid,
     ) -> io::Result<VersionCmp> {
         if self.detects_reset_local_axis(local_entry, peer_entry) {
-            // A reset claim that is only a DELETE cannot be honored:
-            // yielding would wipe our live file with no copy. Raise our
-            // axis above the claim instead so the live entry wins and
-            // every peer sees us as dominant. Callers run this raise
-            // under the per-entry inflight lock.
             let local_wins = peer_entry.is_removed() && !local_entry.is_removed();
             if local_wins {
                 let local_id = self.state.local_id();
@@ -540,14 +525,6 @@ impl<P: PersistenceInterface> EntryManager<P> {
         Ok(cmp)
     }
 
-    /// Detects a peer claiming a strictly higher counter on our own
-    /// axis while the content differs — a device that lost its counter
-    /// state. The raw compare cannot be trusted then: it can resolve to
-    /// a silent overwrite of the peer's newest content. Callers split
-    /// by what the claim would destroy: a live peer claim makes the
-    /// local side yield with a conflict copy, a peer tombstone makes
-    /// the live local entry win by raising its own axis above the
-    /// claim.
     fn detects_reset_local_axis(&self, local_entry: &EntryInfo, peer_entry: &EntryInfo) -> bool {
         if local_entry.kind == peer_entry.kind
             && local_entry.hash == peer_entry.hash
@@ -600,10 +577,6 @@ impl<P: PersistenceInterface> EntryManager<P> {
             return Ok(VersionCmp::KeepOther);
         }
 
-        // Exactly one `_CONFLICT_` copy is materialized per committed
-        // conflict — only the commit path passes `materialize_copy = true`;
-        // the metadata/handshake comparison passes `false` and writes
-        // nothing.
         if materialize_copy {
             Self::copy_aside_as_conflict_copy(&path, self.state.local_id()).await?;
         }
@@ -611,7 +584,6 @@ impl<P: PersistenceInterface> EntryManager<P> {
         Ok(VersionCmp::KeepOther)
     }
 
-    /// Builds the candidate path for a `_CONFLICT_` sibling of `path`.
     fn conflict_copy_target(path: &CanonicalPath, device: Uuid, rand: &str) -> std::path::PathBuf {
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
         let ext = path.extension().unwrap_or_default().to_string_lossy();
@@ -623,13 +595,6 @@ impl<P: PersistenceInterface> EntryManager<P> {
         path.with_file_name(file_name)
     }
 
-    /// Copies `path`'s bytes into a fresh `_CONFLICT_` sibling next to
-    /// it. Millisecond resolution plus a fresh random
-    /// component per attempt makes filename collisions practically
-    /// impossible even for two conflicts in the same second from the
-    /// same peer, and `create_new` guarantees we never truncate an
-    /// existing conflict copy — the conflict-recovery path must not
-    /// itself lose data. A failed copy removes its partial destination.
     async fn copy_aside_as_conflict_copy(
         path: &CanonicalPath,
         device: Uuid,
@@ -664,11 +629,6 @@ impl<P: PersistenceInterface> EntryManager<P> {
         }
     }
 
-    /// Hard-links `path`'s inode to a fresh `_CONFLICT_` sibling next to
-    /// it, retrying on `AlreadyExists`. Concurrent writers land on the
-    /// same inode, so nothing can be lost. Any other error — vfat/exfat
-    /// without hard-link support, `protected_hardlinks`, CIFS quirks —
-    /// propagates so the caller can fall back to a byte copy.
     async fn hard_link_aside_as_conflict_copy(
         path: &CanonicalPath,
         device: Uuid,
@@ -685,12 +645,6 @@ impl<P: PersistenceInterface> EntryManager<P> {
         }
     }
 
-    /// Creates an inbound peer directory on disk. A file already sitting
-    /// at the path (a kind mismatch against the peer's directory) is
-    /// moved aside as a single conflict copy first, so the directory
-    /// create never clobbers user content. Returns the copy's entry for
-    /// broadcast, `None` when no file was displaced or the copy's row
-    /// was skipped as counter-exhausted.
     pub async fn create_received_dir_entry(
         &self,
         dir: &EntryInfo,
@@ -699,10 +653,6 @@ impl<P: PersistenceInterface> EntryManager<P> {
 
         let copy = match tokio::fs::symlink_metadata(&path).await {
             Ok(meta) if !meta.is_dir() => {
-                // Prefer a hard link (atomic, no byte copy). Any link
-                // failure other than a name collision — filesystems
-                // without hard links, `protected_hardlinks` — falls back
-                // to the byte copy.
                 let copy_path = match Self::hard_link_aside_as_conflict_copy(
                     &path,
                     self.state.local_id(),
@@ -716,8 +666,6 @@ impl<P: PersistenceInterface> EntryManager<P> {
                     }
                 };
                 if let Err(err) = fs::remove_file(&path).await {
-                    // Never leave the new link behind sharing the
-                    // original's inode — it would be a row-less copy.
                     let _ = fs::remove_file(&copy_path).await;
                     return Err(err);
                 }
@@ -1180,9 +1128,6 @@ impl<P: PersistenceInterface> EntryManager<P> {
         result
     }
 
-    /// Fails with the counter-exhausted error when bumping the entry's
-    /// local axis would cross the cap, so callers back out before
-    /// touching disk.
     fn ensure_bumpable(&self, entry: &EntryInfo) -> io::Result<()> {
         let current = entry
             .version
@@ -2068,10 +2013,6 @@ mod tests {
                         "a tombstone claim must not materialize a copy ({stem})"
                     );
 
-                    // The handshake path must route the reset tombstone to
-                    // the receiver's locked apply path (which re-compares
-                    // under the inflight lock, raises, and broadcasts) —
-                    // even though the comparison outcome is KeepSelf.
                     let peer = Peer::new(
                         peer_id,
                         IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -3094,9 +3035,6 @@ mod tests {
         let peer = Uuid::new_v4();
         let name = dir_relative(&sync_root, "sub/blocked.txt");
 
-        // Force rename failure past every gate: make the entry's parent
-        // component an existing file, so the commit's create_dir_all of
-        // the parent fails after the pre-rename guards have passed.
         let parent_file = dir_relative(&sync_root, "sub").to_canonical(env.state.home_path());
         tokio::fs::create_dir_all(parent_file.parent().unwrap())
             .await
@@ -3136,10 +3074,6 @@ mod tests {
         let peer = Uuid::new_v4();
         let name = dir_relative(&sync_root, "sub/preserved.txt");
 
-        // local_axis = 0 so the peer vector can cleanly dominate and
-        // reach the Apply branch via KeepOther — otherwise compare
-        // returns Conflict and the deterministic tiebreak may
-        // short-circuit the test.
         let prior = EntryInfo {
             name: name.clone(),
             kind: EntryKind::File,
@@ -3149,10 +3083,6 @@ mod tests {
         };
         manager.insert_entry(prior.clone()).await.unwrap();
 
-        // Force rename failure (same trick as above): make the entry's
-        // parent component an existing file so the commit's
-        // create_dir_all of the parent fails after the pre-rename
-        // guards have passed.
         let parent_file = dir_relative(&sync_root, "sub").to_canonical(env.state.home_path());
         tokio::fs::create_dir_all(parent_file.parent().unwrap())
             .await

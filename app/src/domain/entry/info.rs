@@ -76,10 +76,6 @@ impl EntryInfo {
         self.is_file() && !self.is_removed() && self.hash.is_some()
     }
 
-    /// Poisoned band: at or above `MAX_TRUSTED_COUNTER -
-    /// OWN_AXIS_HEADROOM` on ANY axis. A third-party claim in the band
-    /// would freeze that axis: honest edits from its real owner would
-    /// be rejected as dominated everywhere.
     pub fn has_poisoned_counter(&self) -> bool {
         self.version
             .values()

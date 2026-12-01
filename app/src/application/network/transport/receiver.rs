@@ -247,8 +247,6 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
         peer_entry: EntryInfo,
     ) -> io::Result<()> {
         let entry_name = peer_entry.name.clone();
-        // Serializes the comparison (and its merge persist) against
-        // concurrent commits of the same path.
         let (cmp, stored) = self
             .with_inflight_lock(&entry_name, || async {
                 let cmp = self
@@ -286,8 +284,6 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
                     self.create_received_dir(source_id, peer_entry).await
                 }
             }
-            // Broadcast only when our row dominates: sanitizer rejects
-            // and conflict-tiebreak KeepSelf must not echo.
             VersionCmp::KeepSelf => {
                 let dominates = stored.as_ref().is_some_and(|local| {
                     !local.is_removed()
@@ -524,10 +520,6 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
         let name = dir.name.clone();
         self.state.mark_remote_write(&name).await;
         let result = async {
-            // A file already at the path is moved aside as a conflict
-            // copy before `create_dir_all`, so the directory create can
-            // never clobber user content. Both writes happen inside the
-            // remote-write mark so the watcher stays quiet.
             let copy = self.entry_manager.create_received_dir_entry(&dir).await?;
             let inserted = self.entry_manager.insert_peer_entry(peer_id, dir).await?;
             Ok::<(Option<EntryInfo>, Option<EntryInfo>), io::Error>((copy, inserted))
@@ -579,9 +571,6 @@ impl<T: TransportInterface, P: PersistenceInterface> TransportReceiver<T, P> {
                     self.entry_manager.handle_metadata(peer_id, &entry).await?,
                     VersionCmp::KeepOther
                 ) {
-                    // Sole site of the reset raise + revival broadcast
-                    // (handshake and metadata paths). Poisoned or
-                    // near-cap tombstones stay silent.
                     let local_id = self.state.local_id();
                     let claimed = entry.version.get(&local_id).copied().unwrap_or(0);
                     let revived = match self.entry_manager.get_entry(&entry.name).await? {
@@ -1035,9 +1024,6 @@ mod tests {
         }
         assert!(matches!(send_rx.try_recv(), Err(TryRecvError::Empty)));
 
-        // A reset tombstone claim (the peer claims our axis higher) must
-        // not delete our live file: the locked apply path raises our
-        // axis and broadcasts the live row so the peer revives it.
         let reset_name: RelativePath = "sync/reset-claim.txt".into();
         let reset_file = env.home_path().join(&*reset_name);
         tokio::fs::write(&reset_file, b"live bytes").await.unwrap();
@@ -2097,8 +2083,6 @@ mod tests {
             tokio::fs::read(&home_file).await.unwrap(),
             b"newer local live bytes"
         );
-        // The stale tombstone is dropped, but our live row must be
-        // broadcast so the stale peer revives the file.
         let TransportChannelData::Metadata(revived) = send_rx
             .try_recv()
             .expect("the beating live row must be broadcast")
@@ -2110,8 +2094,6 @@ mod tests {
         assert!(!revived.is_removed());
         assert!(matches!(send_rx.try_recv(), Err(TryRecvError::Empty)));
 
-        // A poisoned tombstone claim on our axis is rejected by the
-        // sanitizer and must produce no revival broadcast.
         let poison_name: RelativePath = "sync/poisoned-claim.txt".into();
         let poison_file = env.home_path().join(&*poison_name);
         tokio::fs::write(&poison_file, b"live bytes").await.unwrap();
