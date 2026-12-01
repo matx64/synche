@@ -30,6 +30,9 @@ pub(crate) async fn static_handler(uri: Uri, headers: HeaderMap) -> Response {
         let mut response = StatusCode::NOT_MODIFIED.into_response();
         response
             .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        response
+            .headers_mut()
             .insert(header::ETAG, HeaderValue::from_str(&etag).unwrap());
         return response;
     }

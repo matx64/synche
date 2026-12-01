@@ -74,17 +74,7 @@ pub async fn run<P: PersistenceInterface>(
 /// guard's allowlist is derived from the bound address/port so the same
 /// rules apply wherever the server is bound.
 fn served_router(router: Router, bind: IpAddr, port: u16) -> Router {
-    let interfaces = interface_addresses();
-    served_router_with_interfaces(router, bind, port, &interfaces)
-}
-
-fn served_router_with_interfaces(
-    router: Router,
-    bind: IpAddr,
-    port: u16,
-    interfaces: &[IpAddr],
-) -> Router {
-    let guard = Arc::new(RequestGuard::with_interfaces(bind, port, interfaces));
+    let guard = Arc::new(RequestGuard::new(bind, port));
     router
         .layer(middleware::from_fn(move |request: Request, next: Next| {
             let guard = Arc::clone(&guard);
@@ -136,36 +126,34 @@ fn request_origin_allowed(guard: &RequestGuard, request: &Request) -> bool {
 }
 
 struct RequestGuard {
-    allowed_hosts: HashSet<String>,
+    port: u16,
+    allowed_hostnames: HashSet<String>,
+    allow_any_ip_literal: bool,
 }
 
 impl RequestGuard {
-    fn with_interfaces(bind: IpAddr, port: u16, interfaces: &[IpAddr]) -> Self {
+    fn new(bind: IpAddr, port: u16) -> Self {
         let mut hostnames = vec![
             "localhost".to_owned(),
             host_key(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             host_key(IpAddr::V6(Ipv6Addr::LOCALHOST)),
         ];
-        if bind.is_unspecified() {
-            hostnames.extend(interfaces.iter().map(|ip| host_key(*ip)));
-        } else {
+        if !bind.is_unspecified() {
             hostnames.push(host_key(bind));
         }
 
-        let mut allowed_hosts = HashSet::new();
-        for host in hostnames {
-            allowed_hosts.insert(format!("{host}:{port}"));
-            allowed_hosts.insert(host);
+        Self {
+            port,
+            allow_any_ip_literal: bind.is_unspecified(),
+            allowed_hostnames: hostnames.into_iter().collect(),
         }
-        Self { allowed_hosts }
     }
 
     fn host_allowed(&self, authority: &str) -> bool {
-        match split_host_port(authority) {
-            Some((host, Some(port))) => self.allowed_hosts.contains(&format!("{host}:{port}")),
-            Some((host, None)) => self.allowed_hosts.contains(&host),
-            None => false,
-        }
+        let Some((host, port)) = split_host_port(authority) else {
+            return false;
+        };
+        port.unwrap_or(80) == self.port && self.host_matches(&host)
     }
 
     fn origin_allowed(&self, origin: &str) -> bool {
@@ -181,14 +169,23 @@ impl RequestGuard {
             return false;
         };
         let port = port.unwrap_or(if scheme == "https" { 443 } else { 80 });
-        self.allowed_hosts.contains(&format!("{host}:{port}"))
+        port == self.port && self.host_matches(&host)
+    }
+
+    fn host_matches(&self, host: &str) -> bool {
+        self.allowed_hostnames.contains(host) || (self.allow_any_ip_literal && is_ip_literal(host))
     }
 }
 
-fn interface_addresses() -> Vec<IpAddr> {
-    local_ip_address::list_afinet_netifas()
-        .map(|list| list.into_iter().map(|(_, ip)| ip).collect())
-        .unwrap_or_default()
+fn is_ip_literal(host: &str) -> bool {
+    if let Some(inner) = host
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+    {
+        inner.parse::<Ipv6Addr>().is_ok()
+    } else {
+        host.parse::<Ipv4Addr>().is_ok()
+    }
 }
 
 fn host_key(ip: IpAddr) -> String {
@@ -257,12 +254,9 @@ mod tests {
     const GUARD_TEST_PORT: u16 = 42880;
     const LOOPBACK_BIND: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
     const UNSPECIFIED_BIND: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-    const FAKE_INTERFACE: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 50));
+    const NON_LOCAL_IP: &str = "203.0.113.7";
 
-    async fn guarded_router(
-        bind: IpAddr,
-        interfaces: &[IpAddr],
-    ) -> (crate::utils::test_support::TestEnv, Router) {
+    async fn guarded_routers() -> (crate::utils::test_support::TestEnv, HashMap<IpAddr, Router>) {
         let env = test_env().await;
         let state = env.state.clone();
         let peer_manager = PeerManager::new(state.clone());
@@ -270,14 +264,26 @@ mod tests {
         let engine = init_template_engine();
         let (sender_tx, _rx) = tokio::sync::mpsc::channel::<TransportChannelData>(8);
 
-        let router = served_router_with_interfaces(
-            routes::build_router(state, peer_manager, entry_manager, engine, sender_tx),
-            bind,
-            GUARD_TEST_PORT,
-            interfaces,
-        );
+        let build = |bind: IpAddr| {
+            served_router(
+                routes::build_router(
+                    state.clone(),
+                    peer_manager.clone(),
+                    entry_manager.clone(),
+                    engine.clone(),
+                    sender_tx.clone(),
+                ),
+                bind,
+                GUARD_TEST_PORT,
+            )
+        };
 
-        (env, router)
+        let routers = HashMap::from([
+            (LOOPBACK_BIND, build(LOOPBACK_BIND)),
+            (UNSPECIFIED_BIND, build(UNSPECIFIED_BIND)),
+        ]);
+
+        (env, routers)
     }
 
     #[tokio::test]
@@ -325,14 +331,34 @@ mod tests {
                 forbidden: false,
             },
             Row {
-                name: "interface Host passes on unspecified bind",
+                name: "portless Host is rejected",
+                method: "GET",
+                uri: "/",
+                bind: LOOPBACK_BIND,
+                host: "localhost".to_owned(),
+                origin: None,
+                referer: None,
+                forbidden: true,
+            },
+            Row {
+                name: "non-local IP-literal Host passes on unspecified bind",
                 method: "GET",
                 uri: "/",
                 bind: UNSPECIFIED_BIND,
-                host: format!("{FAKE_INTERFACE}:{GUARD_TEST_PORT}"),
+                host: format!("{NON_LOCAL_IP}:{GUARD_TEST_PORT}"),
                 origin: None,
                 referer: None,
                 forbidden: false,
+            },
+            Row {
+                name: "hostname Host is rejected on unspecified bind",
+                method: "GET",
+                uri: "/",
+                bind: UNSPECIFIED_BIND,
+                host: format!("evil.example:{GUARD_TEST_PORT}"),
+                origin: None,
+                referer: None,
+                forbidden: true,
             },
             Row {
                 name: "state-changing request without Origin is rejected",
@@ -357,7 +383,7 @@ mod tests {
             Row {
                 name: "same-host Origin passes",
                 method: "POST",
-                uri: "/api/add-sync-dir?name=origin-ok",
+                uri: "/api/add-sync-dir?name=x",
                 bind: LOOPBACK_BIND,
                 host: format!("127.0.0.1:{GUARD_TEST_PORT}"),
                 origin: Some(format!("http://127.0.0.1:{GUARD_TEST_PORT}")),
@@ -367,10 +393,20 @@ mod tests {
             Row {
                 name: "IPv6 loopback Origin passes",
                 method: "POST",
-                uri: "/api/add-sync-dir?name=v6-ok",
+                uri: "/api/add-sync-dir?name=x",
                 bind: LOOPBACK_BIND,
                 host: format!("127.0.0.1:{GUARD_TEST_PORT}"),
                 origin: Some(format!("http://[::1]:{GUARD_TEST_PORT}")),
+                referer: None,
+                forbidden: false,
+            },
+            Row {
+                name: "IP-literal Origin passes on unspecified bind",
+                method: "POST",
+                uri: "/api/add-sync-dir?name=x",
+                bind: UNSPECIFIED_BIND,
+                host: format!("{NON_LOCAL_IP}:{GUARD_TEST_PORT}"),
+                origin: Some(format!("http://{NON_LOCAL_IP}:{GUARD_TEST_PORT}")),
                 referer: None,
                 forbidden: false,
             },
@@ -407,7 +443,7 @@ mod tests {
             Row {
                 name: "same-host Referer fallback passes",
                 method: "POST",
-                uri: "/api/add-sync-dir?name=referer-ok",
+                uri: "/api/add-sync-dir?name=x",
                 bind: LOOPBACK_BIND,
                 host: format!("127.0.0.1:{GUARD_TEST_PORT}"),
                 origin: None,
@@ -416,13 +452,7 @@ mod tests {
             },
         ];
 
-        let (loopback_env, loopback_router) = guarded_router(LOOPBACK_BIND, &[]).await;
-        let (unspecified_env, unspecified_router) =
-            guarded_router(UNSPECIFIED_BIND, &[FAKE_INTERFACE]).await;
-        let routers: HashMap<IpAddr, Router> = HashMap::from([
-            (LOOPBACK_BIND, loopback_router),
-            (UNSPECIFIED_BIND, unspecified_router),
-        ]);
+        let (_env, routers) = guarded_routers().await;
 
         for row in rows {
             let builder = Request::builder()
@@ -449,8 +479,5 @@ mod tests {
                 response.status()
             );
         }
-
-        drop(loopback_env);
-        drop(unspecified_env);
     }
 }

@@ -82,11 +82,11 @@ The HTTP server binds `127.0.0.1` by default; `--http-bind <ip>` (or `[http] bin
 
 Every request passes through the request-guard middleware in `infra/http/server.rs` (`RequestGuard` + `served_router`, layered over the whole router incl. `/static`):
 
-- **Host allowlist (DNS-rebinding defense)**: the `Host` header must be `localhost`, `127.0.0.1`, or `[::1]` (IPv6 in bracketed form) — with the bound port or without a port — plus the configured bind address when it is a specific one, and — when the bind is unspecified (`0.0.0.0`/`::`) — every local interface address via `local_ip_address::list_afinet_netifas`. Anything else (foreign hostnames, missing/unparseable `Host`) gets `403`. Only literal IP hosts are accepted: local hostnames (`machine.local`, MagicDNS names) stay rejected.
+- **Host allowlist (DNS-rebinding defense)**: the `Host` header must be `localhost`, `127.0.0.1`, or `[::1]` (IPv6 in bracketed form) at the bound port, plus the configured bind address when it is a specific one. When the bind is unspecified (`0.0.0.0`/`::`), any IP-literal Host (dotted IPv4 or bracketed IPv6) at the bound port is accepted — no interface snapshot, so VPN/Tailscale/DHCP addresses appearing after startup keep working. Anything else (foreign hostnames, missing/unparseable `Host`) gets `403`. Only literal IP hosts are accepted: local hostnames (`machine.local`, MagicDNS names) stay rejected. A portless Host counts as port 80 and only matches a server actually bound to port 80.
 - **Origin guard (CSRF defense)**: any method other than GET/HEAD/OPTIONS additionally requires an `Origin` header (falling back to `Referer`) whose scheme is http/https and whose host+port matches an allowed host **at the bound port**; a portless origin means the scheme default (80 for http, 443 for https) and must equal the bound port. Missing or foreign origins get `403`. Browsers send `Origin` on cross-origin and same-origin POST `fetch`es, so the GUI's own JS keeps working.
 - **Security headers on every response** (including 403s): `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, and `Content-Security-Policy: frame-ancestors 'none'`.
 
-The guard is single-sourced in `served_router`, so tests exercise it through the composed router with `tower::ServiceExt::oneshot` (one table-driven test in `server.rs`, injecting the interface list via `served_router_with_interfaces` for the unspecified-bind rows). Changing the allowlist rules means extending that table.
+The guard is single-sourced in `served_router`, so tests exercise it through the composed router with `tower::ServiceExt::oneshot` (one table-driven test in `server.rs` covering loopback and unspecified binds). Changing the allowlist rules means extending that table.
 
 ### Conflict resolution
 

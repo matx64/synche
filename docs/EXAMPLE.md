@@ -110,10 +110,11 @@ bind = "0.0.0.0"
 ```
 
 The default `127.0.0.1` keeps the GUI and API reachable from the local machine
-only. With an unspecified bind (`0.0.0.0`), the GUI is reachable via the
-machine's local interface addresses; hostnames (`machine.local`, MagicDNS)
-stay rejected. The API has no authentication — a non-loopback bind exposes it
-to the network and is logged as a warning.
+only. With an unspecified bind (`0.0.0.0`), the GUI is reachable via any of
+the machine's IP addresses — including VPN/Tailscale/DHCP addresses that
+appear after startup; hostnames (`machine.local`, MagicDNS) stay rejected.
+The API has no authentication — a non-loopback bind exposes it to the network
+and is logged as a warning.
 
 ### Running two instances on one host
 

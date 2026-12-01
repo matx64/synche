@@ -23,7 +23,7 @@ Start the application from your terminal:
 synche
 ```
 
--   The Web GUI is available at **`http://localhost:42880`** and is reachable from the local machine only. To expose the GUI on your LAN, start Synche with `--http-bind 0.0.0.0` (or set `[http] bind` in `config.toml`) — the GUI is then reachable via the machine's IP addresses (e.g. `http://192.168.1.10:42880`); accessing it by hostname (e.g. `machine.local`) stays blocked. Note that the web API has no authentication, so only expose it on a trusted network.
+-   The Web GUI is available at **`http://localhost:42880`** and is reachable from the local machine only. To expose the GUI on your LAN, start Synche with `--http-bind 0.0.0.0` (or set `[http] bind` in `config.toml`) — the GUI is then reachable via the machine's IP addresses (e.g. `http://192.168.1.10:42880`), including addresses that appear after startup (VPN, Tailscale); accessing it by hostname (e.g. `machine.local`) stays blocked. Note that the web API has no authentication, so only expose it on a trusted network.
 -   Synche home directory is created by default at: `~/Synche` (Unix) or `C:\Users\<User>\Synche` (Windows).
 -   Stop the process with `Ctrl+C`.
 
