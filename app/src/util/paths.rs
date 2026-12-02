@@ -1,9 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::ops::Deref;
-use std::path::{Component, Path};
+use std::path::Path;
 use thiserror::Error;
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{UnicodeNormalization, is_nfc};
 
 pub const MAX_COMPONENT_BYTES: usize = 255;
 pub const MAX_PATH_BYTES: usize = 4096;
@@ -19,6 +19,29 @@ const SHORT_ID_ALPHABET: &[u8; 32] = b"ybndrfg8ejkmcpqxot1uwisza345h769";
 
 const HASH8_LEN: usize = 8;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct DeviceId([u8; 32]);
+
+impl DeviceId {
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    pub fn short(&self) -> String {
+        short_id(&self.0)
+    }
+}
+
+impl fmt::Display for DeviceId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&short_id(&self.0))
+    }
+}
+
 #[derive(Error, Debug, PartialEq, Eq, Clone)]
 pub enum PathError {
     #[error("path is empty")]
@@ -27,11 +50,14 @@ pub enum PathError {
     TooLong,
     #[error("path component exceeds {MAX_COMPONENT_BYTES} bytes")]
     ComponentTooLong,
+    #[error("path is not NFC normalized")]
+    NotNfc,
     #[error("path is not a safe sync path")]
     Unsafe,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String")]
 pub struct RelativePath(String);
 
 impl RelativePath {
@@ -43,6 +69,10 @@ impl RelativePath {
         let normalized = Self::normalize(input);
         validate(&normalized)?;
         Ok(Self(normalized))
+    }
+
+    pub fn validate(input: &str) -> Result<(), PathError> {
+        validate(input)
     }
 
     pub fn as_str(&self) -> &str {
@@ -57,21 +87,26 @@ impl RelativePath {
         self.0.starts_with(&format!("{}/", dir.0)) || self.0 == dir.0
     }
 
-    pub fn sync_dir(&self) -> RelativePath {
-        RelativePath(self.0.split('/').next().unwrap_or_default().to_string())
-    }
-
     pub fn conflict_file_name(
         &self,
         loser_mtime_ns: i64,
-        loser_device_short: &str,
+        loser_device: &DeviceId,
         loser_hash: &[u8; 32],
+        n: Option<u32>,
     ) -> Self {
         let (dir, file) = split_dir_file(&self.0);
         let (cut_stem, ext) = conflict_cut(dir, file);
         let ms = loser_mtime_ns.max(0) as u64 / 1_000_000;
         let hash8 = hex8(loser_hash);
-        let mut name = format!("{cut_stem}{CONFLICT_MARKER}{ms}_{loser_device_short}_{hash8}");
+        let mut name = format!(
+            "{cut_stem}{CONFLICT_MARKER}{ms}_{}_{}",
+            loser_device.short(),
+            hash8
+        );
+        if let Some(n) = n {
+            name.push('_');
+            name.push_str(&n.to_string());
+        }
         if let Some(ext) = ext {
             name.push('.');
             name.push_str(&ext);
@@ -104,13 +139,10 @@ impl RelativePath {
 
     fn conflict_stem_split(&self) -> Option<(&str, &str, Option<&str>)> {
         let (dir, file) = split_dir_file(&self.0);
-        let (stem, ext) = split_stem_ext(file);
-        let marker = stem.rfind(CONFLICT_MARKER)?;
-        let suffix = &stem[marker + CONFLICT_MARKER.len()..];
-        if !is_valid_conflict_suffix(suffix) {
-            return None;
-        }
-        Some((dir, &stem[..marker], ext))
+        let marker = file.rfind(CONFLICT_MARKER)?;
+        let suffix = &file[marker + CONFLICT_MARKER.len()..];
+        let ext = parse_conflict_suffix(suffix)?;
+        Some((dir, &file[..marker], ext))
     }
 }
 
@@ -124,16 +156,19 @@ fn validate(s: &str) -> Result<(), PathError> {
     if s.len() > MAX_PATH_BYTES {
         return Err(PathError::TooLong);
     }
+    if !is_nfc(s) {
+        return Err(PathError::NotNfc);
+    }
     let mut components = 0usize;
-    for component in Path::new(s).components() {
+    for component in s.split('/') {
         match component {
-            Component::Normal(name) => {
+            "" | "." | ".." => return Err(PathError::Unsafe),
+            name => {
                 if name.len() > MAX_COMPONENT_BYTES {
                     return Err(PathError::ComponentTooLong);
                 }
                 components += 1;
             }
-            _ => return Err(PathError::Unsafe),
         }
     }
     if components == 0 {
@@ -154,8 +189,8 @@ fn split_stem_ext(file: &str) -> (&str, Option<&str>) {
         Some(0) | None => (file, None),
         Some(i) => {
             let ext = &file[i + 1..];
-            if ext.is_empty() {
-                (&file[..i], None)
+            if ext.is_empty() || ext.len() > MAX_EXT_BYTES {
+                (file, None)
             } else {
                 (&file[..i], Some(ext))
             }
@@ -165,7 +200,6 @@ fn split_stem_ext(file: &str) -> (&str, Option<&str>) {
 
 fn conflict_cut(dir: &str, file: &str) -> (String, Option<String>) {
     let (stem, ext) = split_stem_ext(file);
-    let ext = ext.filter(|ext| ext.len() <= MAX_EXT_BYTES);
     let ext_len = ext.map_or(0, |ext| ext.len() + 1);
     let cap = MAX_COMPONENT_BYTES
         .saturating_sub(CONFLICT_RESERVE)
@@ -191,31 +225,55 @@ fn cut_at_char_boundary(s: &str, cap: usize) -> &str {
     &s[..i]
 }
 
-fn is_valid_conflict_suffix(suffix: &str) -> bool {
-    let mut parts = suffix.split('_');
-    let (Some(ms), Some(device), Some(hash8), n) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return false;
-    };
-    if parts.next().is_some() {
-        return false;
+fn parse_conflict_suffix(suffix: &str) -> Option<Option<&str>> {
+    let mut rest = suffix;
+    let (_, tail) = take_digits(rest, MAX_MS_DIGITS)?;
+    if !tail.starts_with('_') {
+        return None;
     }
-    let digits = |s: &str, max: usize| {
-        !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_digit())
-    };
-    if !digits(ms, MAX_MS_DIGITS) {
-        return false;
+    rest = &tail[1..];
+    if rest.len() < SHORT_ID_LEN + 1 {
+        return None;
     }
-    if let Some(n) = n
-        && !digits(n, MAX_N_DIGITS)
-    {
-        return false;
+    if !is_short_id(&rest[..SHORT_ID_LEN]) {
+        return None;
     }
-    if device.len() != SHORT_ID_LEN || !device.bytes().all(|b| SHORT_ID_ALPHABET.contains(&b)) {
-        return false;
+    rest = &rest[SHORT_ID_LEN..];
+    if !rest.starts_with('_') {
+        return None;
     }
-    hash8.len() == HASH8_LEN && hash8.bytes().all(|b| b.is_ascii_hexdigit())
+    rest = &rest[1..];
+    if rest.len() < HASH8_LEN {
+        return None;
+    }
+    if !rest[..HASH8_LEN].bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    rest = &rest[HASH8_LEN..];
+    if rest.is_empty() {
+        return Some(None);
+    }
+    if let Some(after_n) = rest.strip_prefix('_') {
+        let (_, tail) = take_digits(after_n, MAX_N_DIGITS)?;
+        rest = tail;
+        if rest.is_empty() {
+            return Some(None);
+        }
+    }
+    let ext = rest.strip_prefix('.')?;
+    if ext.is_empty() || ext.len() > MAX_EXT_BYTES {
+        return None;
+    }
+    Some(Some(ext))
+}
+
+fn take_digits(s: &str, max: usize) -> Option<(&str, &str)> {
+    let end = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (digits, tail) = s.split_at(end);
+    if digits.is_empty() || digits.len() > max {
+        return None;
+    }
+    Some((digits, tail))
 }
 
 pub fn short_id(bytes: &[u8]) -> String {
@@ -254,6 +312,9 @@ pub fn device_id_from_text(text: &str) -> Option<[u8; 32]> {
             *out.get_mut(count)? = ((acc >> bits) & 0xff) as u8;
             count += 1;
         }
+    }
+    if count == 32 && bits > 0 && (acc & ((1 << bits) - 1)) != 0 {
+        return None;
     }
     (count == 32).then_some(out)
 }
@@ -297,6 +358,15 @@ impl TryFrom<&str> for RelativePath {
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
         Self::try_new(value)
+    }
+}
+
+impl TryFrom<String> for RelativePath {
+    type Error = PathError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        validate(&value)?;
+        Ok(Self(value))
     }
 }
 

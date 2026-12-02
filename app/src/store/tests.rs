@@ -19,9 +19,19 @@ fn device(seed: u8) -> DeviceId {
 }
 
 async fn open_at(dir: &Path, now_ms: i64) -> Store {
-    Store::open(dir, device(1), Arc::new(KeySigner(key(1))), now_ms)
-        .await
-        .unwrap()
+    Store::open(
+        dir,
+        device(1),
+        Arc::new(KeySigner(key(1))),
+        now_ms,
+        StoreLimits::default(),
+    )
+    .await
+    .unwrap()
+}
+
+fn signed(seed: u8, nonce: [u8; 16]) -> VerifiedRecord {
+    VerifiedRecord::verify(ReplicaRecord::sign(&key(seed), nonce)).unwrap()
 }
 
 fn folder_row(folder_id: FolderId) -> FolderRow {
@@ -92,8 +102,12 @@ async fn store_contract() {
         );
 
         let peer = device(2);
-        let foreign = ReplicaRecord::sign(&key(2), [3u8; 16]);
-        store.insert_records(&[foreign]).await.unwrap();
+        store.insert_records(&[signed(2, [3u8; 16])]).await.unwrap();
+        assert_eq!(
+            store.issued_max().await,
+            None,
+            "nothing issued before the first draw"
+        );
         store
             .set_replicas_have(&peer, store.records_id(), 7)
             .await
@@ -141,23 +155,41 @@ async fn store_contract() {
             store.generation().to_string(),
             "copies agree after open"
         );
+        let rotated = store.rotate_records_id().await.unwrap();
+        assert_eq!(
+            store.records_id(),
+            rotated,
+            "rotate_records_id swaps the in-memory id"
+        );
+        store.close().await;
+        let store = open_at(dir.path(), 3_500).await;
+        assert_eq!(
+            store.records_id(),
+            rotated,
+            "an explicit records_id rotation persists"
+        );
         store.close().await;
     }
 
     {
         let dir = tempfile::tempdir().unwrap();
-        let store = open_at(dir.path(), 1_000).await;
-        let bulk: Vec<ReplicaRecord> = (0..REPLICA_CAP)
-            .map(|i| ReplicaRecord {
-                device: device(1),
-                nonce: i.to_le_bytes().repeat(2).try_into().unwrap(),
-                sig: [0u8; 64],
-            })
+        let limits = StoreLimits { replica_cap: 8 };
+        let store = Store::open(
+            dir.path(),
+            device(1),
+            Arc::new(KeySigner(key(1))),
+            1_000,
+            limits,
+        )
+        .await
+        .unwrap();
+        let bulk: Vec<VerifiedRecord> = (0..8u64)
+            .map(|i| signed(1, i.to_le_bytes().repeat(2).try_into().unwrap()))
             .collect();
         store.insert_records(&bulk).await.unwrap();
         assert_eq!(
             store.record_count(&device(1)).await.unwrap(),
-            REPLICA_CAP,
+            8,
             "own record count at the cap"
         );
         let err = store.author_counter(10_000).await.unwrap_err();
@@ -173,10 +205,7 @@ async fn store_contract() {
         let dir = tempfile::tempdir().unwrap();
         let store = open_at(dir.path(), 1_000).await;
         let revoked = device(5);
-        store
-            .insert_records(&[ReplicaRecord::sign(&key(5), [9u8; 16])])
-            .await
-            .unwrap();
+        store.insert_records(&[signed(5, [9u8; 16])]).await.unwrap();
         assert_eq!(
             store.record_count(&revoked).await.unwrap(),
             1,
@@ -207,6 +236,11 @@ async fn store_contract() {
         assert!(store.replica().await.is_none());
         store.author_counter(4_000 + 61_000).await.unwrap();
         assert!(store.replica().await.is_some());
+        assert_eq!(
+            store.issued_max().await,
+            Some(1),
+            "issued_max tracks the drawn counters"
+        );
         store.shutdown_clean().await.unwrap();
         store.close().await;
 
@@ -216,7 +250,7 @@ async fn store_contract() {
             0,
             "a clean shutdown resets the unclean counter"
         );
-        store.shutdown_clean().await.unwrap();
+        store.mark_healthy().await.unwrap();
         store.close().await;
         let store = open_at(dir.path(), 6_000).await;
         assert_eq!(store.authoring_hold_off(), 0, "still clean after shutdown");
@@ -381,6 +415,63 @@ async fn store_contract() {
 
     {
         let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("data.db"), b"definitely not a sqlite file").unwrap();
+        let store = open_at(dir.path(), 1_000).await;
+        assert!(
+            dir.path().join("data.db.corrupt.bak").exists(),
+            "an unreadable data.db moves aside and a fresh store opens"
+        );
+        assert_eq!(
+            store.generation(),
+            1,
+            "fresh store after the corrupt db moved aside"
+        );
+        store.close().await;
+    }
+
+    {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("generation.tmp")).unwrap();
+        let err = Store::open(
+            dir.path(),
+            device(1),
+            Arc::new(KeySigner(key(1))),
+            1_000,
+            StoreLimits::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, StoreError::Io(_)),
+            "a failed outside write fails the open, got {err:?}"
+        );
+        assert!(
+            !dir.path().join("generation").exists(),
+            "the failed open writes no generation file"
+        );
+        let pool = SqlitePool::connect_with(
+            SqliteConnectOptions::new()
+                .filename(dir.path().join("data.db"))
+                .create_if_missing(false),
+        )
+        .await
+        .unwrap();
+        for key in ["generation", "records_id", "unclean_opens"] {
+            let row: Option<i64> = sqlx::query_scalar("SELECT 1 FROM meta WHERE key = ?")
+                .bind(key)
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+            assert!(
+                row.is_none(),
+                "meta key {key} is not committed past a failed outside write"
+            );
+        }
+        pool.close().await;
+    }
+
+    {
+        let dir = tempfile::tempdir().unwrap();
         let store = open_at(dir.path(), 1_000).await;
         let generation = store.generation();
         store.close().await;
@@ -402,9 +493,15 @@ async fn store_contract() {
         .unwrap();
         pool.close().await;
 
-        let err = Store::open(dir.path(), device(1), Arc::new(KeySigner(key(1))), 2_000)
-            .await
-            .unwrap_err();
+        let err = Store::open(
+            dir.path(),
+            device(1),
+            Arc::new(KeySigner(key(1))),
+            2_000,
+            StoreLimits::default(),
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(err, StoreError::NewerSchema { found: 2, .. }),
             "newer schema_version is fatal, got {err:?}"

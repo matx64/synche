@@ -1,10 +1,10 @@
 use crate::util::hash::ContentHash;
-use crate::util::paths::{RelativePath, short_id};
+pub use crate::util::paths::DeviceId;
+use crate::util::paths::RelativePath;
 use blake3::Hasher;
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fmt;
 use thiserror::Error;
 
 pub type FolderId = u128;
@@ -15,29 +15,6 @@ pub const POISON_FLOOR: u64 = (1u64 << 63) - (1u64 << 32);
 pub const MAX_ISSUABLE_COUNTER: u64 = POISON_FLOOR - 1;
 pub const REPLICA_CAP: u64 = 65_536;
 pub const REPLICA_MESSAGE_PREFIX: &[u8] = b"synche-replica-v1";
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct DeviceId([u8; 32]);
-
-impl DeviceId {
-    pub fn from_bytes(bytes: [u8; 32]) -> Self {
-        Self(bytes)
-    }
-
-    pub fn as_bytes(&self) -> &[u8; 32] {
-        &self.0
-    }
-
-    pub fn short(&self) -> String {
-        short_id(&self.0)
-    }
-}
-
-impl fmt::Display for DeviceId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&short_id(&self.0))
-    }
-}
 
 #[derive(Debug, Error, PartialEq, Eq, Clone)]
 pub enum RecordError {
@@ -143,7 +120,7 @@ impl Records {
     pub fn admit(&mut self, record: ReplicaRecord) -> Result<ReplicaId, RecordError> {
         let id = record.replica_id();
         if let Some(existing) = self.map.get(&id) {
-            if *existing != record {
+            if existing.device != record.device || existing.nonce != record.nonce {
                 return Err(RecordError::Collision(id));
             }
             return Ok(id);

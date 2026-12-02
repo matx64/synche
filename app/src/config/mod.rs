@@ -5,7 +5,8 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tokio::fs;
-use toml_edit::{ArrayOfTables, DocumentMut, Item, Table, value};
+use tokio::io::AsyncWriteExt;
+use toml_edit::{DocumentMut, Item, Table, Value, value};
 
 const CONFIG_FILE: &str = "config.toml";
 const LEGACY_BAK_SUFFIX: &str = ".0.0.x.bak";
@@ -128,7 +129,23 @@ impl ConfigDoc {
 
     pub async fn save(&self, config_dir: &Path) -> Result<(), ConfigError> {
         let path = config_dir.join(CONFIG_FILE);
-        fs::write(&path, self.doc.to_string()).await?;
+        let tmp = PathBuf::from(format!("{}.tmp", path.display()));
+        {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)
+                .await?;
+            file.write_all(self.doc.to_string().as_bytes()).await?;
+            file.sync_all().await?;
+        }
+        fs::rename(&tmp, &path).await?;
+        #[cfg(unix)]
+        if let Some(dir) = path.parent() {
+            let dir_handle = fs::File::open(dir).await?;
+            dir_handle.sync_all().await?;
+        }
         Ok(())
     }
 }
@@ -166,12 +183,16 @@ pub async fn load(config_dir: &Path) -> Result<LoadResult, ConfigError> {
         .map_err(|e| ConfigError::Parse(e.to_string()))?;
 
     let mut warnings = Vec::new();
-    let legacy_folders = upgrade_legacy(&mut doc, &path, &mut warnings).await?;
+    let (legacy_folders, upgraded) = upgrade_legacy(&mut doc, &path, &mut warnings).await?;
     warn_unknown_keys(&doc, &mut warnings);
 
     let config = config_from_doc(&doc)?;
+    let out = ConfigDoc { doc, config };
+    if upgraded {
+        out.save(config_dir).await?;
+    }
     Ok(LoadResult {
-        doc: ConfigDoc { doc, config },
+        doc: out,
         legacy_folders,
         warnings,
     })
@@ -181,8 +202,9 @@ async fn upgrade_legacy(
     doc: &mut DocumentMut,
     path: &Path,
     warnings: &mut Vec<String>,
-) -> Result<Vec<String>, ConfigError> {
+) -> Result<(Vec<String>, bool), ConfigError> {
     let mut names = Vec::new();
+    let mut upgraded = false;
     if let Some(item) = doc.get("directory") {
         if let Some(list) = item.as_array_of_tables() {
             for entry in list.iter() {
@@ -190,27 +212,54 @@ async fn upgrade_legacy(
                     names.push(name.to_string());
                 }
             }
+        } else if let Some(list) = item.as_array() {
+            for entry in list.iter() {
+                if let Some(name) = entry
+                    .as_inline_table()
+                    .and_then(|t| t.get("name"))
+                    .and_then(Value::as_str)
+                {
+                    names.push(name.to_string());
+                }
+            }
         }
-        let bak = PathBuf::from(format!("{}{LEGACY_BAK_SUFFIX}", path.display()));
+        let bak = free_backup_path(path, LEGACY_BAK_SUFFIX);
         fs::copy(path, &bak).await?;
         warnings.push(format!(
             "0.0.x folder list dropped; the original file was copied to {}",
             bak.display()
         ));
         doc.remove("directory");
+        upgraded = true;
     }
 
     if let Some(ports) = doc["ports"].as_table_mut() {
         for key in LEGACY_PORTS {
             if ports.contains_key(key) {
                 ports.remove(key);
+                upgraded = true;
                 warnings.push(format!(
                     "0.0.x [ports] {key} dropped; the v1 sync port is UDP and is not mapped from it"
                 ));
             }
         }
     }
-    Ok(names)
+    Ok((names, upgraded))
+}
+
+fn free_backup_path(path: &Path, suffix: &str) -> PathBuf {
+    let first = PathBuf::from(format!("{}{suffix}", path.display()));
+    if !first.exists() {
+        return first;
+    }
+    let mut n = 1u32;
+    loop {
+        let candidate = PathBuf::from(format!("{}{suffix}.{n}", path.display()));
+        if !candidate.exists() {
+            return candidate;
+        }
+        n += 1;
+    }
 }
 
 fn warn_unknown_keys(doc: &DocumentMut, warnings: &mut Vec<String>) {
@@ -250,27 +299,32 @@ fn config_from_doc(doc: &DocumentMut) -> Result<Config, ConfigError> {
         .get("http")
         .and_then(Item::as_table)
         .and_then(|t| t.get("bind"))
-        .and_then(Item::as_str)
     {
         None => None,
-        Some(text) => Some(
-            text.parse::<IpAddr>()
-                .map_err(|_| invalid("http.bind", "not an IP address"))?,
-        ),
+        Some(item) => {
+            let Some(text) = item.as_str() else {
+                return Err(invalid("http.bind", "not a string"));
+            };
+            Some(
+                text.parse::<IpAddr>()
+                    .map_err(|_| invalid("http.bind", "not an IP address"))?,
+            )
+        }
     };
 
     let devices = device_list(doc)?;
-    let revoked = match doc.get("revoked").and_then(Item::as_array_of_tables) {
-        None => Vec::new(),
-        Some(list) => revoked_entries(list)?,
-    };
+    let revoked = revoked_list(doc)?;
 
-    let tailscale_auto_approve = doc
+    let tailscale_auto_approve = match doc
         .get("tailscale")
         .and_then(Item::as_table)
         .and_then(|t| t.get("auto_approve_same_user"))
-        .and_then(Item::as_bool)
-        .unwrap_or(false);
+    {
+        None => false,
+        Some(item) => item
+            .as_bool()
+            .ok_or_else(|| invalid("tailscale.auto_approve_same_user", "not a boolean"))?,
+    };
 
     Ok(Config {
         home_path: PathBuf::from(home_path),
@@ -284,8 +338,11 @@ fn config_from_doc(doc: &DocumentMut) -> Result<Config, ConfigError> {
 }
 
 fn device_list(doc: &DocumentMut) -> Result<Vec<TrustedDevice>, ConfigError> {
-    let Some(list) = doc.get("device").and_then(Item::as_array_of_tables) else {
+    let Some(item) = doc.get("device") else {
         return Ok(Vec::new());
+    };
+    let Some(list) = item.as_array_of_tables() else {
+        return Err(invalid("device", "must be an array of tables ([[device]])"));
     };
     let mut out = Vec::new();
     for entry in list.iter() {
@@ -295,16 +352,22 @@ fn device_list(doc: &DocumentMut) -> Result<Vec<TrustedDevice>, ConfigError> {
             .and_then(Item::as_str)
             .ok_or_else(|| invalid("device", "entry is missing name"))?
             .to_string();
-        let addresses = entry
-            .get("addresses")
-            .and_then(Item::as_array)
-            .map(|array| {
-                array
-                    .iter()
-                    .map(|v| v.as_str().unwrap_or_default().to_string())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let addresses = match entry.get("addresses") {
+            None => Vec::new(),
+            Some(item) => {
+                let Some(array) = item.as_array() else {
+                    return Err(invalid("device", "addresses must be an array of strings"));
+                };
+                let mut out = Vec::new();
+                for value in array.iter() {
+                    let Some(text) = value.as_str() else {
+                        return Err(invalid("device", "addresses must be an array of strings"));
+                    };
+                    out.push(text.to_string());
+                }
+                out
+            }
+        };
         let introduced_by = match entry.get("introduced_by").and_then(Item::as_str) {
             None => IntroducedBy::Pairing,
             Some(text) => IntroducedBy::parse(text)
@@ -320,15 +383,26 @@ fn device_list(doc: &DocumentMut) -> Result<Vec<TrustedDevice>, ConfigError> {
     Ok(out)
 }
 
-fn revoked_entries(list: &ArrayOfTables) -> Result<Vec<RevokedDevice>, ConfigError> {
+fn revoked_list(doc: &DocumentMut) -> Result<Vec<RevokedDevice>, ConfigError> {
+    let Some(item) = doc.get("revoked") else {
+        return Ok(Vec::new());
+    };
+    let Some(list) = item.as_array_of_tables() else {
+        return Err(invalid(
+            "revoked",
+            "must be an array of tables ([[revoked]])",
+        ));
+    };
     let mut out = Vec::new();
     for entry in list.iter() {
         let id = parse_device_id(entry, "revoked")?;
-        let revoked_at = entry
-            .get("revoked_at")
-            .and_then(Item::as_str)
-            .unwrap_or_default()
-            .to_string();
+        let revoked_at = match entry.get("revoked_at") {
+            None => String::new(),
+            Some(item) => item
+                .as_str()
+                .map(str::to_string)
+                .ok_or_else(|| invalid("revoked", "revoked_at must be a string"))?,
+        };
         out.push(RevokedDevice { id, revoked_at });
     }
     Ok(out)
@@ -345,13 +419,15 @@ fn parse_device_id(entry: &Table, key: &'static str) -> Result<DeviceId, ConfigE
 }
 
 fn opt_port(doc: &DocumentMut, key: &'static str) -> Result<Option<u16>, ConfigError> {
-    let Some(raw) = doc
+    let Some(item) = doc
         .get("ports")
         .and_then(Item::as_table)
         .and_then(|t| t.get(key))
-        .and_then(Item::as_integer)
     else {
         return Ok(None);
+    };
+    let Some(raw) = item.as_integer() else {
+        return Err(invalid(key, "not an integer"));
     };
     u16::try_from(raw)
         .map(Some)

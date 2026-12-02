@@ -60,7 +60,7 @@ async fn hash_file_contents(path: &Path) -> io::Result<ContentHash> {
 }
 
 async fn file_signature(path: &Path) -> io::Result<FileSignature> {
-    let meta = tokio::fs::metadata(path).await?;
+    let meta = tokio::fs::symlink_metadata(path).await?;
     Ok(FileSignature {
         dev: meta.dev_or_zero(),
         ino: meta.ino_or_zero(),
@@ -86,7 +86,11 @@ impl MetaExt for std::fs::Metadata {
         std::os::unix::fs::MetadataExt::ino(self)
     }
     fn ctime_or_zero(&self) -> i64 {
-        std::os::unix::fs::MetadataExt::ctime(self)
+        let secs = std::os::unix::fs::MetadataExt::ctime(self);
+        let nanos = std::os::unix::fs::MetadataExt::ctime_nsec(self);
+        secs.checked_mul(1_000_000_000)
+            .and_then(|ns| ns.checked_add(nanos))
+            .unwrap_or(if secs < 0 { i64::MIN } else { i64::MAX })
     }
 }
 

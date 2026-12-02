@@ -5,7 +5,7 @@ fn rel(path: &str) -> RelativePath {
 }
 
 const HASH: [u8; 32] = [7u8; 32];
-const DEVICE: &str = "abcdefgh1345";
+const DEVICE: DeviceId = DeviceId::from_bytes([9u8; 32]);
 
 fn long_stem(bytes: usize) -> String {
     let mut stem = String::new();
@@ -25,6 +25,11 @@ fn paths_and_conflict_names() {
         "../etc/passwd",
         "a/../../b",
         "sync/../../file",
+        "a/./b",
+        "a//b",
+        "a/b/",
+        "a/.",
+        "a/..",
         "a\\b\\c",
         "a/b\\c",
         "a\0b",
@@ -52,19 +57,63 @@ fn paths_and_conflict_names() {
         "path above 4096 bytes"
     );
 
+    assert_eq!(
+        RelativePath::validate("cafe\u{0301}.txt"),
+        Err(PathError::NotNfc),
+        "validate rejects non-NFC wire paths"
+    );
+    assert!(
+        RelativePath::validate("caf\u{e9}.txt").is_ok(),
+        "validate accepts NFC"
+    );
+    let nfd = "cafe\u{0301}.txt";
+    let normalized = RelativePath::try_new(nfd).unwrap();
+    assert_eq!(
+        normalized.as_str(),
+        "caf\u{e9}.txt",
+        "NFD input becomes NFC"
+    );
+    let from_string = RelativePath::try_from(normalized.as_str().to_string());
+    assert_eq!(
+        from_string.as_ref(),
+        Ok(&normalized),
+        "TryFrom<String> keeps NFC"
+    );
+    assert!(
+        RelativePath::try_from("a/./b".to_string()).is_err(),
+        "TryFrom<String> validates"
+    );
+
     for origin in [
         "reports/img.jpg",
         "reports/README",
         "reports/2024/archive.tar.gz",
     ] {
         let origin = rel(origin);
-        let copy = origin.conflict_file_name(1_717_000_000_000, DEVICE, &HASH);
+        let copy = origin.conflict_file_name(1_717_000_000_000, &DEVICE, &HASH, None);
         assert!(copy.is_conflict_file(), "{copy}");
         assert_eq!(copy.conflict_origin().as_ref(), Some(&origin), "{copy}");
     }
 
+    let long_ext = rel(&format!("a.{}", long_stem(70)));
+    let copy = long_ext.conflict_file_name(1_717_000_000_000, &DEVICE, &HASH, None);
+    assert!(copy.is_conflict_file(), "{copy}");
+    assert_eq!(
+        copy.conflict_origin().as_ref(),
+        Some(&long_ext),
+        "an over-long extension stays in the stem, origin is the whole name"
+    );
+    let dot_origin = rel("reports/file.");
+    let copy = dot_origin.conflict_file_name(1, &DEVICE, &HASH, None);
+    assert!(copy.is_conflict_file(), "{copy}");
+    assert_eq!(
+        copy.conflict_origin().as_ref(),
+        Some(&dot_origin),
+        "trailing dot stays in the origin"
+    );
+
     let copy = rel("reports/img.jpg");
-    let copy_of_copy = copy.conflict_file_name(42, DEVICE, &HASH);
+    let copy_of_copy = copy.conflict_file_name(42, &DEVICE, &HASH, None);
     assert!(copy_of_copy.is_conflict_file(), "{copy_of_copy}");
     assert_eq!(
         copy_of_copy.conflict_origin().as_ref(),
@@ -89,7 +138,7 @@ fn paths_and_conflict_names() {
     let multi = format!("{}é{}", long_stem(199), long_stem(49));
     assert_eq!(multi.len(), 250, "origin name is 250 bytes");
     let multi_path = rel(&format!("reports/{multi}.txt"));
-    let copy = multi_path.conflict_file_name(4_000_000_000, DEVICE, &HASH);
+    let copy = multi_path.conflict_file_name(4_000_000_000, &DEVICE, &HASH, None);
     let name = copy.as_str().rsplit('/').next().unwrap();
     assert!(
         name.len() <= 255,
@@ -113,7 +162,7 @@ fn paths_and_conflict_names() {
         RelativePath::try_new(near_cap.as_str()).is_ok(),
         "origin path near 4096 bytes"
     );
-    let copy = near_cap.conflict_file_name(1, DEVICE, &HASH);
+    let copy = near_cap.conflict_file_name(1, &DEVICE, &HASH, None);
     assert!(
         copy.as_str().len() <= 4096,
         "copy path within 4096 bytes: {}",
@@ -127,13 +176,7 @@ fn paths_and_conflict_names() {
     );
 
     let long_origin = rel(&format!("reports/{}.txt", long_stem(204)));
-    let copy = long_origin.conflict_file_name(1, DEVICE, &HASH);
-    let mut with_n = copy.as_str().to_string();
-    with_n.replace_range(
-        with_n.rfind('.').expect("copy keeps its extension")..,
-        "_99999.txt",
-    );
-    let with_n = rel(&with_n);
+    let with_n = long_origin.conflict_file_name(1, &DEVICE, &HASH, Some(99999));
     assert!(with_n.is_conflict_file(), "{with_n}");
     assert!(
         with_n.as_str().rsplit('/').next().unwrap().len() <= 255,
@@ -146,8 +189,8 @@ fn paths_and_conflict_names() {
     );
 
     let trunc = multi_path.conflict_trunc();
-    let four_digit = multi_path.conflict_file_name(4_000_000_000, DEVICE, &HASH);
-    let negative = multi_path.conflict_file_name(-5, DEVICE, &HASH);
+    let four_digit = multi_path.conflict_file_name(4_000_000_000, &DEVICE, &HASH, None);
+    let negative = multi_path.conflict_file_name(-5, &DEVICE, &HASH, None);
     assert_eq!(
         four_digit.conflict_origin().as_ref(),
         Some(&trunc),
@@ -164,11 +207,16 @@ fn paths_and_conflict_names() {
         "negative mtime is written as 0, got {negative_name}"
     );
 
-    let nfd = "cafe\u{0301}.txt";
-    let normalized = RelativePath::try_new(nfd).unwrap();
     assert_eq!(
-        normalized.as_str(),
-        "caf\u{e9}.txt",
-        "NFD input becomes NFC"
+        device_id_from_text(&"y".repeat(52)),
+        Some([0u8; 32]),
+        "canonical 52-character text decodes"
     );
+    let padded = "ybndrfg8ejkmcpqxot1uwisza345h769".repeat(2);
+    assert_eq!(padded.len(), 64);
+    assert!(
+        device_id_from_text(&padded[..52]).is_none(),
+        "nonzero leftover bits are rejected"
+    );
+    assert!(device_id_from_text(&padded[..48]).is_none(), "short text");
 }

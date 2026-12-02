@@ -139,6 +139,27 @@ fn version_model_compare_and_merge() {
             winner.path
         );
     }
+    let mut u = info("docs/u.txt", &[(4, 1)]);
+    let mut v = info("docs/v.txt", &[(5, 1)]);
+    u.mtime_ns = 4_000;
+    v.mtime_ns = 4_000;
+    u.modified_by = device(4);
+    v.modified_by = device(5);
+    let tie_winner = if u.modified_by.as_bytes() > v.modified_by.as_bytes() {
+        &u
+    } else {
+        &v
+    };
+    for order in [[&u, &v], [&v, &u]] {
+        let tied = order
+            .into_iter()
+            .fold(order[0], |acc, row| winner(acc, row).0);
+        assert!(
+            std::ptr::eq(tied, tie_winner),
+            "tied mtime and hash are broken by modified_by"
+        );
+    }
+
     match merge(&x, &z) {
         Apply::Conflict { row, copy } => {
             assert_eq!(
@@ -183,8 +204,13 @@ fn version_model_hostile_peer_rules() {
     tampered.sig[0] ^= 0xff;
     assert_eq!(
         records.admit(tampered),
-        Err(RecordError::Collision(id)),
-        "second record with the same ReplicaId is rejected"
+        Ok(id),
+        "re-admission compares (device, nonce), not the signature"
+    );
+    assert_eq!(
+        records.get(id).unwrap().sig,
+        record.sig,
+        "the originally admitted record stands"
     );
 
     let mut bad_sig = ReplicaRecord::sign(&key, [2u8; 16]);

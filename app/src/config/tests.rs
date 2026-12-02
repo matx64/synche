@@ -53,6 +53,18 @@ async fn config_load_upgrade_and_save() {
         "backup is the original file"
     );
 
+    let after_load = fs::read_to_string(dir.path().join(CONFIG_FILE))
+        .await
+        .unwrap();
+    assert!(
+        !after_load.contains("directory"),
+        "the upgraded document is saved right after the backup, legacy folders reported once"
+    );
+    assert!(
+        !after_load.contains("presence"),
+        "legacy ports dropped on the load-time save"
+    );
+
     loaded.doc.save(dir.path()).await.unwrap();
     let rewritten = fs::read_to_string(dir.path().join(CONFIG_FILE))
         .await
@@ -111,5 +123,17 @@ async fn config_load_upgrade_and_save() {
     assert!(
         matches!(err, ConfigError::Parse(_)),
         "invalid TOML is fatal, got {err:?}"
+    );
+
+    let id = DeviceId::from_bytes([1u8; 32]).short();
+    write_config(
+        dir.path(),
+        &format!("home_path = \"/tmp/h\"\n[device]\nid = \"{id}\"\n"),
+    )
+    .await;
+    let err = load(dir.path()).await.unwrap_err();
+    assert!(
+        matches!(err, ConfigError::InvalidValue { key: "device", .. }),
+        "a single [device] table must not silently drop trusted devices, got {err:?}"
     );
 }
