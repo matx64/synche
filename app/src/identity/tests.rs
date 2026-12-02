@@ -330,6 +330,16 @@ async fn test_admission_and_pairing() {
             StubFiles::new(),
         )
         .await;
+        let established = timeout(WAIT, async {
+            while !(a.sessions.holds(&b_id).await && b.sessions.holds(&a_id).await) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            established.is_ok(),
+            "the first session establishes on both sides"
+        );
         let b2 = spawn_dialer(&b, sim2.dialer, a_id, StubFolders::new(), StubFiles::new()).await;
         let a2 = spawn_acceptor(
             &a,

@@ -105,25 +105,20 @@ impl SessionSet {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) async fn holds(&self, key: &DeviceId) -> bool {
+        self.live
+            .lock()
+            .expect("session set lock")
+            .contains_key(key)
+    }
+
     pub fn error(&self, key: &DeviceId) -> Option<String> {
         self.errors
             .lock()
             .expect("session errors lock")
             .get(key)
             .cloned()
-    }
-
-    pub async fn revoke_session(&self, key: &DeviceId) {
-        let existing = self
-            .live
-            .lock()
-            .expect("session set lock")
-            .get(key)
-            .cloned();
-        if let Some(session) = existing {
-            *session.eject_reason.lock().await = Some(Close::NotTrusted);
-            session.eject.notify_waiters();
-        }
     }
 
     pub async fn claim(

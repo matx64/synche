@@ -18,12 +18,12 @@ use crate::store::{Store, VerifiedRecord};
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Semaphore, mpsc, watch};
-use tokio::time::timeout;
+use tokio::sync::{Mutex as TokioMutex, Semaphore, mpsc, watch};
+use tokio::time::{Instant, timeout, timeout_at};
 
 pub const HELLO_DEADLINE: Duration = Duration::from_secs(10);
 pub const OUTBOUND_CHANNEL: usize = 4;
@@ -68,6 +68,8 @@ pub struct SessionRuntime {
     pub ping_permits: Arc<Semaphore>,
     pub close_signal: CloseSignal,
     pub sender_live: Arc<AtomicUsize>,
+    pub send_lock: Arc<TokioMutex<()>>,
+    closing_at: OnceLock<Instant>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -215,6 +217,17 @@ pub async fn run(
             return end;
         }
     };
+    let rt = SessionRuntime {
+        remote,
+        violations: Violations::default(),
+        permits: Arc::new(Semaphore::new(MAX_INBOUND_TRANSFERS)),
+        ping_permits: Arc::new(Semaphore::new(super::transfer::PING_PERMITS)),
+        close_signal: CloseSignal::default(),
+        sender_live: Arc::new(AtomicUsize::new(0)),
+        send_lock: Arc::new(TokioMutex::new(())),
+        closing_at: OnceLock::new(),
+    };
+    let acceptor = spawn_stream_acceptor(&link, &deps, &rt);
     let admission = timeout(
         HELLO_DEADLINE,
         handshake(&mut control, &link, &remote, outbound, &deps),
@@ -232,20 +245,12 @@ pub async fn run(
             return end;
         }
     };
-    let rt = SessionRuntime {
-        remote,
-        violations: Violations::default(),
-        permits: Arc::new(Semaphore::new(MAX_INBOUND_TRANSFERS)),
-        ping_permits: Arc::new(Semaphore::new(super::transfer::PING_PERMITS)),
-        close_signal: CloseSignal::default(),
-        sender_live: Arc::new(AtomicUsize::new(0)),
-    };
     let done = control.done_handle();
-    let acceptor = spawn_stream_acceptor(&link, &deps, &rt);
     end = exchange(&mut control, &remote, &deps, claim, peer_claim, &rt).await;
     acceptor.abort();
     drop(control);
-    let _ = timeout(CLOSE_DRAIN, wait_writer_done(&done)).await;
+    let deadline = *rt.closing_at.get_or_init(|| Instant::now() + CLOSE_DRAIN);
+    let _ = timeout_at(deadline, wait_writer_done(&done)).await;
     link.close();
     end
 }
@@ -488,7 +493,7 @@ async fn exchange(
     .await
     {
         let end = SessionEnd {
-            sent: close_after_cancel(&writer, &mut state, &rt.sender_live, close).await,
+            sent: close_after_cancel(&writer, &mut state, rt, close).await,
             ..SessionEnd::default()
         };
         return end;
@@ -559,7 +564,7 @@ async fn steady_loop(
                                 .await
                         {
                             end.sent =
-                                close_after_cancel(&writer, &mut state, &rt.sender_live, close)
+                                close_after_cancel(&writer, &mut state, rt, close)
                                     .await;
                             break;
                         }
@@ -574,13 +579,7 @@ async fn steady_loop(
                         } else if state.ever_shared.contains(&batch.folder_id) {
                             tracing::debug!("dropped a batch left in flight for folder {}", batch.folder_id);
                         } else if rt.violations.record("batch for an unshared folder").await {
-                            end.sent = close_after_cancel(
-                                &writer,
-                                &mut state,
-                                &rt.sender_live,
-                                Close::ProtocolError,
-                            )
-                            .await;
+                            end.sent = close_after_cancel(&writer, &mut state, rt, Close::ProtocolError).await;
                             break;
                         }
                     }
@@ -595,15 +594,15 @@ async fn steady_loop(
                 }
             }
             close = rt.close_signal.wait() => {
-                end.sent = close_after_cancel(&writer, &mut state, &rt.sender_live, close).await;
+                end.sent = close_after_cancel(&writer, &mut state, rt, close).await;
                 break;
             }
             close = deps.close_signal.wait() => {
-                end.sent = close_after_cancel(&writer, &mut state, &rt.sender_live, close).await;
+                end.sent = close_after_cancel(&writer, &mut state, rt, close).await;
                 break;
             }
             eject = claim.ejected() => {
-                end.sent = close_after_cancel(&writer, &mut state, &rt.sender_live, eject).await;
+                end.sent = close_after_cancel(&writer, &mut state, rt, eject).await;
                 break;
             }
         }
@@ -616,17 +615,18 @@ async fn steady_loop(
 async fn close_after_cancel(
     writer: &FrameWriter,
     state: &mut ExchangeState,
-    live: &Arc<AtomicUsize>,
+    rt: &SessionRuntime,
     close: Close,
 ) -> Option<Close> {
     state.cancel_senders();
-    let _ = timeout(CLOSE_DRAIN, async {
-        while live.load(Ordering::SeqCst) > 0 {
+    let deadline = *rt.closing_at.get_or_init(|| Instant::now() + CLOSE_DRAIN);
+    let _ = timeout_at(deadline, async {
+        while rt.sender_live.load(Ordering::SeqCst) > 0 {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     })
     .await;
-    match timeout(CLOSE_DRAIN, writer.send(TAG_CLOSE, &close)).await {
+    match timeout_at(deadline, writer.send(TAG_CLOSE, &close)).await {
         Ok(Ok(())) => Some(close),
         _ => None,
     }
@@ -680,6 +680,7 @@ async fn apply_folder_entries(
             let sender_deps = SenderDeps {
                 store: deps.store.clone(),
                 folders: deps.folders.clone(),
+                send_lock: rt.send_lock.clone(),
             };
             tokio::spawn(run_sender(
                 sender_deps,
@@ -709,6 +710,7 @@ impl Drop for SenderGuard {
 struct SenderDeps {
     store: Arc<Store>,
     folders: Arc<dyn FolderExchange>,
+    send_lock: Arc<TokioMutex<()>>,
 }
 
 async fn run_sender(
@@ -793,6 +795,7 @@ async fn send_records_then_batch(
     tag: u8,
     batch: IndexBatch,
 ) -> Result<(), String> {
+    let _records_first = deps.send_lock.lock().await;
     let current_id = deps.store.records_id();
     let above = match deps.store.records_sent(remote).await.unwrap_or(None) {
         Some((records_id, rseq)) if records_id == current_id => rseq,
@@ -821,6 +824,9 @@ async fn send_records_then_batch(
             .send(TAG_REPLICAS, &frame)
             .await
             .map_err(|e| format!("record frame: {e}"))?;
+    }
+    if *cancel.borrow_and_update() {
+        return Ok(());
     }
     deps.store
         .mark_index_sent(folder, remote, batch.index_id, batch.last_seq)

@@ -96,9 +96,7 @@ impl NetEndpoint {
         loop {
             tokio::select! {
                 incoming = self.inner.accept() => {
-                    let Some(incoming) = incoming else {
-                        continue;
-                    };
+                    let incoming = incoming?;
                     let Ok(permit) = self.handshake_permits.clone().try_acquire_owned() else {
                         continue;
                     };

@@ -2,7 +2,7 @@ use super::{
     HELD_HASH, PEER_FOLDER, RawPeer, RunningSession, STREAM_SERVE_BYTES, StubFiles, StubFolders,
     TestNode, UNKNOWN_HASH, UNSHARED_FOLDER, WAIT, batch_for, expect_end, file_info, hello_for,
     next_tags, pair_on_node, peer_folder_entry, prepared_session, sender_session, serve_hash,
-    session_pair, spawn_acceptor, test_node,
+    session_pair, spawn_acceptor, spawn_dialer, test_node,
 };
 use crate::identity::{DeviceKey, fresh_instance, now_unix_ms};
 use crate::model::{DeviceId, FolderId, ReplicaRecord};
@@ -1077,8 +1077,74 @@ async fn test_wire_session() {
             .expect("read pong");
         assert_eq!(
             echoed[0], 0x5A,
-            "streams are accepted from claim time, not only in steady state"
+            "streams are answered from the moment the control stream is open"
         );
         drop(node);
+    }
+    {
+        let a = test_node().await;
+        let b = test_node().await;
+        let a_id = a.key.id();
+        let b_id = b.key.id();
+        a.trust.pair(b_id, "crossed-a").await.expect("pair a");
+        b.trust.pair(a_id, "crossed-b").await.expect("pair b");
+        let sim1 = crate::net::sim::pair();
+        let a1 = spawn_dialer(&a, sim1.dialer, b_id, StubFolders::new(), StubFiles::new()).await;
+        let b1 = spawn_acceptor(
+            &b,
+            sim1.acceptor,
+            a_id,
+            StubFolders::new(),
+            StubFiles::new(),
+        )
+        .await;
+        let established = timeout(WAIT, async {
+            while !(a.sessions.holds(&b_id).await && b.sessions.holds(&a_id).await) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(
+            established.is_ok(),
+            "the first connection establishes on both sides"
+        );
+        let sim2 = crate::net::sim::pair();
+        let b2 = spawn_dialer(&b, sim2.dialer, a_id, StubFolders::new(), StubFiles::new()).await;
+        let a2 = spawn_acceptor(
+            &a,
+            sim2.acceptor,
+            b_id,
+            StubFolders::new(),
+            StubFiles::new(),
+        )
+        .await;
+        let smaller_is_a = a_id.as_bytes() < b_id.as_bytes();
+        let (mut retired, kept) = if smaller_is_a {
+            let kept = (a1, b1);
+            (vec![a2, b2], kept)
+        } else {
+            let kept = (a2, b2);
+            (vec![a1, b1], kept)
+        };
+        let r1 = expect_end(retired.pop().expect("retired session")).await;
+        let r2 = expect_end(retired.pop().expect("retired session")).await;
+        assert_eq!(
+            r1.sent,
+            Some(Close::Duplicate),
+            "the displaced side of a crossed dial closes with Duplicate: {r1:?}"
+        );
+        assert_eq!(
+            r2.sent,
+            Some(Close::Duplicate),
+            "the displaced side of a crossed dial closes with Duplicate: {r2:?}"
+        );
+        sleep(Duration::from_millis(100)).await;
+        assert!(
+            !kept.0.handle.is_finished() && !kept.1.handle.is_finished(),
+            "exactly one connection survives a crossed dial"
+        );
+        a.close_signal.signal(Close::Shutdown);
+        b.close_signal.signal(Close::Shutdown);
+        drop((a, b, kept));
     }
 }
