@@ -109,7 +109,7 @@ fn spawn_writer(tx: BoxSend) -> FrameWriter {
     tokio::spawn(async move {
         let mut tx = tx;
         while let Some(frame) = rx.recv().await {
-            if tx.write_all(&frame).await.is_err() {
+            if tx.write_all(&frame).await.is_err() || frame.first() == Some(&TAG_CLOSE) {
                 break;
             }
         }
@@ -227,19 +227,25 @@ pub async fn run(
         send_lock: Arc::new(TokioMutex::new(())),
         closing_at: OnceLock::new(),
     };
-    let acceptor = spawn_stream_acceptor(&link, &deps, &rt);
+    let (admitted_tx, admitted_rx) = watch::channel(false);
+    let acceptor = spawn_stream_acceptor(&link, &deps, &rt, admitted_rx);
     let admission = timeout(
         HELLO_DEADLINE,
         handshake(&mut control, &link, &remote, outbound, &deps),
     )
     .await;
     let (claim, peer_claim) = match admission {
-        Ok(Ok(pair)) => pair,
+        Ok(Ok(pair)) => {
+            let _ = admitted_tx.send(true);
+            pair
+        }
         Ok(Err(failed)) => {
+            acceptor.abort();
             shutdown_session(control, &link).await;
             return failed;
         }
         Err(_) => {
+            acceptor.abort();
             end.problem = Some("hello deadline passed".to_string());
             shutdown_session(control, &link).await;
             return end;
@@ -259,6 +265,7 @@ fn spawn_stream_acceptor(
     link: &Arc<dyn Link>,
     deps: &SessionDeps,
     rt: &SessionRuntime,
+    admitted: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     let stream_deps = DepsForStreams {
         folders: deps.folders.clone(),
@@ -266,6 +273,7 @@ fn spawn_stream_acceptor(
         close_signal: rt.close_signal.clone(),
         permits: rt.permits.clone(),
         ping_permits: rt.ping_permits.clone(),
+        admitted,
     };
     let link = link.clone();
     let remote = rt.remote;

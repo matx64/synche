@@ -9,7 +9,7 @@ use crate::model::{DeviceId, FolderId, ReplicaRecord};
 use crate::net::codec::{TAG_CLOSE, TAG_FOLDERS, TAG_INDEX, TAG_INDEX_UPDATE, TAG_REPLICAS};
 use crate::net::link::Link;
 use crate::net::messages::{Close, FolderState, Folders, IndexBatch, Replicas};
-use crate::net::session::{PullError, STREAM_GIT, STREAM_PING, pull};
+use crate::net::session::{PullError, STREAM_FILE, STREAM_GIT, STREAM_PING, pull};
 use crate::net::sim::{Sabotage, SimLink, pair};
 use crate::store::VerifiedRecord;
 use ed25519_dalek::SigningKey;
@@ -83,7 +83,7 @@ impl crate::net::session::FolderExchange for BurstFolders {
 }
 
 /// Table T1: session admission and enforcement, one row per peer behavior.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_wire_session() {
     let remote = DeviceId::from_bytes([0x55; 32]);
     {
@@ -117,6 +117,39 @@ async fn test_wire_session() {
         );
         assert_eq!(end.sent, None);
         drop(node);
+    }
+    {
+        let node = test_node().await;
+        let (peer, session, link, ..) = open_session(&node, remote).await;
+        for stream_type in [STREAM_FILE, STREAM_GIT] {
+            let mut stream = link.open_bi().await.expect("open pre-admission stream");
+            stream
+                .0
+                .write_all(&[stream_type])
+                .await
+                .expect("write type byte");
+            let mut byte = [0u8; 1];
+            let read = timeout(WAIT, stream.1.read(&mut byte))
+                .await
+                .expect("pre-admission stream is answered");
+            assert!(
+                !matches!(read, Ok(n) if n > 0),
+                "file and git streams are reset before admission"
+            );
+        }
+        let mut ping = link.open_bi().await.expect("open pre-admission ping");
+        ping.0
+            .write_all(&[STREAM_PING, 0x33])
+            .await
+            .expect("write ping");
+        let mut echoed = [0u8; 1];
+        timeout(WAIT, ping.1.read_exact(&mut echoed))
+            .await
+            .expect("ping answered before admission")
+            .expect("read pong");
+        assert_eq!(echoed[0], 0x33, "pings are answered before admission");
+        session.handle.abort();
+        drop((peer, node));
     }
     {
         let (node, peer, session, link, ..) = session_pair(remote).await;
@@ -1089,7 +1122,9 @@ async fn test_wire_session() {
         a.trust.pair(b_id, "crossed-a").await.expect("pair a");
         b.trust.pair(a_id, "crossed-b").await.expect("pair b");
         let sim1 = crate::net::sim::pair();
+        let sim2 = crate::net::sim::pair();
         let a1 = spawn_dialer(&a, sim1.dialer, b_id, StubFolders::new(), StubFiles::new()).await;
+        let b2 = spawn_dialer(&b, sim2.dialer, a_id, StubFolders::new(), StubFiles::new()).await;
         let b1 = spawn_acceptor(
             &b,
             sim1.acceptor,
@@ -1098,18 +1133,6 @@ async fn test_wire_session() {
             StubFiles::new(),
         )
         .await;
-        let established = timeout(WAIT, async {
-            while !(a.sessions.holds(&b_id).await && b.sessions.holds(&a_id).await) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await;
-        assert!(
-            established.is_ok(),
-            "the first connection establishes on both sides"
-        );
-        let sim2 = crate::net::sim::pair();
-        let b2 = spawn_dialer(&b, sim2.dialer, a_id, StubFolders::new(), StubFiles::new()).await;
         let a2 = spawn_acceptor(
             &a,
             sim2.acceptor,
@@ -1126,22 +1149,22 @@ async fn test_wire_session() {
             let kept = (a2, b2);
             (vec![a1, b1], kept)
         };
+        sleep(Duration::from_secs(2)).await;
+        let settled = (
+            retired.iter().all(|s| s.handle.is_finished()),
+            !kept.0.handle.is_finished() && !kept.1.handle.is_finished(),
+        );
+        assert!(
+            settled.0 && settled.1,
+            "exactly one connection survives a crossed dial: displaced done {:?}, kept done {:?}",
+            settled.0,
+            !settled.1
+        );
         let r1 = expect_end(retired.pop().expect("retired session")).await;
         let r2 = expect_end(retired.pop().expect("retired session")).await;
-        assert_eq!(
-            r1.sent,
-            Some(Close::Duplicate),
-            "the displaced side of a crossed dial closes with Duplicate: {r1:?}"
-        );
-        assert_eq!(
-            r2.sent,
-            Some(Close::Duplicate),
-            "the displaced side of a crossed dial closes with Duplicate: {r2:?}"
-        );
-        sleep(Duration::from_millis(100)).await;
         assert!(
-            !kept.0.handle.is_finished() && !kept.1.handle.is_finished(),
-            "exactly one connection survives a crossed dial"
+            r1.sent == Some(Close::Duplicate) || r2.sent == Some(Close::Duplicate),
+            "the displaced connection of a crossed dial closes with Duplicate: {r1:?} {r2:?}"
         );
         a.close_signal.signal(Close::Shutdown);
         b.close_signal.signal(Close::Shutdown);

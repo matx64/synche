@@ -78,7 +78,7 @@ async fn ordered_paired_nodes() -> (TestNode, TestNode) {
 }
 
 /// Table T2: device admission, pairing, and duplicate session handling.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_admission_and_pairing() {
     {
         let whois = Arc::new(FixedWhois {
@@ -330,16 +330,6 @@ async fn test_admission_and_pairing() {
             StubFiles::new(),
         )
         .await;
-        let established = timeout(WAIT, async {
-            while !(a.sessions.holds(&b_id).await && b.sessions.holds(&a_id).await) {
-                sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await;
-        assert!(
-            established.is_ok(),
-            "the first session establishes on both sides"
-        );
         let b2 = spawn_dialer(&b, sim2.dialer, a_id, StubFolders::new(), StubFiles::new()).await;
         let a2 = spawn_acceptor(
             &a,
@@ -349,6 +339,23 @@ async fn test_admission_and_pairing() {
             StubFiles::new(),
         )
         .await;
+        sleep(Duration::from_secs(2)).await;
+        let a_smaller = a.key.id().as_bytes() < b.key.id().as_bytes();
+        let survivors = if a_smaller {
+            (
+                !a1.handle.is_finished() && !b1.handle.is_finished(),
+                a2.handle.is_finished() && b2.handle.is_finished(),
+            )
+        } else {
+            (
+                !a2.handle.is_finished() && !b2.handle.is_finished(),
+                a1.handle.is_finished() && b1.handle.is_finished(),
+            )
+        };
+        assert!(
+            survivors.0 && survivors.1,
+            "exactly one connection survives a simultaneous dial: {survivors:?}"
+        );
         let a2_end = timeout(WAIT, a2.handle)
             .await
             .expect("a2 end")
@@ -628,7 +635,13 @@ async fn test_admission_and_pairing() {
         let mut p1 = RawPeer::open(&sim1.dialer).await;
         p1.handshake(&hello_for("revoked-mid", fresh_instance()))
             .await;
-        node.sessions.note_revoked(&remote);
+        node.sessions.note_revoked(&remote).await;
+        let end1 = expect_end(s1).await;
+        assert_eq!(
+            end1.sent,
+            Some(Close::NotTrusted),
+            "revoking a device closes its live session"
+        );
         let sim2 = crate::net::sim::pair();
         let s2 = spawn_acceptor(
             &node,
@@ -645,12 +658,6 @@ async fn test_admission_and_pairing() {
             p2.read_to_close().await,
             Some(Close::NotTrusted),
             "a claim for a noted-revoked key is refused even after admission"
-        );
-        let end1 = expect_end(s1).await;
-        assert_eq!(
-            end1.sent,
-            Some(Close::NotTrusted),
-            "the claim re-check ejects the live session of a revoked key"
         );
         expect_end(s2).await;
         drop((node, p1));

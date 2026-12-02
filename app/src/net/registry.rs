@@ -11,6 +11,7 @@ use tokio::sync::{Mutex as TokioMutex, Notify};
 use tokio::time::timeout;
 
 pub const DUPLICATE_PING_WINDOW: Duration = Duration::from_secs(5);
+const CLAIM_RETRIES: usize = 8;
 pub const DUPLICATED_IDENTITY_ERROR: &str = "duplicated identity";
 
 #[derive(Clone)]
@@ -80,8 +81,9 @@ impl SessionSet {
         })
     }
 
-    pub fn note_revoked(&self, key: &DeviceId) {
+    pub async fn note_revoked(&self, key: &DeviceId) {
         self.revoked.lock().expect("revoked set lock").insert(*key);
+        self.eject_revoked(key).await;
     }
 
     pub fn clear_revoked(&self, key: &DeviceId) {
@@ -105,14 +107,6 @@ impl SessionSet {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) async fn holds(&self, key: &DeviceId) -> bool {
-        self.live
-            .lock()
-            .expect("session set lock")
-            .contains_key(key)
-    }
-
     pub fn error(&self, key: &DeviceId) -> Option<String> {
         self.errors
             .lock()
@@ -132,7 +126,16 @@ impl SessionSet {
             self.eject_revoked(key).await;
             return Claim::Loser(Close::NotTrusted);
         }
-        let decision = self.claim_decision(key, instance, outbound, link).await;
+        let mut decision = None;
+        for _ in 0..CLAIM_RETRIES {
+            decision = self
+                .claim_decision(key, instance, outbound, link.clone())
+                .await;
+            if decision.is_some() {
+                break;
+            }
+        }
+        let decision = decision.unwrap_or(Claim::Loser(Close::Duplicate));
         if self.is_revoked(key) {
             self.eject_revoked(key).await;
             return Claim::Loser(Close::NotTrusted);
@@ -146,7 +149,7 @@ impl SessionSet {
         instance: [u8; 16],
         outbound: bool,
         link: Arc<dyn Link>,
-    ) -> Claim {
+    ) -> Option<Claim> {
         let existing = {
             let mut live = self.live.lock().expect("session set lock");
             match live.get(key) {
@@ -166,7 +169,7 @@ impl SessionSet {
                     };
                     live.insert(*key, session);
                     self.errors.lock().expect("session errors lock").remove(key);
-                    return Claim::Keeper(handle);
+                    return Some(Claim::Keeper(handle));
                 }
                 Some(existing) => existing.clone(),
             }
@@ -181,7 +184,7 @@ impl SessionSet {
                     .await;
             }
             if existing.outbound == outbound {
-                return Claim::Loser(Close::Duplicate);
+                return Some(Claim::Loser(Close::Duplicate));
             }
             let self_is_smaller = self.local.as_bytes() < key.as_bytes();
             let existing_survives = if self_is_smaller {
@@ -190,7 +193,7 @@ impl SessionSet {
                 !existing.outbound
             };
             if existing_survives {
-                return Claim::Loser(Close::Duplicate);
+                return Some(Claim::Loser(Close::Duplicate));
             }
             self.replace(key, instance, outbound, link, Close::Duplicate, &existing)
                 .await
@@ -206,7 +209,7 @@ impl SessionSet {
                 .get(key)
                 .is_some_and(|current| Arc::ptr_eq(&current.link, &existing.link));
             if !still_same {
-                return Claim::Loser(Close::Duplicate);
+                return None;
             }
             if dead {
                 self.replace(
@@ -225,7 +228,7 @@ impl SessionSet {
                     .lock()
                     .expect("session errors lock")
                     .insert(*key, DUPLICATED_IDENTITY_ERROR.to_string());
-                Claim::Loser(Close::DuplicateIdentity)
+                Some(Claim::Loser(Close::DuplicateIdentity))
             }
         }
     }
@@ -238,7 +241,7 @@ impl SessionSet {
         link: Arc<dyn Link>,
         ejected_with: Close,
         previous: &LiveSession,
-    ) -> Claim {
+    ) -> Option<Claim> {
         let keeper = {
             let mut live = self.live.lock().expect("session set lock");
             let still_previous = live
@@ -267,10 +270,7 @@ impl SessionSet {
         };
         *previous.eject_reason.lock().await = Some(ejected_with);
         previous.eject.notify_waiters();
-        match keeper {
-            Some(handle) => Claim::Keeper(handle),
-            None => Claim::Loser(ejected_with),
-        }
+        keeper.map(Claim::Keeper)
     }
 }
 

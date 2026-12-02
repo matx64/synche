@@ -30,6 +30,7 @@ pub struct DepsForStreams {
     pub close_signal: CloseSignal,
     pub permits: Arc<Semaphore>,
     pub ping_permits: Arc<Semaphore>,
+    pub admitted: tokio::sync::watch::Receiver<bool>,
 }
 
 #[async_trait]
@@ -45,7 +46,7 @@ pub trait FileServer: Send + Sync {
 }
 
 pub(super) async fn dispatch_stream(
-    deps: DepsForStreams,
+    mut deps: DepsForStreams,
     peer: DeviceId,
     violations: Violations,
     tx: BoxSend,
@@ -53,6 +54,11 @@ pub(super) async fn dispatch_stream(
 ) {
     let mut type_byte = [0u8; 1];
     if rx.read_exact(&mut type_byte).await.is_err() {
+        return;
+    }
+    if type_byte[0] != STREAM_PING && !*deps.admitted.borrow_and_update() {
+        let mut tx = tx;
+        tx.reset_stream();
         return;
     }
     match type_byte[0] {
