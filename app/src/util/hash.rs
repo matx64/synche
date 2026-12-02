@@ -1,7 +1,7 @@
 use blake3::Hasher;
 use serde::{Deserialize, Serialize};
 use std::{io, path::Path, time::SystemTime};
-use tokio::{fs::File, io::AsyncReadExt};
+use tokio::io::AsyncReadExt;
 
 pub const HASH_LEN: usize = 32;
 
@@ -46,7 +46,11 @@ pub async fn compute_hash(path: &Path) -> io::Result<HashedFile> {
 }
 
 async fn hash_file_contents(path: &Path) -> io::Result<ContentHash> {
-    let mut file = File::open(path).await?;
+    let mut options = tokio::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW);
+    let mut file = options.open(path).await?;
     let mut hasher = Hasher::new();
     let mut buffer = vec![0u8; CHUNK];
     loop {

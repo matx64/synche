@@ -93,9 +93,12 @@ impl RelativePath {
         loser_device: &DeviceId,
         loser_hash: &[u8; 32],
         n: Option<u32>,
-    ) -> Self {
+    ) -> Result<Self, PathError> {
         let (dir, file) = split_dir_file(&self.0);
         let (cut_stem, ext) = conflict_cut(dir, file);
+        if cut_stem.is_empty() {
+            return Err(PathError::Unsafe);
+        }
         let ms = loser_mtime_ns.max(0) as u64 / 1_000_000;
         let hash8 = hex8(loser_hash);
         let mut name = format!(
@@ -111,17 +114,24 @@ impl RelativePath {
             name.push('.');
             name.push_str(&ext);
         }
-        RelativePath(format!("{dir}{name}"))
+        let built = format!("{dir}{name}");
+        validate(&built)?;
+        Ok(RelativePath(built))
     }
 
-    pub fn conflict_trunc(&self) -> Self {
+    pub fn conflict_trunc(&self) -> Result<Self, PathError> {
         let (dir, file) = split_dir_file(&self.0);
         let (cut_stem, ext) = conflict_cut(dir, file);
+        if cut_stem.is_empty() {
+            return Err(PathError::Unsafe);
+        }
         let file = match ext {
             Some(ext) => format!("{cut_stem}.{ext}"),
             None => cut_stem,
         };
-        RelativePath(format!("{dir}{file}"))
+        let built = format!("{dir}{file}");
+        validate(&built)?;
+        Ok(RelativePath(built))
     }
 
     pub fn is_conflict_file(&self) -> bool {
@@ -140,9 +150,13 @@ impl RelativePath {
     fn conflict_stem_split(&self) -> Option<(&str, &str, Option<&str>)> {
         let (dir, file) = split_dir_file(&self.0);
         let marker = file.rfind(CONFLICT_MARKER)?;
+        let origin_stem = &file[..marker];
+        if origin_stem.is_empty() {
+            return None;
+        }
         let suffix = &file[marker + CONFLICT_MARKER.len()..];
         let ext = parse_conflict_suffix(suffix)?;
-        Some((dir, &file[..marker], ext))
+        Some((dir, origin_stem, ext))
     }
 }
 
@@ -357,7 +371,8 @@ impl TryFrom<&str> for RelativePath {
     type Error = PathError;
 
     fn try_from(value: &str) -> Result<Self, Self::Error> {
-        Self::try_new(value)
+        validate(value)?;
+        Ok(Self(value.to_string()))
     }
 }
 

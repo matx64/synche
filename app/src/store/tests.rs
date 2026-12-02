@@ -1,5 +1,7 @@
 use super::*;
+use crate::model::{Kind, Version};
 use ed25519_dalek::SigningKey;
+use sqlx::SqlitePool;
 use sqlx::sqlite::SqliteConnectOptions;
 
 struct KeySigner(SigningKey);
@@ -169,6 +171,20 @@ async fn store_contract() {
             "an explicit records_id rotation persists"
         );
         store.close().await;
+
+        std::fs::write(dir.path().join("generation"), "not a number\n").unwrap();
+        let store = open_at(dir.path(), 4_000).await;
+        assert_ne!(
+            store.records_id(),
+            rotated,
+            "an unparseable generation file counts as ahead and rotates records_id"
+        );
+        let on_disk = std::fs::read_to_string(dir.path().join("generation")).unwrap();
+        assert!(
+            on_disk.trim().parse::<u64>().is_ok(),
+            "the rewritten generation file is numeric"
+        );
+        store.close().await;
     }
 
     {
@@ -211,6 +227,15 @@ async fn store_contract() {
             1,
             "records of any key are stored whatever its trust"
         );
+        let collisions = store
+            .insert_records(&[signed(5, [9u8; 16]), signed(5, [10u8; 16])])
+            .await
+            .unwrap();
+        assert!(
+            collisions.is_empty(),
+            "a duplicate in a batch is skipped, not reported as a collision"
+        );
+        assert_eq!(store.record_count(&revoked).await.unwrap(), 2);
         store.close().await;
     }
 
@@ -411,6 +436,37 @@ async fn store_contract() {
             "the fresh store has no 0.0.x entries table"
         );
         pool.close().await;
+    }
+
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_at(dir.path(), 1_000).await;
+        store.close().await;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let db_path = dir.path().join("data.db");
+            std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let err = Store::open(
+                dir.path(),
+                device(1),
+                Arc::new(KeySigner(key(1))),
+                2_000,
+                StoreLimits::default(),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, StoreError::Sql(_) | StoreError::Io(_)),
+                "an unreadable store is an error, got {err:?}"
+            );
+            assert!(db_path.exists(), "the store stays in place");
+            assert!(
+                !dir.path().join("data.db.corrupt.bak").exists(),
+                "no move-aside for permission errors"
+            );
+            std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
     }
 
     {

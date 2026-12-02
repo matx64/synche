@@ -40,6 +40,9 @@ toml = { version = "1", features = ["serde"] }
 dirs = "7"
 clap = { version = "4.6", features = ["derive"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [lib]
 name = "synche"
 

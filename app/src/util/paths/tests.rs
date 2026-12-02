@@ -83,6 +83,16 @@ fn paths_and_conflict_names() {
         RelativePath::try_from("a/./b".to_string()).is_err(),
         "TryFrom<String> validates"
     );
+    assert_eq!(
+        RelativePath::try_from("cafe\u{0301}.txt"),
+        Err(PathError::NotNfc),
+        "TryFrom<&str> is strict about NFC"
+    );
+    assert_eq!(
+        RelativePath::try_from("a//b"),
+        Err(PathError::Unsafe),
+        "TryFrom<&str> validates"
+    );
 
     for origin in [
         "reports/img.jpg",
@@ -90,13 +100,17 @@ fn paths_and_conflict_names() {
         "reports/2024/archive.tar.gz",
     ] {
         let origin = rel(origin);
-        let copy = origin.conflict_file_name(1_717_000_000_000, &DEVICE, &HASH, None);
+        let copy = origin
+            .conflict_file_name(1_717_000_000_000, &DEVICE, &HASH, None)
+            .expect("copy name");
         assert!(copy.is_conflict_file(), "{copy}");
         assert_eq!(copy.conflict_origin().as_ref(), Some(&origin), "{copy}");
     }
 
     let long_ext = rel(&format!("a.{}", long_stem(70)));
-    let copy = long_ext.conflict_file_name(1_717_000_000_000, &DEVICE, &HASH, None);
+    let copy = long_ext
+        .conflict_file_name(1_717_000_000_000, &DEVICE, &HASH, None)
+        .expect("copy name");
     assert!(copy.is_conflict_file(), "{copy}");
     assert_eq!(
         copy.conflict_origin().as_ref(),
@@ -104,7 +118,9 @@ fn paths_and_conflict_names() {
         "an over-long extension stays in the stem, origin is the whole name"
     );
     let dot_origin = rel("reports/file.");
-    let copy = dot_origin.conflict_file_name(1, &DEVICE, &HASH, None);
+    let copy = dot_origin
+        .conflict_file_name(1, &DEVICE, &HASH, None)
+        .expect("copy name");
     assert!(copy.is_conflict_file(), "{copy}");
     assert_eq!(
         copy.conflict_origin().as_ref(),
@@ -113,7 +129,9 @@ fn paths_and_conflict_names() {
     );
 
     let copy = rel("reports/img.jpg");
-    let copy_of_copy = copy.conflict_file_name(42, &DEVICE, &HASH, None);
+    let copy_of_copy = copy
+        .conflict_file_name(42, &DEVICE, &HASH, None)
+        .expect("copy name");
     assert!(copy_of_copy.is_conflict_file(), "{copy_of_copy}");
     assert_eq!(
         copy_of_copy.conflict_origin().as_ref(),
@@ -138,7 +156,9 @@ fn paths_and_conflict_names() {
     let multi = format!("{}é{}", long_stem(199), long_stem(49));
     assert_eq!(multi.len(), 250, "origin name is 250 bytes");
     let multi_path = rel(&format!("reports/{multi}.txt"));
-    let copy = multi_path.conflict_file_name(4_000_000_000, &DEVICE, &HASH, None);
+    let copy = multi_path
+        .conflict_file_name(4_000_000_000, &DEVICE, &HASH, None)
+        .expect("copy name");
     let name = copy.as_str().rsplit('/').next().unwrap();
     assert!(
         name.len() <= 255,
@@ -148,10 +168,16 @@ fn paths_and_conflict_names() {
     assert!(copy.is_conflict_file(), "{copy}");
     assert_eq!(
         copy.conflict_origin().as_ref(),
-        Some(&multi_path.conflict_trunc()),
+        Some(&multi_path.conflict_trunc().unwrap()),
         "cut on a character boundary, extension kept"
     );
-    assert!(multi_path.conflict_trunc().as_str().ends_with(".txt"));
+    assert!(
+        multi_path
+            .conflict_trunc()
+            .unwrap()
+            .as_str()
+            .ends_with(".txt")
+    );
 
     let deep_dir = std::iter::repeat_n(long_stem(250), 15)
         .chain(std::iter::once(long_stem(150)))
@@ -162,7 +188,9 @@ fn paths_and_conflict_names() {
         RelativePath::try_new(near_cap.as_str()).is_ok(),
         "origin path near 4096 bytes"
     );
-    let copy = near_cap.conflict_file_name(1, &DEVICE, &HASH, None);
+    let copy = near_cap
+        .conflict_file_name(1, &DEVICE, &HASH, None)
+        .expect("copy name");
     assert!(
         copy.as_str().len() <= 4096,
         "copy path within 4096 bytes: {}",
@@ -176,7 +204,9 @@ fn paths_and_conflict_names() {
     );
 
     let long_origin = rel(&format!("reports/{}.txt", long_stem(204)));
-    let with_n = long_origin.conflict_file_name(1, &DEVICE, &HASH, Some(99999));
+    let with_n = long_origin
+        .conflict_file_name(1, &DEVICE, &HASH, Some(99999))
+        .expect("copy name");
     assert!(with_n.is_conflict_file(), "{with_n}");
     assert!(
         with_n.as_str().rsplit('/').next().unwrap().len() <= 255,
@@ -184,13 +214,45 @@ fn paths_and_conflict_names() {
     );
     assert_eq!(
         with_n.conflict_origin().as_ref(),
-        Some(&long_origin.conflict_trunc()),
+        Some(&long_origin.conflict_trunc().unwrap()),
         "conflict_origin returns trunc(P) for a truncated copy"
     );
 
-    let trunc = multi_path.conflict_trunc();
-    let four_digit = multi_path.conflict_file_name(4_000_000_000, &DEVICE, &HASH, None);
-    let negative = multi_path.conflict_file_name(-5, &DEVICE, &HASH, None);
+    let trunc = multi_path.conflict_trunc().unwrap();
+    let four_digit = multi_path
+        .conflict_file_name(4_000_000_000, &DEVICE, &HASH, None)
+        .expect("copy name");
+    let negative = multi_path
+        .conflict_file_name(-5, &DEVICE, &HASH, None)
+        .expect("copy name");
+    let no_stem = rel("_CONFLICT_1_ybndrfg8ejkm_deadbeef");
+    assert!(!no_stem.is_conflict_file(), "{no_stem}");
+    assert_eq!(no_stem.conflict_origin(), None, "{no_stem}");
+    let no_stem_sub = rel("sub/_CONFLICT_1_ybndrfg8ejkm_deadbeef");
+    assert!(!no_stem_sub.is_conflict_file(), "{no_stem_sub}");
+    assert_eq!(no_stem_sub.conflict_origin(), None, "{no_stem_sub}");
+
+    let deep_dir = std::iter::repeat_n(long_stem(250), 16)
+        .chain(std::iter::once(long_stem(72)))
+        .collect::<Vec<_>>()
+        .join("/");
+    assert_eq!(deep_dir.len(), 4088, "directory near the path cap");
+    let deep_origin = rel(&format!("{deep_dir}/a.txt"));
+    assert!(
+        RelativePath::try_new(deep_origin.as_str()).is_ok(),
+        "the origin itself still fits 4096 bytes"
+    );
+    assert!(
+        deep_origin
+            .conflict_file_name(1, &DEVICE, &HASH, None)
+            .is_err(),
+        "a copy that cannot fit within 4096 bytes is an error"
+    );
+    assert!(
+        deep_origin.conflict_trunc().is_err(),
+        "trunc of an unnameable origin is an error too"
+    );
+
     assert_eq!(
         four_digit.conflict_origin().as_ref(),
         Some(&trunc),

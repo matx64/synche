@@ -295,35 +295,43 @@ fn config_from_doc(doc: &DocumentMut) -> Result<Config, ConfigError> {
 
     let sync_port = opt_port(doc, "sync")?;
     let http_port = opt_port(doc, "http")?;
-    let http_bind = match doc
-        .get("http")
-        .and_then(Item::as_table)
-        .and_then(|t| t.get("bind"))
-    {
+    let http_bind = match doc.get("http") {
         None => None,
-        Some(item) => {
-            let Some(text) = item.as_str() else {
-                return Err(invalid("http.bind", "not a string"));
+        Some(http_item) => {
+            let Some(http) = http_item.as_table_like() else {
+                return Err(invalid("http", "must be a table"));
             };
-            Some(
-                text.parse::<IpAddr>()
-                    .map_err(|_| invalid("http.bind", "not an IP address"))?,
-            )
+            match http.get("bind") {
+                None => None,
+                Some(item) => {
+                    let Some(text) = item.as_str() else {
+                        return Err(invalid("http.bind", "not a string"));
+                    };
+                    Some(
+                        text.parse::<IpAddr>()
+                            .map_err(|_| invalid("http.bind", "not an IP address"))?,
+                    )
+                }
+            }
         }
     };
 
     let devices = device_list(doc)?;
     let revoked = revoked_list(doc)?;
 
-    let tailscale_auto_approve = match doc
-        .get("tailscale")
-        .and_then(Item::as_table)
-        .and_then(|t| t.get("auto_approve_same_user"))
-    {
+    let tailscale_auto_approve = match doc.get("tailscale") {
         None => false,
-        Some(item) => item
-            .as_bool()
-            .ok_or_else(|| invalid("tailscale.auto_approve_same_user", "not a boolean"))?,
+        Some(tailscale_item) => {
+            let Some(tailscale) = tailscale_item.as_table_like() else {
+                return Err(invalid("tailscale", "must be a table"));
+            };
+            match tailscale.get("auto_approve_same_user") {
+                None => false,
+                Some(item) => item
+                    .as_bool()
+                    .ok_or_else(|| invalid("tailscale.auto_approve_same_user", "not a boolean"))?,
+            }
+        }
     };
 
     Ok(Config {
@@ -419,11 +427,13 @@ fn parse_device_id(entry: &Table, key: &'static str) -> Result<DeviceId, ConfigE
 }
 
 fn opt_port(doc: &DocumentMut, key: &'static str) -> Result<Option<u16>, ConfigError> {
-    let Some(item) = doc
-        .get("ports")
-        .and_then(Item::as_table)
-        .and_then(|t| t.get(key))
-    else {
+    let Some(ports_item) = doc.get("ports") else {
+        return Ok(None);
+    };
+    let Some(ports) = ports_item.as_table_like() else {
+        return Err(invalid("ports", "must be a table"));
+    };
+    let Some(item) = ports.get(key) else {
         return Ok(None);
     };
     let Some(raw) = item.as_integer() else {

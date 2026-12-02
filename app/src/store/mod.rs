@@ -1,20 +1,26 @@
 mod schema;
 
 use crate::model::{
-    DeviceId, FileInfo, FolderId, Kind, REPLICA_CAP, RecordError, ReplicaId, ReplicaRecord, Version,
+    DeviceId, FileInfo, FolderId, MAX_ISSUABLE_COUNTER, REPLICA_CAP, RecordError, ReplicaId,
+    ReplicaRecord,
 };
 use crate::util::hash::FileSignature;
 use crate::util::paths::RelativePath;
-use sqlx::{
-    Pool, Row, Sqlite, SqlitePool, Transaction,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteRow, SqliteSynchronous},
+use queries::{
+    GenerationFile, connect, create_schema, folder_to_blob, hold_off_for, insert_records, meta_int,
+    meta_u64, prepare_store_file, random_u64, read_generation, record_count,
+    replica_record_from_row, set_meta, set_meta_in_tx, set_meta_u64, set_meta_u64_in_tx,
+    table_exists, u128_to_blob, write_generation,
 };
-use std::path::{Path, PathBuf};
+use queries::{file_row_from_row, kind_to_int};
+use sqlx::{Pool, Row, Sqlite};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
-use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
+
+mod queries;
 
 pub const SCHEMA_VERSION: i64 = 1;
 
@@ -22,10 +28,6 @@ const DB_FILE: &str = "data.db";
 const GENERATION_FILE: &str = "generation";
 const LEGACY_BAK_SUFFIX: &str = ".0.0.x.bak";
 const CORRUPT_BAK_SUFFIX: &str = ".corrupt.bak";
-const UNCLEAN_THRESHOLD: i64 = 3;
-const HOLD_OFF_BASE_MS: i64 = 60_000;
-const HOLD_OFF_MAX_MS: i64 = 3_600_000;
-
 pub trait Signer: Send + Sync {
     fn sign(&self, msg: &[u8]) -> [u8; 64];
 }
@@ -61,6 +63,8 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Encoding(#[from] postcard::Error),
+    #[error("authoring counter reached the poison floor; no further counters can be issued")]
+    CounterExhausted,
     #[error("entropy source unavailable")]
     Entropy,
 }
@@ -92,6 +96,7 @@ pub struct Store {
     replica: Mutex<Option<ReplicaId>>,
     counter: AtomicU64,
     records_id: AtomicU64,
+    records_id_lock: Mutex<()>,
     generation: u64,
     opened_at_ms: i64,
     hold_off_ms: i64,
@@ -134,24 +139,26 @@ impl Store {
         create_schema(&pool).await?;
         set_meta(&pool, "schema_version", SCHEMA_VERSION).await?;
 
-        let store_gen = meta_u64(&pool, "generation").await?.unwrap_or(0) as i64;
-        let file_gen = read_generation(&data_dir.join(GENERATION_FILE))
-            .await?
-            .unwrap_or(store_gen as u64);
+        let store_gen = meta_u64(&pool, "generation").await?.unwrap_or(0);
+        let file_gen = match read_generation(&data_dir.join(GENERATION_FILE)).await? {
+            GenerationFile::Value(value) => value,
+            GenerationFile::Missing => store_gen,
+            GenerationFile::Unparseable => u64::MAX,
+        };
         let stored_records_id = meta_u64(&pool, "records_id").await?.unwrap_or(0);
-        let rotate = file_gen > store_gen as u64 || stored_records_id == 0;
+        let rotate = file_gen > store_gen || stored_records_id == 0;
         let records_id = if rotate {
             random_u64().ok_or(StoreError::Entropy)?
         } else {
             stored_records_id
         };
-        let generation = (store_gen.max(file_gen as i64) + 1) as u64;
+        let generation = store_gen.max(file_gen).saturating_add(1);
         let unclean = meta_int(&pool, "unclean_opens").await?.unwrap_or(0) + 1;
         let hold_off_ms = hold_off_for(unclean);
 
         write_generation(&data_dir.join(GENERATION_FILE), generation).await?;
 
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         set_meta_in_tx(&mut tx, "unclean_opens", unclean).await?;
         set_meta_u64_in_tx(&mut tx, "generation", generation).await?;
         set_meta_u64_in_tx(&mut tx, "records_id", records_id).await?;
@@ -164,6 +171,7 @@ impl Store {
             replica: Mutex::new(None),
             counter: AtomicU64::new(1),
             records_id: AtomicU64::new(records_id),
+            records_id_lock: Mutex::new(()),
             generation,
             opened_at_ms: now_ms,
             hold_off_ms,
@@ -177,6 +185,7 @@ impl Store {
 
     pub async fn rotate_records_id(&self) -> Result<u64, StoreError> {
         let records_id = random_u64().ok_or(StoreError::Entropy)?;
+        let _guard = self.records_id_lock.lock().await;
         set_meta_u64(&self.pool, "records_id", records_id).await?;
         self.records_id.store(records_id, Ordering::Relaxed);
         Ok(records_id)
@@ -207,6 +216,9 @@ impl Store {
     }
 
     pub async fn author_counter(&self, now_ms: i64) -> Result<u64, StoreError> {
+        if self.counter.load(Ordering::Relaxed) > MAX_ISSUABLE_COUNTER {
+            return Err(StoreError::CounterExhausted);
+        }
         let mut slot = self.replica.lock().await;
         if slot.is_none() {
             create_replica(self, &mut slot, now_ms).await?;
@@ -218,7 +230,10 @@ impl Store {
         *self.replica.lock().await
     }
 
-    pub async fn insert_records(&self, records: &[VerifiedRecord]) -> Result<(), StoreError> {
+    pub async fn insert_records(
+        &self,
+        records: &[VerifiedRecord],
+    ) -> Result<Vec<ReplicaId>, StoreError> {
         insert_records(&self.pool, records).await
     }
 
@@ -544,383 +559,6 @@ async fn create_replica(
     insert_records(&store.pool, std::slice::from_ref(&verified)).await?;
     *slot = Some(verified.replica_id());
     Ok(())
-}
-
-async fn connect(path: &Path) -> Result<Pool<Sqlite>, sqlx::Error> {
-    let options = SqliteConnectOptions::new()
-        .filename(path)
-        .create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Full)
-        .foreign_keys(true);
-    SqlitePool::connect_with(options).await
-}
-
-async fn prepare_store_file(db_path: &Path) -> Result<(), StoreError> {
-    if !db_path.exists() {
-        return Ok(());
-    }
-    let options = SqliteConnectOptions::new().filename(db_path);
-    let pool = match SqlitePool::connect_with(options).await {
-        Ok(pool) => pool,
-        Err(e) => {
-            move_store_aside(
-                db_path,
-                CORRUPT_BAK_SUFFIX,
-                &format!("existing data.db cannot be opened ({e}); starting a fresh store"),
-            )
-            .await?;
-            return Ok(());
-        }
-    };
-    let probe =
-        sqlx::query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entries'")
-            .fetch_optional(&pool)
-            .await;
-    let is_legacy = match probe {
-        Ok(row) => row.is_some(),
-        Err(e) => {
-            pool.close().await;
-            move_store_aside(
-                db_path,
-                CORRUPT_BAK_SUFFIX,
-                &format!("existing data.db cannot be read ({e}); starting a fresh store"),
-            )
-            .await?;
-            return Ok(());
-        }
-    };
-    pool.close().await;
-    if !is_legacy {
-        return Ok(());
-    }
-    move_store_aside(db_path, LEGACY_BAK_SUFFIX, "0.0.x store found").await
-}
-
-async fn move_store_aside(db_path: &Path, suffix: &str, reason: &str) -> Result<(), StoreError> {
-    let bak = free_backup_path(db_path, suffix);
-    tracing::warn!(
-        "{}; moving {} to {}",
-        reason,
-        db_path.display(),
-        bak.display()
-    );
-    std::fs::rename(db_path, &bak)?;
-    for sidecar in ["-wal", "-shm"] {
-        let side = PathBuf::from(format!("{}{sidecar}", db_path.display()));
-        if side.exists() {
-            let _ = std::fs::rename(&side, PathBuf::from(format!("{}{sidecar}", bak.display())));
-        }
-    }
-    Ok(())
-}
-
-fn free_backup_path(path: &Path, suffix: &str) -> PathBuf {
-    let first = PathBuf::from(format!("{}{suffix}", path.display()));
-    if !first.exists() {
-        return first;
-    }
-    let mut n = 1u32;
-    loop {
-        let candidate = PathBuf::from(format!("{}{suffix}.{n}", path.display()));
-        if !candidate.exists() {
-            return candidate;
-        }
-        n += 1;
-    }
-}
-
-async fn table_exists(pool: &Pool<Sqlite>, name: &str) -> Result<bool, sqlx::Error> {
-    let row = sqlx::query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?")
-        .bind(name)
-        .fetch_optional(pool)
-        .await?;
-    Ok(row.is_some())
-}
-
-async fn create_schema(pool: &Pool<Sqlite>) -> Result<(), sqlx::Error> {
-    sqlx::raw_sql(schema::SCHEMA_SQL).execute(pool).await?;
-    Ok(())
-}
-
-async fn meta_int(pool: &Pool<Sqlite>, key: &str) -> Result<Option<i64>, sqlx::Error> {
-    let row = sqlx::query("SELECT value FROM meta WHERE key = ?")
-        .bind(key)
-        .fetch_optional(pool)
-        .await?;
-    match row {
-        None => Ok(None),
-        Some(row) => Ok(Some(row.try_get::<i64, _>("value")?)),
-    }
-}
-
-async fn set_meta(pool: &Pool<Sqlite>, key: &str, value: i64) -> Result<(), StoreError> {
-    let mut tx = pool.begin().await?;
-    set_meta_in_tx(&mut tx, key, value).await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-async fn set_meta_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
-    key: &str,
-    value: i64,
-) -> Result<(), StoreError> {
-    sqlx::query(
-        "INSERT INTO meta (key, value) VALUES (?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-    )
-    .bind(key)
-    .bind(value)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
-async fn meta_u64(pool: &Pool<Sqlite>, key: &str) -> Result<Option<u64>, sqlx::Error> {
-    let row = sqlx::query("SELECT value FROM meta WHERE key = ?")
-        .bind(key)
-        .fetch_optional(pool)
-        .await?;
-    match row {
-        None => Ok(None),
-        Some(row) => {
-            let bytes: Vec<u8> = row.try_get("value")?;
-            Ok(Some(u64::from_le_bytes(
-                bytes.try_into().map_err(|_| shape_error())?,
-            )))
-        }
-    }
-}
-
-async fn set_meta_u64(pool: &Pool<Sqlite>, key: &str, value: u64) -> Result<(), StoreError> {
-    let mut tx = pool.begin().await?;
-    set_meta_u64_in_tx(&mut tx, key, value).await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-async fn set_meta_u64_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
-    key: &str,
-    value: u64,
-) -> Result<(), StoreError> {
-    sqlx::query(
-        "INSERT INTO meta (key, value) VALUES (?, ?)
-         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-    )
-    .bind(key)
-    .bind(value.to_le_bytes().as_slice())
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
-}
-
-async fn meta_u64_in_tx(
-    tx: &mut Transaction<'_, Sqlite>,
-    key: &str,
-) -> Result<Option<u64>, StoreError> {
-    let row = sqlx::query("SELECT value FROM meta WHERE key = ?")
-        .bind(key)
-        .fetch_optional(&mut **tx)
-        .await?;
-    match row {
-        None => Ok(None),
-        Some(row) => {
-            let bytes: Vec<u8> = row.try_get("value")?;
-            Ok(Some(u64::from_le_bytes(
-                bytes.try_into().map_err(|_| shape_error())?,
-            )))
-        }
-    }
-}
-
-fn hold_off_for(unclean: i64) -> i64 {
-    if unclean <= UNCLEAN_THRESHOLD {
-        return 0;
-    }
-    let steps = (unclean - UNCLEAN_THRESHOLD - 1).clamp(0, 30) as u32;
-    HOLD_OFF_BASE_MS
-        .saturating_mul(1i64 << steps)
-        .min(HOLD_OFF_MAX_MS)
-}
-
-async fn record_count(pool: &Pool<Sqlite>, device: &DeviceId) -> Result<u64, StoreError> {
-    let row = sqlx::query("SELECT COUNT(*) AS n FROM replicas WHERE device = ?")
-        .bind(device.as_bytes().as_slice())
-        .fetch_one(pool)
-        .await?;
-    Ok(row.try_get::<i64, _>("n")? as u64)
-}
-
-async fn insert_records(pool: &Pool<Sqlite>, records: &[VerifiedRecord]) -> Result<(), StoreError> {
-    let mut tx = pool.begin().await?;
-    let table_max: i64 = sqlx::query("SELECT COALESCE(MAX(rseq), 0) AS max_rseq FROM replicas")
-        .fetch_one(&mut *tx)
-        .await?
-        .try_get("max_rseq")?;
-    let stored = meta_u64_in_tx(&mut tx, "rseq").await?.unwrap_or(0) as i64;
-    let mut next = table_max.max(stored) + 1;
-    for verified in records {
-        let record = verified.record();
-        let existing = sqlx::query("SELECT device, nonce FROM replicas WHERE replica = ?")
-            .bind(verified.replica_id() as i64)
-            .fetch_optional(&mut *tx)
-            .await?;
-        if let Some(row) = existing {
-            let device: Vec<u8> = row.try_get("device")?;
-            let nonce: Vec<u8> = row.try_get("nonce")?;
-            let same = device.as_slice() == record.device.as_bytes().as_slice()
-                && nonce.as_slice() == record.nonce.as_slice();
-            if same {
-                continue;
-            }
-            tracing::warn!(
-                "replica id {:x} collision: stored (device, nonce) differs from the incoming record; rejected",
-                verified.replica_id()
-            );
-            return Err(StoreError::RecordCollision(verified.replica_id()));
-        }
-        sqlx::query(
-            "INSERT INTO replicas (replica, device, nonce, sig, rseq, last_ref)
-             VALUES (?, ?, ?, ?, ?, NULL)",
-        )
-        .bind(record.replica_id() as i64)
-        .bind(record.device.as_bytes().as_slice())
-        .bind(record.nonce.as_slice())
-        .bind(record.sig.as_slice())
-        .bind(next)
-        .execute(&mut *tx)
-        .await?;
-        next += 1;
-    }
-    set_meta_u64_in_tx(&mut tx, "rseq", (next - 1).max(0) as u64).await?;
-    tx.commit().await?;
-    Ok(())
-}
-
-async fn read_generation(path: &Path) -> Result<Option<u64>, std::io::Error> {
-    match tokio::fs::read_to_string(path).await {
-        Ok(text) => Ok(text.trim().parse::<u64>().ok()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-async fn write_generation(path: &Path, generation: u64) -> Result<(), StoreError> {
-    let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-    {
-        let mut file = tokio::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)
-            .await?;
-        file.write_all(format!("{generation}\n").as_bytes()).await?;
-        file.sync_all().await?;
-    }
-    tokio::fs::rename(&tmp, path).await?;
-    #[cfg(unix)]
-    if let Some(dir) = path.parent() {
-        let dir_handle = tokio::fs::File::open(dir).await?;
-        dir_handle.sync_all().await?;
-    }
-    Ok(())
-}
-
-fn random_u64() -> Option<u64> {
-    let mut bytes = [0u8; 8];
-    getrandom::fill(&mut bytes).ok()?;
-    let value = u64::from_le_bytes(bytes);
-    Some(if value == 0 { 1 } else { value })
-}
-
-fn folder_to_blob(folder_id: FolderId) -> Vec<u8> {
-    folder_id.to_le_bytes().to_vec()
-}
-
-fn u128_to_blob(value: u128) -> Vec<u8> {
-    value.to_le_bytes().to_vec()
-}
-
-fn kind_to_int(kind: Kind) -> u8 {
-    match kind {
-        Kind::File => 0,
-        Kind::Dir => 1,
-        Kind::Symlink => 2,
-    }
-}
-
-fn kind_from_int(value: i64) -> Option<Kind> {
-    match value {
-        0 => Some(Kind::File),
-        1 => Some(Kind::Dir),
-        2 => Some(Kind::Symlink),
-        _ => None,
-    }
-}
-
-fn shape_error() -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        "stored column shape does not match the schema",
-    )
-}
-
-fn replica_record_from_row(row: &SqliteRow) -> Result<ReplicaRecord, StoreError> {
-    let device: Vec<u8> = row.try_get("device")?;
-    let nonce: Vec<u8> = row.try_get("nonce")?;
-    let sig: Vec<u8> = row.try_get("sig")?;
-    Ok(ReplicaRecord {
-        device: DeviceId::from_bytes(device.try_into().map_err(|_| shape_error())?),
-        nonce: nonce.try_into().map_err(|_| shape_error())?,
-        sig: sig.try_into().map_err(|_| shape_error())?,
-    })
-}
-
-fn file_row_from_row(row: &SqliteRow) -> Result<FileRow, StoreError> {
-    let path: String = row.try_get("path")?;
-    let kind: i64 = row.try_get("kind")?;
-    let size: i64 = row.try_get("size")?;
-    let mtime_ns: i64 = row.try_get("mtime_ns")?;
-    let executable: bool = row.try_get("executable")?;
-    let hash: Option<Vec<u8>> = row.try_get("hash")?;
-    let symlink_target: Option<String> = row.try_get("symlink_target")?;
-    let deleted: bool = row.try_get("deleted")?;
-    let version: Vec<u8> = row.try_get("version")?;
-    let modified_by: Vec<u8> = row.try_get("modified_by")?;
-    let seq: i64 = row.try_get("seq")?;
-    let local_sig: Option<Vec<u8>> = row.try_get("local_sig")?;
-    let ignored: bool = row.try_get("ignored")?;
-    let tombstoned_at: Option<i64> = row.try_get("tombstoned_at")?;
-
-    let kind = kind_from_int(kind).ok_or_else(shape_error)?;
-    let version_pairs: Vec<(u64, u64)> = postcard::from_bytes(&version)?;
-    let local_sig = match local_sig {
-        Some(bytes) => Some(postcard::from_bytes::<FileSignature>(&bytes)?),
-        None => None,
-    };
-
-    Ok(FileRow {
-        file: FileInfo {
-            path: RelativePath::try_new(&path).map_err(|_| shape_error())?,
-            kind,
-            size: size as u64,
-            mtime_ns,
-            executable,
-            hash: hash
-                .map(|h| <[u8; 32]>::try_from(h).map_err(|_| shape_error()))
-                .transpose()?,
-            symlink_target,
-            deleted,
-            version: Version::from_pairs(version_pairs),
-            modified_by: DeviceId::from_bytes(modified_by.try_into().map_err(|_| shape_error())?),
-            seq: seq as u64,
-        },
-        ignored,
-        tombstoned_at,
-        local_sig,
-    })
 }
 
 #[cfg(test)]
