@@ -483,6 +483,36 @@ impl Store {
         Ok(())
     }
 
+    pub async fn any_revoked_vouch(&self, device: &DeviceId) -> Result<bool, StoreError> {
+        let row =
+            sqlx::query("SELECT 1 AS one FROM vouches WHERE device = ? AND revoked = 1 LIMIT 1")
+                .bind(device.as_bytes().as_slice())
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.is_some())
+    }
+
+    pub async fn rotate_index_id(&self, folder_id: FolderId) -> Result<u64, StoreError> {
+        let index_id = random_u64().ok_or(StoreError::Entropy)?;
+        sqlx::query("UPDATE folders SET index_id = ? WHERE folder_id = ?")
+            .bind(index_id as i64)
+            .bind(folder_to_blob(folder_id).as_slice())
+            .execute(&self.pool)
+            .await?;
+        Ok(index_id)
+    }
+
+    pub async fn folder_index_id(&self, folder_id: FolderId) -> Result<Option<u64>, StoreError> {
+        let row = sqlx::query("SELECT index_id FROM folders WHERE folder_id = ?")
+            .bind(folder_to_blob(folder_id).as_slice())
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            None => Ok(None),
+            Some(row) => Ok(Some(row.try_get::<i64, _>("index_id")? as u64)),
+        }
+    }
+
     pub async fn vouches_for(
         &self,
         folder_id: FolderId,

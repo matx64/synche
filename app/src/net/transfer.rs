@@ -1,6 +1,3 @@
-//! Inbound transfer streams: type-byte dispatch, request serving, and the
-//! pull client used by the folder actor.
-
 use super::codec::{self, CodecError, TAG_REQUEST, TAG_RESPONSE};
 use super::link::{BoxRecv, BoxSend, Link};
 use super::messages::{Close, Request, Response};
@@ -18,9 +15,16 @@ use tokio::time::timeout;
 
 pub const STREAM_FILE: u8 = 1;
 pub const STREAM_GIT: u8 = 2;
+pub const STREAM_PING: u8 = 15;
 pub const MAX_INBOUND_TRANSFERS: usize = 8;
 pub const TRANSFER_CHUNK: usize = 256 * 1024;
 pub const TRANSFER_STALL: Duration = Duration::from_secs(60);
+
+pub struct DepsForStreams {
+    pub folders: Arc<dyn FolderExchange>,
+    pub files: Arc<dyn FileServer>,
+    pub close_signal: CloseSignal,
+}
 
 #[async_trait]
 pub trait FileServer: Send + Sync {
@@ -32,12 +36,6 @@ pub trait FileServer: Send + Sync {
         offset: u64,
         tx: &mut BoxSend,
     ) -> io::Result<()>;
-}
-
-pub(super) struct DepsForStreams {
-    pub(super) folders: Arc<dyn FolderExchange>,
-    pub(super) files: Arc<dyn FileServer>,
-    pub(super) close_signal: CloseSignal,
 }
 
 pub(super) async fn dispatch_stream(
@@ -56,13 +54,23 @@ pub(super) async fn dispatch_stream(
         STREAM_FILE => {
             serve_transfer(&deps, peer, violations, permits, tx, rx).await;
         }
+        STREAM_PING => {
+            let mut tx = tx;
+            let mut payload = [0u8; 1];
+            if rx.read_exact(&mut payload).await.is_err() {
+                return;
+            }
+            let _ = tx.write_all(&payload).await;
+        }
         STREAM_GIT => {
+            drop(tx);
             tracing::warn!("peer opened a git stream without the git capability");
             if violations.record("git stream without the capability").await {
                 deps.close_signal.signal(Close::ProtocolError);
             }
         }
         other => {
+            drop(tx);
             tracing::warn!("peer opened a stream of unknown type {other}");
             if violations.record("unknown stream type").await {
                 deps.close_signal.signal(Close::ProtocolError);
@@ -71,7 +79,7 @@ pub(super) async fn dispatch_stream(
     }
 }
 
-pub(super) async fn serve_transfer(
+async fn serve_transfer(
     deps: &DepsForStreams,
     peer: DeviceId,
     violations: Violations,
@@ -87,36 +95,23 @@ pub(super) async fn serve_transfer(
         Ok(frame) => frame,
         Err(e) => {
             tracing::warn!("malformed request frame on a transfer stream: {e}");
-            if violations.record("malformed request frame").await {
-                close_signal.signal(Close::ProtocolError);
-            }
             return;
         }
     };
     if tag != TAG_REQUEST {
-        if violations
-            .record("frame that is not a Request on a transfer stream")
-            .await
-        {
-            close_signal.signal(Close::ProtocolError);
-        }
+        tracing::warn!("unexpected tag {tag} on a transfer stream");
         return;
     }
     let request: Request = match postcard::from_bytes(&payload) {
         Ok(request) => request,
-        Err(_) => {
-            if violations.record("request that fails to decode").await {
-                close_signal.signal(Close::ProtocolError);
-            }
+        Err(e) => {
+            tracing::warn!("malformed request payload on a transfer stream: {e}");
             return;
         }
     };
-    let _permit = match permits.try_acquire() {
-        Ok(permit) => permit,
-        Err(_) => {
-            let _ = respond(&mut tx, &Response::Busy).await;
-            return;
-        }
+    let Some(_permit) = permits.acquire().await.ok() else {
+        let _ = respond(&mut tx, &Response::Busy).await;
+        return;
     };
     if !folders.shared(&peer, request.folder_id) {
         let _ = respond(&mut tx, &Response::Unshared).await;
@@ -156,13 +151,15 @@ pub enum PullError {
     Unshared,
     #[error("peer is busy")]
     Busy,
+    #[error("peer sent fewer or more bytes than the remaining size")]
+    SizeMismatch,
     #[error("transfer sent more bytes than the advertised size")]
     TooManyBytes,
     #[error("transfer content does not match the requested hash")]
     HashMismatch,
-    #[error("transfer response was invalid")]
+    #[error("transfer stalled or the stream broke")]
     Protocol,
-    #[error(transparent)]
+    #[error("local write failed")]
     Io(#[from] io::Error),
 }
 
@@ -201,13 +198,16 @@ pub async fn pull<W: AsyncWrite + Unpin>(
         Response::Unshared => return Err(PullError::Unshared),
         Response::Busy => return Err(PullError::Busy),
     };
+    let Some(remaining) = size.checked_sub(offset) else {
+        return Err(PullError::SizeMismatch);
+    };
     let mut received = 0u64;
     let mut buf = vec![0u8; TRANSFER_CHUNK];
-    while received < size {
-        let want = (size - received).min(buf.len() as u64) as usize;
+    while received < remaining {
+        let want = (remaining - received).min(buf.len() as u64) as usize;
         match timeout(TRANSFER_STALL, rx.read_exact(&mut buf[..want])).await {
             Err(_) => return Err(PullError::Protocol),
-            Ok(Err(_)) => return Err(PullError::Io(io::ErrorKind::UnexpectedEof.into())),
+            Ok(Err(_)) => return Err(PullError::SizeMismatch),
             Ok(Ok(_)) => {}
         }
         hasher.update(&buf[..want]);

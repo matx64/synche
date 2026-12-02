@@ -1,12 +1,12 @@
-//! One live session per remote device: claims, simultaneous-dial collapse,
-//! and duplicate-identity handling.
-
 use super::link::Link;
 use super::messages::Close;
+use super::transfer::STREAM_PING;
 use crate::model::DeviceId;
 use std::collections::HashMap;
+use std::io;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex as TokioMutex, Notify};
 use tokio::time::timeout;
 
@@ -133,9 +133,10 @@ impl SessionSet {
             self.replace(key, instance, outbound, link, Close::Duplicate, &existing)
                 .await
         } else {
-            let dead = timeout(self.ping_window, existing.link.closed())
+            let alive = timeout(self.ping_window, probe_pong(&existing.link))
                 .await
-                .is_ok();
+                .is_ok_and(|pong| pong.is_ok());
+            let dead = !alive;
             let still_same = self
                 .live
                 .lock()
@@ -157,7 +158,7 @@ impl SessionSet {
                 .await
             } else {
                 *existing.eject_reason.lock().await = Some(Close::DuplicateIdentity);
-                existing.eject.notify_one();
+                existing.eject.notify_waiters();
                 self.errors
                     .lock()
                     .expect("session errors lock")
@@ -176,39 +177,45 @@ impl SessionSet {
         ejected_with: Close,
         previous: &LiveSession,
     ) -> Claim {
-        {
+        let keeper = {
             let mut live = self.live.lock().expect("session set lock");
-            let displaced = live
+            let still_previous = live
                 .get(key)
-                .is_some_and(|current| !Arc::ptr_eq(&current.link, &previous.link));
-            if displaced {
-                return Claim::Loser(Close::Duplicate);
-            }
-            live.insert(
-                *key,
-                LiveSession {
+                .is_some_and(|current| Arc::ptr_eq(&current.link, &previous.link));
+            if still_previous {
+                let session = LiveSession {
                     instance,
                     outbound,
-                    link,
+                    link: link.clone(),
                     eject: Arc::new(Notify::new()),
                     eject_reason: Arc::new(TokioMutex::new(None)),
-                },
-            );
-        }
-        *previous.eject_reason.lock().await = Some(ejected_with);
-        previous.eject.notify_one();
-        let handle = {
-            let live = self.live.lock().expect("session set lock");
-            let Some(inserted) = live.get(key) else {
-                return Claim::Loser(Close::Duplicate);
-            };
-            ClaimHandle {
-                key: *key,
-                eject: inserted.eject.clone(),
-                eject_reason: inserted.eject_reason.clone(),
-                live: self.live.clone(),
+                };
+                let handle = ClaimHandle {
+                    key: *key,
+                    eject: session.eject.clone(),
+                    eject_reason: session.eject_reason.clone(),
+                    live: self.live.clone(),
+                };
+                live.insert(*key, session);
+                self.errors.lock().expect("session errors lock").remove(key);
+                Some(handle)
+            } else {
+                None
             }
         };
-        Claim::Keeper(handle)
+        *previous.eject_reason.lock().await = Some(ejected_with);
+        previous.eject.notify_waiters();
+        match keeper {
+            Some(handle) => Claim::Keeper(handle),
+            None => Claim::Loser(ejected_with),
+        }
     }
+}
+
+async fn probe_pong(link: &Arc<dyn Link>) -> io::Result<()> {
+    let (mut tx, mut rx) = link.open_bi().await?;
+    tx.write_all(&[STREAM_PING, 0x00]).await?;
+    let mut pong = [0u8; 1];
+    rx.read_exact(&mut pong).await?;
+    Ok(())
 }

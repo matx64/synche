@@ -137,6 +137,35 @@ impl ConfigDoc {
         if self.config.devices.iter().any(|d| d.id == id) {
             return;
         }
+        let mut stale = Vec::new();
+        for (position, entry) in self.config.revoked.iter().enumerate() {
+            if entry.id == id {
+                stale.push(position);
+            }
+        }
+        for position in stale.into_iter().rev() {
+            self.config.revoked.remove(position);
+        }
+        if let Some(list) = self.doc["revoked"].as_array_of_tables_mut() {
+            let mut index = None;
+            for (position, table) in list.iter().enumerate() {
+                if table
+                    .get("id")
+                    .and_then(Item::as_str)
+                    .and_then(device_id_from_text)
+                    .is_some_and(|bytes| bytes == *id.as_bytes())
+                {
+                    index = Some(position);
+                    break;
+                }
+            }
+            if let Some(index) = index {
+                list.remove(index);
+            }
+            if list.is_empty() {
+                self.doc.remove("revoked");
+            }
+        }
         self.doc["device"].or_insert(Item::ArrayOfTables(toml_edit::ArrayOfTables::new()));
         let mut table = Table::new();
         table.insert("id", value(crate::util::paths::device_id_text(id)));

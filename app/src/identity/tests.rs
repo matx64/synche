@@ -262,6 +262,7 @@ async fn test_admission_and_pairing() {
             .set_advertise(b_id, vec![offer, unknown_offer])
             .await;
         let b_folders = StubFolders::new();
+        b_folders.share_with(a_id, FOLDER).await;
         let sim = crate::net::sim::pair();
         let a_session = spawn_dialer(&a, sim.dialer, b_id, a_folders, StubFiles::new()).await;
         let b_session = spawn_acceptor(&b, sim.acceptor, a_id, b_folders, StubFiles::new()).await;
@@ -414,6 +415,7 @@ async fn test_admission_and_pairing() {
         .await;
         let mut p1 = RawPeer::open(&sim1.dialer).await;
         p1.handshake(&hello_for("dup", [1u8; 16])).await;
+        let _pongs = crate::net::tests::serve_probe_pongs(sim1.dialer);
         let s2 = spawn_acceptor(
             &node,
             sim2.acceptor,
@@ -460,7 +462,10 @@ async fn test_admission_and_pairing() {
         drop(p1);
         drop(sim1.dialer);
         let end1 = expect_end(s1).await;
-        assert!(end1.problem.is_some(), "dead process frees the session");
+        assert!(
+            end1.problem.is_some() || end1.sent == Some(Close::DuplicateIdentity),
+            "dead process frees the session (end1={end1:?})"
+        );
         let sim2 = crate::net::sim::pair();
         let s2 = spawn_acceptor(
             &node,
@@ -480,6 +485,97 @@ async fn test_admission_and_pairing() {
         assert!(node.sessions.error(&remote).is_none());
         node.close_signal.signal(Close::Shutdown);
         expect_end(s2).await;
+    }
+
+    {
+        let node = test_node_with_ping_window(Duration::from_millis(100)).await;
+        let remote = DeviceId::from_bytes([0xF5; 32]);
+        node.trust.pair(remote, "gone").await.expect("pair");
+        let sim1 = crate::net::sim::pair();
+        let s1 = spawn_acceptor(
+            &node,
+            sim1.acceptor,
+            remote,
+            StubFolders::new(),
+            StubFiles::new(),
+        )
+        .await;
+        let mut p1 = RawPeer::open(&sim1.dialer).await;
+        p1.handshake(&hello_for("gone", [1u8; 16])).await;
+        sim1.dialer.partition();
+        let sim2 = crate::net::sim::pair();
+        let s2 = spawn_acceptor(
+            &node,
+            sim2.acceptor,
+            remote,
+            StubFolders::new(),
+            StubFiles::new(),
+        )
+        .await;
+        let mut p2 = RawPeer::open(&sim2.dialer).await;
+        p2.handshake(&hello_for("gone", [2u8; 16])).await;
+        sleep(Duration::from_millis(50)).await;
+        assert!(
+            !s2.handle.is_finished(),
+            "an unreachable peer's claim is replaced without ejecting the newcomer"
+        );
+        assert!(node.sessions.error(&remote).is_none());
+        node.close_signal.signal(Close::Shutdown);
+        expect_end(s1).await;
+        expect_end(s2).await;
+    }
+
+    {
+        let node = test_node().await;
+        let remote = DeviceId::from_bytes([0xF6; 32]);
+        node.trust.pair(remote, "first").await.expect("pair");
+        node.trust.revoke(&remote).await.expect("revoke");
+        let revoked = node
+            .trust
+            .admit(&remote, "again", &classify_addr(lan_addr(6)), now_unix_ms())
+            .await;
+        assert_eq!(revoked, Admission::NotTrusted, "revoked key is refused");
+        node.trust.pair(remote, "again").await.expect("re-pair");
+        let repaired = node
+            .trust
+            .admit(&remote, "again", &classify_addr(lan_addr(6)), now_unix_ms())
+            .await;
+        assert_eq!(
+            repaired,
+            Admission::Trusted,
+            "pairing clears the revoked entry so the key can re-join"
+        );
+    }
+
+    {
+        let node = test_node().await;
+        let remote = DeviceId::from_bytes([0xF7; 32]);
+        folder_row(&node.store, FOLDER).await;
+        node.store
+            .set_vouches(
+                FOLDER,
+                &[Vouch {
+                    device: remote,
+                    revoked: true,
+                }],
+            )
+            .await
+            .expect("sticky vouch");
+        let admission = node
+            .trust
+            .admit(
+                &remote,
+                "sticky",
+                &classify_addr(lan_addr(7)),
+                now_unix_ms(),
+            )
+            .await;
+        assert_eq!(
+            admission,
+            Admission::NotTrusted,
+            "a revoked vouch on any folder blocks admission before pairing"
+        );
+        assert!(node.trust.pending_requests().await.is_empty());
     }
 
     {

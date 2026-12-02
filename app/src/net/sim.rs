@@ -1,12 +1,41 @@
 use super::link::{BoxRecv, BoxSend, Link};
 use async_trait::async_trait;
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{Mutex as TokioMutex, mpsc, watch};
+use tokio::sync::{Mutex as TokioMutex, Notify, mpsc, watch};
 
 const CHANNEL_CAP: usize = 256;
+
+#[derive(Clone, Copy, Default)]
+pub struct Sabotage {
+    pub drop_every: Option<u32>,
+    pub delay_ms: Option<u64>,
+    pub kill_after_bytes: Option<u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Dialer,
+    Acceptor,
+}
+
+struct SimWire {
+    dialer_out: StdMutex<Sabotage>,
+    acceptor_out: StdMutex<Sabotage>,
+}
+
+impl SimWire {
+    fn slot(&self, side: Side) -> &StdMutex<Sabotage> {
+        match side {
+            Side::Dialer => &self.dialer_out,
+            Side::Acceptor => &self.acceptor_out,
+        }
+    }
+}
 
 pub struct SimPair {
     pub dialer: SimLink,
@@ -18,18 +47,30 @@ pub fn pair() -> SimPair {
     let (b_accept_tx, b_accept_rx) = mpsc::channel::<(BoxSend, BoxRecv)>(CHANNEL_CAP);
     let (a_closed_tx, a_closed_rx) = watch::channel(false);
     let (b_closed_tx, b_closed_rx) = watch::channel(false);
+    let wire = Arc::new(SimWire {
+        dialer_out: StdMutex::new(Sabotage::default()),
+        acceptor_out: StdMutex::new(Sabotage::default()),
+    });
     let dialer = SimLink {
-        peer_accept: TokioMutex::new(Some(b_accept_tx)),
+        peer_accept: TokioMutex::new(Some(b_accept_tx.clone())),
+        peer_accept_keep: StdMutex::new(Some(b_accept_tx)),
+        partitioned: StdMutex::new(false),
         accept: TokioMutex::new(Some(a_accept_rx)),
         streams: Arc::new(StdMutex::new(Vec::new())),
+        wire: wire.clone(),
+        side: Side::Dialer,
         closed_rx: a_closed_rx,
         closed_tx: a_closed_tx.clone(),
         peer_closed_tx: b_closed_tx.clone(),
     };
     let acceptor = SimLink {
-        peer_accept: TokioMutex::new(Some(a_accept_tx)),
+        peer_accept: TokioMutex::new(Some(a_accept_tx.clone())),
+        peer_accept_keep: StdMutex::new(Some(a_accept_tx)),
+        partitioned: StdMutex::new(false),
         accept: TokioMutex::new(Some(b_accept_rx)),
         streams: Arc::new(StdMutex::new(Vec::new())),
+        wire,
+        side: Side::Acceptor,
         closed_rx: b_closed_rx,
         closed_tx: b_closed_tx,
         peer_closed_tx: a_closed_tx,
@@ -46,6 +87,11 @@ enum Chunk {
 struct ChanTx {
     tx: mpsc::Sender<Chunk>,
     finished: bool,
+    drained: Arc<Notify>,
+    sabotage: Sabotage,
+    writes: u32,
+    sent_bytes: Arc<AtomicU64>,
+    killed: bool,
 }
 
 impl Drop for ChanTx {
@@ -56,6 +102,12 @@ impl Drop for ChanTx {
     }
 }
 
+impl ChanTx {
+    fn reset_error() -> io::Error {
+        io::Error::new(io::ErrorKind::ConnectionReset, "stream was reset")
+    }
+}
+
 impl AsyncWrite for ChanTx {
     fn poll_write(
         self: std::pin::Pin<&mut Self>,
@@ -63,16 +115,44 @@ impl AsyncWrite for ChanTx {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let me = self.get_mut();
+        if me.killed {
+            return Poll::Ready(Err(ChanTx::reset_error()));
+        }
+        if let Some(after) = me.sabotage.kill_after_bytes {
+            let sent = me.sent_bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
+            if sent + buf.len() as u64 > after {
+                me.killed = true;
+                let _ = me.tx.try_send(Chunk::Reset);
+                return Poll::Ready(Err(ChanTx::reset_error()));
+            }
+        }
+        if let Some(every) = me.sabotage.drop_every {
+            me.writes += 1;
+            if me.writes.is_multiple_of(every) {
+                return Poll::Ready(Ok(buf.len()));
+            }
+        }
+        if let Some(ms) = me.sabotage.delay_ms {
+            let tx = me.tx.clone();
+            let data = Chunk::Data(buf.to_vec());
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                let _ = tx.try_send(data);
+            });
+            return Poll::Ready(Ok(buf.len()));
+        }
         match me.tx.try_send(Chunk::Data(buf.to_vec())) {
             Ok(()) => Poll::Ready(Ok(buf.len())),
             Err(mpsc::error::TrySendError::Full(_)) => {
-                cx.waker().wake_by_ref();
+                if me.tx.capacity() > 0 {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                let mut notified = std::pin::pin!(me.drained.notified());
+                let _ = notified.as_mut().poll(cx);
                 Poll::Pending
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::ConnectionReset,
-                "peer is gone",
-            ))),
+            Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(ChanTx::reset_error())),
         }
     }
 
@@ -94,6 +174,7 @@ struct ChanRx {
     rx: mpsc::Receiver<Chunk>,
     buf: Vec<u8>,
     eof: bool,
+    drained: Arc<Notify>,
 }
 
 impl ChanRx {
@@ -123,15 +204,21 @@ impl AsyncRead for ChanRx {
                 let take = data.len().min(out.remaining());
                 out.put_slice(&data[..take]);
                 me.buf.extend_from_slice(&data[take..]);
+                me.drained.notify_waiters();
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Some(Chunk::Eof)) => {
                 me.eof = true;
+                me.drained.notify_waiters();
                 Poll::Ready(Ok(()))
             }
-            Poll::Ready(Some(Chunk::Reset)) => Poll::Ready(Err(ChanRx::connection_reset())),
+            Poll::Ready(Some(Chunk::Reset)) => {
+                me.drained.notify_waiters();
+                Poll::Ready(Err(ChanRx::connection_reset()))
+            }
             Poll::Ready(None) => {
                 me.eof = true;
+                me.drained.notify_waiters();
                 Poll::Ready(Ok(()))
             }
             Poll::Pending => Poll::Pending,
@@ -141,14 +228,47 @@ impl AsyncRead for ChanRx {
 
 pub struct SimLink {
     peer_accept: TokioMutex<Option<mpsc::Sender<(BoxSend, BoxRecv)>>>,
+    peer_accept_keep: StdMutex<Option<mpsc::Sender<(BoxSend, BoxRecv)>>>,
+    partitioned: StdMutex<bool>,
     accept: TokioMutex<Option<mpsc::Receiver<(BoxSend, BoxRecv)>>>,
     streams: Arc<StdMutex<Vec<mpsc::Sender<Chunk>>>>,
+    wire: Arc<SimWire>,
+    side: Side,
     closed_rx: watch::Receiver<bool>,
     closed_tx: watch::Sender<bool>,
     peer_closed_tx: watch::Sender<bool>,
 }
 
 impl SimLink {
+    pub fn set_outbound(&self, sabotage: Sabotage) {
+        *self.wire.slot(self.side).lock().expect("sim wire lock") = sabotage;
+    }
+
+    pub fn partition(&self) {
+        if let Ok(mut peer) = self.peer_accept.try_lock() {
+            peer.take();
+        }
+        *self.partitioned.lock().expect("sim partition lock") = true;
+    }
+
+    pub fn heal(&self) {
+        let mut partitioned = self.partitioned.lock().expect("sim partition lock");
+        if !*partitioned {
+            return;
+        }
+        if let Ok(mut peer) = self.peer_accept.try_lock()
+            && peer.is_none()
+            && let Some(restored) = self
+                .peer_accept_keep
+                .lock()
+                .expect("sim partition lock")
+                .clone()
+        {
+            *peer = Some(restored);
+        }
+        *partitioned = false;
+    }
+
     fn open(&self) -> io::Result<(BoxSend, BoxRecv)> {
         let (a_to_b_tx, a_to_b_rx) = mpsc::channel::<Chunk>(CHANNEL_CAP);
         let (b_to_a_tx, b_to_a_rx) = mpsc::channel::<Chunk>(CHANNEL_CAP);
@@ -156,24 +276,44 @@ impl SimLink {
             .lock()
             .expect("sim streams lock")
             .extend([a_to_b_tx.clone(), b_to_a_tx.clone()]);
+        let local_drained = Arc::new(Notify::new());
+        let remote_drained = Arc::new(Notify::new());
+        let local_sabotage = *self.wire.slot(self.side).lock().expect("sim wire lock");
+        let peer_side = match self.side {
+            Side::Dialer => Side::Acceptor,
+            Side::Acceptor => Side::Dialer,
+        };
+        let peer_sabotage = *self.wire.slot(peer_side).lock().expect("sim wire lock");
         let local_tx = ChanTx {
             tx: a_to_b_tx,
             finished: false,
+            drained: local_drained.clone(),
+            sabotage: local_sabotage,
+            writes: 0,
+            sent_bytes: Arc::new(AtomicU64::new(0)),
+            killed: false,
         };
         let local_rx = ChanRx {
             rx: b_to_a_rx,
             buf: Vec::new(),
             eof: false,
+            drained: remote_drained.clone(),
         };
         let remote_pair: (BoxSend, BoxRecv) = (
             Box::new(ChanTx {
                 tx: b_to_a_tx,
                 finished: false,
+                drained: remote_drained,
+                sabotage: peer_sabotage,
+                writes: 0,
+                sent_bytes: Arc::new(AtomicU64::new(0)),
+                killed: false,
             }),
             Box::new(ChanRx {
                 rx: a_to_b_rx,
                 buf: Vec::new(),
                 eof: false,
+                drained: local_drained,
             }),
         );
         let mut peer = self
@@ -197,6 +337,9 @@ impl SimLink {
     pub fn close(&self) {
         if let Ok(mut peer) = self.peer_accept.try_lock() {
             peer.take();
+        }
+        if let Ok(mut keep) = self.peer_accept_keep.lock() {
+            keep.take();
         }
         if let Ok(mut streams) = self.streams.lock() {
             for sender in streams.drain(..) {

@@ -295,7 +295,7 @@ fn take_digits(s: &str, max: usize) -> Option<(&str, &str)> {
     Some((digits, tail))
 }
 
-pub fn short_id(bytes: &[u8]) -> String {
+fn base32_encode(bytes: &[u8], cap: Option<usize>) -> String {
     let mut out = String::new();
     let mut bits = 0u32;
     let mut acc = 0u32;
@@ -306,31 +306,24 @@ pub fn short_id(bytes: &[u8]) -> String {
             bits -= 5;
             let index = ((acc >> bits) & 0x1f) as usize;
             out.push(SHORT_ID_ALPHABET[index] as char);
-            if out.len() == SHORT_ID_LEN {
+            if Some(out.len()) == cap {
                 return out;
             }
-        }
-    }
-    out
-}
-
-pub fn device_id_text(id: DeviceId) -> String {
-    let mut out = String::with_capacity(52);
-    let mut bits = 0u32;
-    let mut acc = 0u32;
-    for &byte in id.as_bytes() {
-        acc = (acc << 8) | byte as u32;
-        bits += 8;
-        while bits >= 5 {
-            bits -= 5;
-            let index = ((acc >> bits) & 0x1f) as usize;
-            out.push(SHORT_ID_ALPHABET[index] as char);
         }
     }
     if bits > 0 {
         let index = ((acc << (5 - bits)) & 0x1f) as usize;
         out.push(SHORT_ID_ALPHABET[index] as char);
     }
+    out
+}
+
+pub fn short_id(bytes: &[u8]) -> String {
+    base32_encode(bytes, Some(SHORT_ID_LEN))
+}
+
+pub fn device_id_text(id: DeviceId) -> String {
+    let out = base32_encode(id.as_bytes(), None);
     debug_assert_eq!(out.len(), 52);
     out
 }

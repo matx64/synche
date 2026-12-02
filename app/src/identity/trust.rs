@@ -143,12 +143,17 @@ impl PairingRequests {
             name: name.to_string(),
             at_ms: now_ms,
         });
+        let rate_window = REQUEST_RATE_WINDOW.as_millis() as i64;
+        last.retain(|_, at| now_ms - *at < rate_window);
         last.insert(key, now_ms);
         RecordOutcome::Recorded
     }
 
     pub async fn take(&self, key: &DeviceId) -> Option<PendingRequest> {
         let mut entries = self.entries.lock().await;
+        let ttl_ms = REQUEST_TTL.as_millis() as i64;
+        let now_ms = crate::identity::now_unix_ms();
+        entries.retain(|entry| now_ms - entry.at_ms < ttl_ms);
         let index = entries.iter().position(|entry| entry.key == *key)?;
         Some(entries.remove(index))
     }
@@ -302,13 +307,16 @@ impl TrustStore {
         if self.is_trusted(key) {
             return Admission::Trusted;
         }
+        if matches!(self.store.any_revoked_vouch(key).await, Ok(true)) {
+            return Admission::NotTrusted;
+        }
         if self.auto_approve.load(Ordering::Relaxed)
             && let Some(addr) = path.addr()
             && let (Some(local), Some(remote)) =
                 (self.whois.local_node().await, self.whois.whois(addr).await)
             && auto_approve_ok(&local, &remote, path)
+            && self.pair_auto(*key, name).await.is_ok()
         {
-            let _ = self.pair_auto(*key, name).await;
             return Admission::Trusted;
         }
         match self.pairing.note(*key, name, now_ms).await {
@@ -382,7 +390,7 @@ impl TrustStore {
         if self.store.folder_max_seq(folder).await?.is_none() {
             return Ok(());
         }
-        if !sender_vouches_accepted(self, folder, sender).await {
+        if !sender_vouches_accepted(self, sender).await {
             return Ok(());
         }
         let current = self.store.vouches_for(folder).await?;
@@ -431,11 +439,7 @@ impl TrustStore {
     }
 }
 
-async fn sender_vouches_accepted(
-    trust: &Arc<TrustStore>,
-    _folder: FolderId,
-    sender: &DeviceId,
-) -> bool {
+async fn sender_vouches_accepted(trust: &Arc<TrustStore>, sender: &DeviceId) -> bool {
     trust.is_trusted(sender)
 }
 

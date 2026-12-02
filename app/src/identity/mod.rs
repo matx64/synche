@@ -4,7 +4,7 @@ use crate::store;
 use ed25519_dalek::{Signer as _, SigningKey};
 use getrandom::fill as fill_random;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -84,6 +84,7 @@ impl DeviceKey {
 
     async fn write_new(&self, path: &PathBuf) -> Result<(), KeyError> {
         let tmp = PathBuf::from(format!("{}{KEY_TEMP_SUFFIX}", path.display()));
+        let _ = fs::remove_file(&tmp).await;
         #[cfg(unix)]
         let mut file = {
             fs::OpenOptions::new()
@@ -162,6 +163,7 @@ pub async fn load_or_create_api_token(data_dir: &Path) -> Result<[u8; TOKEN_LEN]
 
 async fn write_token(path: &PathBuf, token: &[u8]) -> Result<(), KeyError> {
     let tmp = PathBuf::from(format!("{}{KEY_TEMP_SUFFIX}", path.display()));
+    let _ = fs::remove_file(&tmp).await;
     #[cfg(unix)]
     let mut file = {
         fs::OpenOptions::new()
@@ -194,17 +196,16 @@ pub fn select_vouches(
     referenced: &BTreeSet<crate::model::DeviceId>,
     candidates: &[Vouch],
 ) -> Vec<Vouch> {
-    let mut by_device: BTreeSet<crate::model::DeviceId> = BTreeSet::new();
-    let mut kept: Vec<Vouch> = Vec::new();
+    let mut by_device: BTreeMap<crate::model::DeviceId, bool> = BTreeMap::new();
     for vouch in candidates {
-        if by_device.insert(vouch.device) {
-            kept.push(*vouch);
-        }
+        let revoked = by_device.entry(vouch.device).or_insert(false);
+        *revoked |= vouch.revoked;
     }
     let mut referenced_group: Vec<Vouch> = Vec::new();
     let mut rest: Vec<Vouch> = Vec::new();
-    for vouch in kept {
-        if referenced.contains(&vouch.device) {
+    for (device, revoked) in by_device {
+        let vouch = Vouch { device, revoked };
+        if referenced.contains(&device) {
             referenced_group.push(vouch);
         } else {
             rest.push(vouch);
@@ -256,6 +257,5 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-#[cfg(test)]
 #[cfg(test)]
 mod tests;

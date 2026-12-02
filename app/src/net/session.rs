@@ -10,7 +10,7 @@ pub use super::registry::{Claim, ClaimHandle, DUPLICATED_IDENTITY_ERROR, Session
 pub use super::session_types::{CloseSignal, Violations};
 use super::transfer::{DepsForStreams, dispatch_stream};
 pub use super::transfer::{
-    FileServer, MAX_INBOUND_TRANSFERS, PullError, STREAM_FILE, STREAM_GIT, pull,
+    FileServer, MAX_INBOUND_TRANSFERS, PullError, STREAM_FILE, STREAM_GIT, STREAM_PING, pull,
 };
 use crate::identity::{Admission, ConnPath, TrustStore, fresh_instance, now_unix_ms};
 use crate::model::{DeviceId, FolderId};
@@ -19,12 +19,11 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Semaphore;
+use tokio::sync::{Mutex as TokioMutex, Semaphore, mpsc};
 use tokio::time::timeout;
 
 pub const HELLO_DEADLINE: Duration = Duration::from_secs(10);
-pub const VIOLATION_WINDOW: Duration = Duration::from_secs(60);
-pub const MAX_VIOLATIONS: usize = 3;
+pub const OUTBOUND_CHANNEL: usize = 4;
 
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -61,6 +60,7 @@ pub struct SessionRuntime {
     pub remote: DeviceId,
     pub violations: Violations,
     pub permits: Arc<Semaphore>,
+    pub close_signal: CloseSignal,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -74,28 +74,71 @@ pub struct SessionEnd {
 pub trait FolderExchange: Send + Sync {
     async fn advertise(&self, peer: &DeviceId) -> Vec<FolderState>;
     fn shared(&self, peer: &DeviceId, folder: FolderId) -> bool;
+    fn watch(
+        &self,
+        peer: &DeviceId,
+        folder: FolderId,
+    ) -> Option<tokio::sync::watch::Receiver<FolderState>>;
     async fn outbound(
         &self,
         peer: &DeviceId,
         peer_entry: &FolderState,
         incremental: bool,
-    ) -> Vec<IndexBatch>;
+    ) -> mpsc::Receiver<IndexBatch>;
     async fn forward_batch(&self, peer: &DeviceId, batch: IndexBatch);
 }
 
+#[derive(Default)]
 struct Control {
-    tx: BoxSend,
-    rx: BoxRecv,
+    tx: Option<Arc<TokioMutex<BoxSend>>>,
+    rx: Option<BoxRecv>,
+}
+
+async fn send_frame<T: serde::Serialize>(
+    tx: &Arc<TokioMutex<BoxSend>>,
+    tag: u8,
+    msg: &T,
+) -> Result<(), CodecError> {
+    let payload = codec::encode(tag, msg)?;
+    let mut guard = tx.lock().await;
+    let mut framed: &mut BoxSend = &mut guard;
+    codec::write_frame(&mut framed, tag, &payload).await
 }
 
 impl Control {
+    fn new(tx: BoxSend, rx: BoxRecv) -> Self {
+        Self {
+            tx: Some(Arc::new(TokioMutex::new(tx))),
+            rx: Some(rx),
+        }
+    }
+
+    fn tx_arc(&self) -> Arc<TokioMutex<BoxSend>> {
+        self.tx
+            .as_ref()
+            .expect("control send side is present")
+            .clone()
+    }
+
+    fn tx_arc_ref(&self) -> &Arc<TokioMutex<BoxSend>> {
+        self.tx.as_ref().expect("control send side is present")
+    }
+
+    fn take_rx(&mut self) -> Option<BoxRecv> {
+        self.rx.take()
+    }
+
     async fn send<T: serde::Serialize>(&mut self, tag: u8, msg: &T) -> Result<(), CodecError> {
-        let payload = codec::encode(tag, msg)?;
-        codec::write_frame(&mut self.tx, tag, &payload).await
+        let tx = self.tx_arc();
+        send_frame(&tx, tag, msg).await
     }
 
     async fn recv(&mut self) -> Result<ControlMsg, CodecError> {
-        let (tag, payload) = codec::read_frame(&mut self.rx).await?;
+        let rx = self
+            .rx
+            .as_mut()
+            .expect("control receive side is still owned");
+        let (tag, payload) = codec::read_frame(rx).await?;
         ControlMsg::decode(tag, &payload)
     }
 }
@@ -107,8 +150,6 @@ struct ExchangeState {
 
 const CLOSE_DRAIN: Duration = Duration::from_secs(1);
 
-/// A failed outbound write usually means the peer answered with `Close` and
-/// hung up; read their close instead of reporting a write problem.
 async fn note_peer_close(control: &mut Control, end: &mut SessionEnd) {
     if let Ok(Ok(ControlMsg::Close(close))) = timeout(CLOSE_DRAIN, control.recv()).await {
         end.received = Some(close);
@@ -131,14 +172,24 @@ pub async fn run(
             return end;
         }
     };
-    let claim = match handshake(&mut control, &link, &remote, outbound, &deps).await {
-        Ok(claim) => claim,
-        Err(failed) => {
+    let admission = timeout(
+        HELLO_DEADLINE,
+        handshake(&mut control, &link, &remote, outbound, &deps),
+    )
+    .await;
+    let (claim, peer_claim) = match admission {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(failed)) => {
             link.close();
             return failed;
         }
+        Err(_) => {
+            end.problem = Some("hello deadline passed".to_string());
+            link.close();
+            return end;
+        }
     };
-    end = exchange(&mut control, &link, &remote, &deps, claim).await;
+    end = exchange(&mut control, &link, &remote, &deps, claim, peer_claim).await;
     link.close();
     end
 }
@@ -150,11 +201,13 @@ async fn open_control(link: &dyn Link, outbound: bool) -> Result<Control, String
         timeout(HELLO_DEADLINE, link.accept_bi()).await
     };
     match opened {
-        Ok(Ok((tx, rx))) => Ok(Control { tx, rx }),
+        Ok(Ok((tx, rx))) => Ok(Control::new(tx, rx)),
         Ok(Err(e)) => Err(format!("control stream failed: {e}")),
         Err(_) => Err("peer never opened the control stream".to_string()),
     }
 }
+
+type Handshake = (ClaimHandle, Option<(u64, u64)>);
 
 async fn handshake(
     control: &mut Control,
@@ -162,7 +215,7 @@ async fn handshake(
     remote: &DeviceId,
     outbound: bool,
     deps: &SessionDeps,
-) -> Result<ClaimHandle, SessionEnd> {
+) -> Result<Handshake, SessionEnd> {
     let mut failed = SessionEnd::default();
     let hello = Hello {
         protocol: PROTOCOL_VERSION,
@@ -172,42 +225,29 @@ async fn handshake(
         instance: deps.config.instance,
         replicas_have: deps.store.replicas_have(remote).await.unwrap_or(None),
     };
-    match timeout(HELLO_DEADLINE, control.send(TAG_HELLO, &hello)).await {
-        Err(_) => {
-            failed.problem = Some("hello deadline passed while sending".to_string());
-            return Err(failed);
+    control
+        .send(TAG_HELLO, &hello)
+        .await
+        .map_err(|e| failed_with(&mut failed, e.to_string()))?;
+    let peer_hello = match control.recv().await {
+        Ok(ControlMsg::Hello(hello)) => hello,
+        Ok(_) => {
+            return Err(failed_with(
+                &mut failed,
+                "first control frame is not Hello".to_string(),
+            ));
         }
-        Ok(Err(e)) => {
-            failed.problem = Some(e.to_string());
-            return Err(failed);
-        }
-        Ok(Ok(())) => {}
-    }
-    let received = match timeout(HELLO_DEADLINE, control.recv()).await {
-        Err(_) => {
-            failed.problem = Some("hello deadline passed".to_string());
-            return Err(failed);
-        }
-        Ok(Err(e)) => {
-            failed.problem = Some(format!("bad control frame: {e}"));
-            return Err(failed);
-        }
-        Ok(Ok(msg)) => msg,
-    };
-    let peer_hello = match received {
-        ControlMsg::Hello(hello) => hello,
-        _ => {
-            failed.problem = Some("first control frame is not Hello".to_string());
-            return Err(failed);
-        }
+        Err(e) => return Err(failed_with(&mut failed, format!("bad control frame: {e}"))),
     };
     if peer_hello.protocol != PROTOCOL_VERSION {
         failed.sent = send_close(control, Close::ProtocolError).await;
-        failed.problem = Some(format!(
-            "peer speaks protocol {} but this build speaks {PROTOCOL_VERSION}",
-            peer_hello.protocol
+        return Err(failed_with(
+            &mut failed,
+            format!(
+                "peer speaks protocol {} but this build speaks {PROTOCOL_VERSION}",
+                peer_hello.protocol
+            ),
         ));
-        return Err(failed);
     }
     match deps
         .trust
@@ -241,13 +281,18 @@ async fn handshake(
             if peer_hello.capabilities & CAP_GIT != 0 {
                 tracing::debug!("peer {remote} advertises the git capability");
             }
-            Ok(handle)
+            Ok((handle, peer_hello.replicas_have))
         }
         Claim::Loser(close) => {
             failed.sent = send_close(control, close).await;
             Err(failed)
         }
     }
+}
+
+fn failed_with(failed: &mut SessionEnd, problem: String) -> SessionEnd {
+    failed.problem = Some(problem);
+    std::mem::take(failed)
 }
 
 async fn send_close(control: &mut Control, close: Close) -> Option<Close> {
@@ -263,9 +308,10 @@ async fn exchange(
     remote: &DeviceId,
     deps: &SessionDeps,
     claim: ClaimHandle,
+    peer_claim: Option<(u64, u64)>,
 ) -> SessionEnd {
     let mut end = SessionEnd::default();
-    if let Err(e) = send_records(control, deps, remote, None).await {
+    if let Err(e) = send_records(control, deps, remote, peer_claim).await {
         note_peer_close(control, &mut end).await;
         if end.received.is_none() {
             end.problem = Some(e);
@@ -325,10 +371,11 @@ async fn exchange(
         remote: *remote,
         violations: Violations::default(),
         permits: Arc::new(Semaphore::new(MAX_INBOUND_TRANSFERS)),
+        close_signal: CloseSignal::default(),
     };
     apply_folder_entries(
-        control,
         deps,
+        control.tx_arc_ref(),
         remote,
         &mut state,
         Folders {
@@ -336,20 +383,13 @@ async fn exchange(
             more: false,
             partial: false,
         },
-        &mut end,
     )
     .await;
-    if end.problem.is_some() {
-        note_peer_close(control, &mut end).await;
-        if end.received.is_none() {
-            return end;
-        }
-    }
-    steady_loop(control, link, deps, &rt, claim, state).await
+    steady_loop(std::mem::take(control), link, deps, &rt, claim, state).await
 }
 
 async fn steady_loop(
-    control: &mut Control,
+    mut control: Control,
     link: &Arc<dyn Link>,
     deps: &SessionDeps,
     rt: &SessionRuntime,
@@ -358,33 +398,64 @@ async fn steady_loop(
 ) -> SessionEnd {
     let mut end = SessionEnd::default();
     let remote = rt.remote;
+    let (frame_tx, mut frame_rx) = mpsc::channel::<Result<ControlMsg, CodecError>>(16);
+    let Some(rx) = control.take_rx() else {
+        end.problem = Some("control receive side already taken".to_string());
+        return end;
+    };
+    tokio::spawn(async move {
+        let mut rx = rx;
+        loop {
+            let frame = match codec::read_frame(&mut rx).await {
+                Ok((tag, payload)) => match ControlMsg::decode(tag, &payload) {
+                    Ok(msg) => msg,
+                    Err(e) => {
+                        let _ = frame_tx.send(Err(e)).await;
+                        return;
+                    }
+                },
+                Err(e) => {
+                    let _ = frame_tx.send(Err(e)).await;
+                    return;
+                }
+            };
+            if frame_tx.send(Ok(frame)).await.is_err() {
+                return;
+            }
+        }
+    });
     loop {
         tokio::select! {
-            msg = control.recv() => {
-                let msg = match msg {
-                    Ok(msg) => msg,
-                    Err(CodecError::UnexpectedEof) => {
+            frame = frame_rx.recv() => {
+                let msg = match frame {
+                    Some(Ok(msg)) => msg,
+                    Some(Err(CodecError::UnexpectedEof)) => {
                         end.problem = Some("peer closed the control stream".to_string());
                         break;
                     }
-                    Err(e) => {
+                    Some(Err(e)) => {
                         end.problem = Some(format!("bad control frame: {e}"));
+                        break;
+                    }
+                    None => {
+                        end.problem = Some("control reader ended".to_string());
                         break;
                     }
                 };
                 match msg {
                     ControlMsg::Replicas(frame) => ingest_records(deps, &remote, &frame).await,
                     ControlMsg::Folders(frame) => {
-                        apply_folder_entries(control, deps, &remote, &mut state, frame, &mut end).await;
-                        if end.problem.is_some() {
-                            break;
-                        }
+                        apply_folder_entries(deps, control.tx_arc_ref(), &remote, &mut state, frame).await;
                     }
                     ControlMsg::Index(batch) | ControlMsg::IndexUpdate(batch) => {
-                        if deps.folders.shared(&remote, batch.folder_id) {
+                        let peer_declared = state
+                            .peer_folders
+                            .get(&batch.folder_id)
+                            .is_some_and(|entry| entry.shared);
+                        if deps.folders.shared(&remote, batch.folder_id) && peer_declared {
                             deps.folders.forward_batch(&remote, batch).await;
                         } else if rt.violations.record("batch for an unshared folder").await {
-                            end.sent = send_close(control, Close::ProtocolError).await;
+                            end.sent = send_close(&mut control, Close::ProtocolError).await;
                             break;
                         }
                     }
@@ -404,7 +475,7 @@ async fn steady_loop(
                         let stream_deps = DepsForStreams {
                             folders: deps.folders.clone(),
                             files: deps.files.clone(),
-                            close_signal: deps.close_signal.clone(),
+                            close_signal: rt.close_signal.clone(),
                         };
                         tokio::spawn(dispatch_stream(
                             stream_deps,
@@ -421,12 +492,16 @@ async fn steady_loop(
                     }
                 }
             }
+            close = rt.close_signal.wait() => {
+                end.sent = send_close(&mut control, close).await;
+                break;
+            }
             close = deps.close_signal.wait() => {
-                end.sent = send_close(control, close).await;
+                end.sent = send_close(&mut control, close).await;
                 break;
             }
             eject = claim.ejected() => {
-                end.sent = send_close(control, eject).await;
+                end.sent = send_close(&mut control, eject).await;
                 break;
             }
         }
@@ -435,73 +510,101 @@ async fn steady_loop(
 }
 
 async fn apply_folder_entries(
-    control: &mut Control,
     deps: &SessionDeps,
+    tx: &Arc<TokioMutex<BoxSend>>,
     remote: &DeviceId,
     state: &mut ExchangeState,
     frame: Folders,
-    end: &mut SessionEnd,
 ) {
     for entry in frame.folders {
-        let _ = deps
-            .trust
-            .store_vouches(entry.folder_id, remote, &entry.vouches)
-            .await;
+        let peer_declared = entry.shared && !entry.paused;
+        if peer_declared && deps.folders.shared(remote, entry.folder_id) {
+            let _ = deps
+                .trust
+                .store_vouches(entry.folder_id, remote, &entry.vouches)
+                .await;
+        }
         let restart = entry.restart;
         let first_seen = !state.peer_folders.contains_key(&entry.folder_id);
         state.peer_folders.insert(entry.folder_id, entry.clone());
-        if (restart || first_seen)
-            && deps.folders.shared(remote, entry.folder_id)
-            && entry.shared
-            && !entry.paused
-            && let Err(e) = run_sender(control, deps, remote, &state.ours, &entry).await
-        {
-            end.problem = Some(e);
-            return;
+        if restart || first_seen {
+            let Some(our) = state.ours.get(&entry.folder_id) else {
+                continue;
+            };
+            if our.shared && !our.paused {
+                spawn_sender(deps, tx.clone(), *remote, our.clone(), entry.clone());
+            }
         }
     }
 }
 
-async fn run_sender(
-    control: &mut Control,
+fn spawn_sender(
     deps: &SessionDeps,
-    remote: &DeviceId,
-    ours: &HashMap<FolderId, FolderState>,
-    peer_entry: &FolderState,
-) -> Result<(), String> {
-    if !peer_entry.shared || peer_entry.paused {
-        return Ok(());
-    }
-    let Some(our) = ours.get(&peer_entry.folder_id) else {
-        return Ok(());
+    tx: Arc<TokioMutex<BoxSend>>,
+    remote: DeviceId,
+    our: FolderState,
+    peer_entry: FolderState,
+) {
+    let sender_deps = SenderDeps {
+        store: deps.store.clone(),
+        folders: deps.folders.clone(),
     };
-    send_records(control, deps, remote, None).await?;
-    let incremental = peer_entry
+    tokio::spawn(run_sender(sender_deps, tx, remote, our, peer_entry));
+}
+
+struct SenderDeps {
+    store: Arc<Store>,
+    folders: Arc<dyn FolderExchange>,
+}
+
+async fn run_sender(
+    deps: SenderDeps,
+    tx: Arc<TokioMutex<BoxSend>>,
+    remote: DeviceId,
+    our: FolderState,
+    peer_entry: FolderState,
+) {
+    let folder = peer_entry.folder_id;
+    let mut incremental = peer_entry
         .progress
         .is_some_and(|(index_id, _)| index_id == our.index_id);
-    let batches = deps.folders.outbound(remote, peer_entry, incremental).await;
-    for mut batch in batches {
+    if let Some((peer_index_id, peer_max_seq)) = peer_entry.progress
+        && peer_index_id == our.index_id
+        && let Ok(Some((sent_index_id, sent_max_seq))) =
+            deps.store.index_sent(folder, &remote).await
+        && sent_index_id == our.index_id
+        && peer_max_seq > sent_max_seq
+    {
+        if let Err(e) = deps.store.rotate_index_id(folder).await {
+            tracing::warn!("failed to rotate index_id for folder {folder}: {e}");
+            return;
+        }
+        incremental = false;
+    }
+    let mut batches = deps
+        .folders
+        .outbound(&remote, &peer_entry, incremental)
+        .await;
+    while let Some(mut batch) = batches.recv().await {
         batch.epoch = peer_entry.epoch;
         let tag = if incremental {
             TAG_INDEX_UPDATE
         } else {
             TAG_INDEX
         };
-        if let Err(e) = control.send(tag, &batch).await {
-            return Err(e.to_string());
-        }
         if let Err(e) = deps
             .store
-            .mark_index_sent(peer_entry.folder_id, remote, batch.index_id, batch.last_seq)
+            .mark_index_sent(folder, &remote, batch.index_id, batch.last_seq)
             .await
         {
-            tracing::warn!(
-                "failed to record index_sent for folder {}: {e}",
-                peer_entry.folder_id
-            );
+            tracing::warn!("failed to record index_sent for folder {folder}: {e}");
+            return;
+        }
+        if let Err(e) = send_frame(&tx, tag, &batch).await {
+            tracing::warn!("sending index for folder {folder} failed: {e}");
+            return;
         }
     }
-    Ok(())
 }
 
 async fn send_records(
@@ -511,13 +614,16 @@ async fn send_records(
     peer_claim: Option<(u64, u64)>,
 ) -> Result<(), String> {
     let current_id = deps.store.records_id();
-    if let Some((records_id, rseq)) = peer_claim
-        && records_id == current_id
-        && let Ok(Some((sent_id, sent_rseq))) = deps.store.records_sent(remote).await
-        && sent_id == current_id
-        && rseq > sent_rseq
-        && let Err(e) = deps.store.rotate_records_id().await
-    {
+    let stale_claim = match peer_claim {
+        Some((records_id, rseq)) if records_id == current_id => {
+            matches!(
+                deps.store.records_sent(remote).await,
+                Ok(Some((sent_id, sent_rseq))) if sent_id == current_id && rseq > sent_rseq
+            )
+        }
+        _ => false,
+    };
+    if stale_claim && let Err(e) = deps.store.rotate_records_id().await {
         return Err(format!("records_id rotation failed: {e}"));
     }
     let current_id = deps.store.records_id();
@@ -540,16 +646,17 @@ async fn send_records(
             records: chunk.iter().map(|(record, _)| *record).collect(),
             last_rseq,
         };
-        if let Err(e) = control.send(TAG_REPLICAS, &frame).await {
-            return Err(e.to_string());
-        }
         if let Err(e) = deps
             .store
             .mark_records_sent(remote, current_id, last_rseq)
             .await
         {
-            tracing::warn!("failed to record records_sent for {remote}: {e}");
+            return Err(format!("failed to record records_sent for {remote}: {e}"));
         }
+        control
+            .send(TAG_REPLICAS, &frame)
+            .await
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -580,9 +687,10 @@ async fn send_folder_frames(
         partial: false,
     });
     for frame in frames {
-        if let Err(e) = control.send(TAG_FOLDERS, &frame).await {
-            return Err(e.to_string());
-        }
+        control
+            .send(TAG_FOLDERS, &frame)
+            .await
+            .map_err(|e| e.to_string())?;
     }
     Ok(())
 }

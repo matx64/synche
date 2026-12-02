@@ -50,7 +50,14 @@ Single Cargo workspace (root `Cargo.toml`) with one member crate at `app/`. The 
 
 **sqlx**: the whole crate is on sqlx 0.9 (both targets share one libsqlite3-sys). New deps beyond the 0.0.x set: `blake3`, `postcard`, `toml_edit`, `unicode-normalization`, `ed25519-dalek`, `thiserror`, `getrandom`.
 
-The v1 test areas and their budgets: `app/src/model` 2, `app/src/util` 1, `app/src/store` 1, `app/src/config` 1 (doc tables T3, T4, T8, T8b). The budgets for the remaining v1 areas land as those modules do.
+The v1 test areas and their budgets: `app/src/model` 2, `app/src/util` 1, `app/src/store` 1, `app/src/config` 1, `app/src/net` 2, `app/src/identity` 1 (doc tables T1–T4, T8, T8b). The budgets for the remaining v1 areas land as those modules do.
+
+### Core v1 identity and wire protocol (milestone 2b, lib target only)
+
+- `app/src/identity/` — device key (ed25519, 0600 file via temp + rename), API token, `TrustStore` (devices/revoked in `config.toml` via `toml_edit`, Tailscale auto-approve gates: direct tailnet path + same user + untagged), pairing requests (10-min TTL, 60s rate limit, 16-entry cap, pruned in place), folder vouches (deterministic referenced-first selection, OR-merge of revoked flags, stored only when the folder row exists and the sender is trusted), `TailscaleWhois` port (`NoWhois` stub until 2c). `TrustStore::store_vouches` is the only vouch write path; `admit` refuses keys whose [[revoked]] entry or any revoked vouch matches, and pairing removes the key from [[revoked]] so a revoked device can re-join.
+- `app/src/net/` — iroh endpoint wrapper (ALPN `synche/1`, transport port 42882, keepalive 10s/idle 30s), postcard codec with per-type and per-field caps enforced before allocation, §6.3 control messages (Hello/Replicas/Folders/Index/IndexUpdate/Close) with running validation, and the session layer: `session.rs` (handshake with a single 10s admission deadline, dedicated control reader task so accepted streams never desync the control stream, per-session violation counter), `transfer.rs` (`FileServer` seam, STREAM_FILE/STREAM_GIT/STREAM_PING, `pull` with size/hash/extra-byte checks), `registry.rs` (`SessionSet` claims: same-instance collapse, direction tiebreak per §4.6, dead-peer detection by a STREAM_PING liveness probe on the held link — a crashed peer is replaced, a live duplicate is ejected), `sim.rs` (in-memory `Link` with partition/heal and outbound sabotage for tests).
+- Seams for later milestones: `FolderExchange` (advertise/shared/watch/outbound as a bounded batch channel/forward_batch) and `FileServer` are implemented by the folder actor in 2d/2e; `Link` is the transport port with `IrohLink` (real) and `SimLink` (tests). Session senders run in their own tasks and commit `index_sent`/`records_sent` progress before frames leave; a peer claiming progress above our sent record forces a records_id/index_id rotation and a full resend.
+- Wire tests live in `app/src/net/tests/` (codec + session tables over `SimLink`) and `app/src/identity/tests.rs` (T2); both reuse the `RawPeer`/`TestNode` helpers in `net/tests/mod.rs`.
 
 ### Layers
 

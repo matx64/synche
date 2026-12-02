@@ -1,6 +1,3 @@
-//! Session-scoped control primitives: the shutdown signal and the sliding
-//! window that counts protocol violations.
-
 use super::messages::Close;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex as StdMutex};
@@ -24,7 +21,7 @@ impl CloseSignal {
                 *reason = Some(close);
             }
         }
-        self.notify.notify_one();
+        self.notify.notify_waiters();
     }
 
     pub fn peek(&self) -> Option<Close> {
