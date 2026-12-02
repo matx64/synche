@@ -96,14 +96,7 @@ pub(crate) async fn test_node_with_parts(
     );
     let load = crate::config::load(&config_dir).await.expect("config load");
     let sessions = SessionSet::with_ping_window(local_id, window);
-    let trust = TrustStore::new(
-        load.doc,
-        config_dir,
-        local_id,
-        store.clone(),
-        whois,
-        sessions.clone(),
-    );
+    let trust = TrustStore::new(load.doc, config_dir, local_id, store.clone(), whois);
     TestNode {
         _dirs: dirs,
         key,

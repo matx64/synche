@@ -1,12 +1,14 @@
-use super::link::{BoxRecv, BoxSend, Link};
+use super::link::{BoxRecv, BoxSend, Link, StreamTx};
 use async_trait::async_trait;
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{Mutex as TokioMutex, Notify, mpsc, watch};
+use tokio::sync::{Mutex as TokioMutex, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 const CHANNEL_CAP: usize = 256;
 const FRAGMENT_GAP_MS: u64 = 1;
@@ -86,21 +88,37 @@ enum Chunk {
     Reset,
 }
 
+type DrainedWait = Pin<Box<dyn Future<Output = io::Result<OwnedSemaphorePermit>> + Send>>;
+
 struct ChanTx {
     pipeline: mpsc::Sender<Chunk>,
     finished: bool,
-    drained: Arc<Notify>,
+    drained: Arc<Semaphore>,
+    parked: Option<DrainedWait>,
     sabotage: Sabotage,
     writes: u32,
     sent_bytes: Arc<AtomicU64>,
     killed: bool,
 }
 
+fn notify_drained(drained: &Arc<Semaphore>) {
+    if drained.available_permits() < CHANNEL_CAP {
+        drained.add_permits(1);
+    }
+}
+
 impl Drop for ChanTx {
     fn drop(&mut self) {
         if !self.finished {
-            let _ = self.pipeline.try_send(Chunk::Reset);
+            let _ = self.pipeline.try_send(Chunk::Eof);
         }
+    }
+}
+
+impl StreamTx for ChanTx {
+    fn reset_stream(&mut self) {
+        self.finished = true;
+        let _ = self.pipeline.try_send(Chunk::Reset);
     }
 }
 
@@ -113,11 +131,11 @@ impl ChanTx {
 async fn forward_pipeline(
     mut rx: mpsc::Receiver<Chunk>,
     tx: mpsc::Sender<Chunk>,
-    drained: Arc<Notify>,
+    drained: Arc<Semaphore>,
     sabotage: Sabotage,
 ) {
     while let Some(chunk) = rx.recv().await {
-        drained.notify_waiters();
+        notify_drained(&drained);
         let pieces: Vec<Chunk> = match chunk {
             Chunk::Data(data)
                 if sabotage
@@ -140,7 +158,7 @@ async fn forward_pipeline(
             if tx.send(piece).await.is_err() {
                 return;
             }
-            drained.notify_waiters();
+            notify_drained(&drained);
         }
     }
 }
@@ -170,15 +188,38 @@ impl AsyncWrite for ChanTx {
             }
         }
         match me.pipeline.try_send(Chunk::Data(buf.to_vec())) {
-            Ok(()) => Poll::Ready(Ok(buf.len())),
+            Ok(()) => {
+                me.parked = None;
+                Poll::Ready(Ok(buf.len()))
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 if me.pipeline.capacity() > 0 {
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
-                let mut notified = std::pin::pin!(me.drained.notified());
-                let _ = notified.as_mut().poll(cx);
-                Poll::Pending
+                if me.parked.is_none() {
+                    let drained = me.drained.clone();
+                    me.parked = Some(Box::pin(async move {
+                        drained
+                            .acquire_owned()
+                            .await
+                            .map_err(|e| io::Error::other(e.to_string()))
+                    }));
+                }
+                match me
+                    .parked
+                    .as_mut()
+                    .expect("drained wait is parked")
+                    .as_mut()
+                    .poll(cx)
+                {
+                    Poll::Ready(_) => {
+                        me.parked = None;
+                        cx.waker().wake_by_ref();
+                        Poll::Pending
+                    }
+                    Poll::Pending => Poll::Pending,
+                }
             }
             Err(mpsc::error::TrySendError::Closed(_)) => Poll::Ready(Err(ChanTx::reset_error())),
         }
@@ -202,7 +243,7 @@ struct ChanRx {
     rx: mpsc::Receiver<Chunk>,
     buf: Vec<u8>,
     eof: bool,
-    drained: Arc<Notify>,
+    drained: Arc<Semaphore>,
 }
 
 impl ChanRx {
@@ -232,21 +273,21 @@ impl AsyncRead for ChanRx {
                 let take = data.len().min(out.remaining());
                 out.put_slice(&data[..take]);
                 me.buf.extend_from_slice(&data[take..]);
-                me.drained.notify_waiters();
+                notify_drained(&me.drained);
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Some(Chunk::Eof)) => {
                 me.eof = true;
-                me.drained.notify_waiters();
+                notify_drained(&me.drained);
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Some(Chunk::Reset)) => {
-                me.drained.notify_waiters();
+                notify_drained(&me.drained);
                 Poll::Ready(Err(ChanRx::connection_reset()))
             }
             Poll::Ready(None) => {
                 me.eof = true;
-                me.drained.notify_waiters();
+                notify_drained(&me.drained);
                 Poll::Ready(Ok(()))
             }
             Poll::Pending => Poll::Pending,
@@ -304,8 +345,8 @@ impl SimLink {
             .lock()
             .expect("sim streams lock")
             .extend([a_to_b_tx.clone(), b_to_a_tx.clone()]);
-        let local_drained = Arc::new(Notify::new());
-        let remote_drained = Arc::new(Notify::new());
+        let local_drained = Arc::new(Semaphore::new(0));
+        let remote_drained = Arc::new(Semaphore::new(0));
         let local_sabotage = *self.wire.slot(self.side).lock().expect("sim wire lock");
         let peer_side = match self.side {
             Side::Dialer => Side::Acceptor,
@@ -330,6 +371,7 @@ impl SimLink {
             pipeline: local_pipeline_tx,
             finished: false,
             drained: local_drained.clone(),
+            parked: None,
             sabotage: local_sabotage,
             writes: 0,
             sent_bytes: Arc::new(AtomicU64::new(0)),
@@ -346,6 +388,7 @@ impl SimLink {
                 pipeline: remote_pipeline_tx,
                 finished: false,
                 drained: remote_drained,
+                parked: None,
                 sabotage: peer_sabotage,
                 writes: 0,
                 sent_bytes: Arc::new(AtomicU64::new(0)),

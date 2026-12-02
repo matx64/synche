@@ -5,12 +5,15 @@ use iroh::endpoint::presets;
 use iroh::endpoint::{IdleTimeout, QuicTransportConfig};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 
 pub const ALPN: &[u8] = b"synche/1";
+const MAX_PENDING_HANDSHAKES: usize = 64;
 pub const DEFAULT_SYNC_PORT: u16 = 42882;
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -38,6 +41,7 @@ pub struct NetEndpoint {
     id: DeviceId,
     handshakes: TokioMutex<mpsc::Receiver<Handshake>>,
     handshake_tx: mpsc::Sender<Handshake>,
+    handshake_permits: Arc<Semaphore>,
 }
 
 impl NetEndpoint {
@@ -62,6 +66,7 @@ impl NetEndpoint {
             id: key.id(),
             handshakes: TokioMutex::new(handshakes),
             handshake_tx,
+            handshake_permits: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
         })
     }
 
@@ -89,22 +94,36 @@ impl NetEndpoint {
 
     pub async fn next_connection(&self) -> Option<Handshake> {
         loop {
-            let Some(incoming) = self.inner.accept().await else {
-                return self.handshakes.lock().await.recv().await;
-            };
-            let tx = self.handshake_tx.clone();
-            tokio::spawn(async move {
-                let handshake = match incoming.await {
-                    Ok(conn) => Ok(IrohLink::new(conn)),
-                    Err(e) => {
-                        tracing::warn!("iroh connection failed during handshake: {e}");
-                        Err(e)
+            tokio::select! {
+                incoming = self.inner.accept() => {
+                    let Some(incoming) = incoming else {
+                        continue;
+                    };
+                    let Ok(permit) = self.handshake_permits.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let tx = self.handshake_tx.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let handshake = match incoming.await {
+                            Ok(conn) => Ok(IrohLink::new(conn)),
+                            Err(e) => {
+                                tracing::warn!("iroh connection failed during handshake: {e}");
+                                Err(e)
+                            }
+                        };
+                        let _ = tx.send(handshake).await;
+                    });
+                }
+                handshake = async {
+                    let mut rx = self.handshakes.lock().await;
+                    rx.recv().await
+                } => {
+                    if handshake.is_some() {
+                        return handshake;
                     }
-                };
-                let _ = tx.send(handshake).await;
-            });
-            if let Some(handshake) = self.handshakes.lock().await.recv().await {
-                return Some(handshake);
+                    return None;
+                }
             }
         }
     }

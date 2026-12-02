@@ -54,6 +54,14 @@ pub enum CodecError {
     Io(#[from] io::Error),
 }
 
+pub fn encode_frame(tag: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+    frame.push(tag);
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(payload);
+    frame
+}
+
 pub async fn read_frame<R: AsyncRead + Unpin>(rx: &mut R) -> Result<(u8, Vec<u8>), CodecError> {
     let mut header = [0u8; FRAME_HEADER_LEN];
     match rx.read_exact(&mut header).await {

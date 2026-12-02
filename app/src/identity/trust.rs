@@ -1,7 +1,6 @@
 use super::{Vouch, merge_vouches, now_unix_ms, rfc3339_utc, select_vouches};
 use crate::config::{ConfigDoc, IntroducedBy};
 use crate::model::{DeviceId, FolderId};
-use crate::net::registry::SessionSet;
 use crate::store::{Store, StoreError};
 use async_trait::async_trait;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -199,7 +198,6 @@ pub struct TrustStore {
     store: Arc<Store>,
     doc: Mutex<ConfigDoc>,
     config_dir: PathBuf,
-    sessions: Arc<SessionSet>,
 }
 
 impl TrustStore {
@@ -209,7 +207,6 @@ impl TrustStore {
         local: DeviceId,
         store: Arc<Store>,
         whois: Arc<dyn TailscaleWhois>,
-        sessions: Arc<SessionSet>,
     ) -> Arc<Self> {
         let snapshot = Self::snapshot_from(doc.config(), local);
         let auto_approve = doc.config().tailscale_auto_approve;
@@ -221,7 +218,6 @@ impl TrustStore {
             store,
             doc: Mutex::new(doc),
             config_dir,
-            sessions,
         })
     }
 
@@ -382,7 +378,6 @@ impl TrustStore {
             *self.snapshot.write().expect("trust snapshot lock") = snapshot;
         }
         self.pairing.drop_from(key).await;
-        self.sessions.revoke_session(key).await;
         Ok(())
     }
 

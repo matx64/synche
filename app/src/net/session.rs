@@ -17,13 +17,18 @@ use crate::model::{DeviceId, FolderId};
 use crate::store::{Store, VerifiedRecord};
 use async_trait::async_trait;
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::sync::{Mutex as TokioMutex, Semaphore, mpsc};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::time::timeout;
 
 pub const HELLO_DEADLINE: Duration = Duration::from_secs(10);
 pub const OUTBOUND_CHANNEL: usize = 4;
+const WRITE_CHANNEL: usize = 64;
+const MAX_PEER_FOLDERS: usize = 4096;
 
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
@@ -60,7 +65,9 @@ pub struct SessionRuntime {
     pub remote: DeviceId,
     pub violations: Violations,
     pub permits: Arc<Semaphore>,
+    pub ping_permits: Arc<Semaphore>,
     pub close_signal: CloseSignal,
+    pub sender_live: Arc<AtomicUsize>,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -88,40 +95,67 @@ pub trait FolderExchange: Send + Sync {
     async fn forward_batch(&self, peer: &DeviceId, batch: IndexBatch);
 }
 
-#[derive(Default)]
-struct Control {
-    tx: Option<Arc<TokioMutex<BoxSend>>>,
-    rx: Option<BoxRecv>,
+#[derive(Clone)]
+struct FrameWriter {
+    queue: mpsc::Sender<Vec<u8>>,
+    done: watch::Receiver<bool>,
 }
 
-async fn send_frame<T: serde::Serialize>(
-    tx: &Arc<TokioMutex<BoxSend>>,
-    tag: u8,
-    msg: &T,
-) -> Result<(), CodecError> {
-    let payload = codec::encode(tag, msg)?;
-    let mut guard = tx.lock().await;
-    let mut framed: &mut BoxSend = &mut guard;
-    codec::write_frame(&mut framed, tag, &payload).await
+fn spawn_writer(tx: BoxSend) -> FrameWriter {
+    let (queue, mut rx) = mpsc::channel::<Vec<u8>>(WRITE_CHANNEL);
+    let (done_tx, done) = watch::channel(false);
+    tokio::spawn(async move {
+        let mut tx = tx;
+        while let Some(frame) = rx.recv().await {
+            if tx.write_all(&frame).await.is_err() {
+                break;
+            }
+        }
+        let _ = tx.shutdown().await;
+        done_tx.send_replace(true);
+    });
+    FrameWriter { queue, done }
+}
+
+impl FrameWriter {
+    async fn send<T: serde::Serialize>(&self, tag: u8, msg: &T) -> Result<(), CodecError> {
+        let payload = codec::encode(tag, msg)?;
+        self.queue
+            .send(codec::encode_frame(tag, &payload))
+            .await
+            .map_err(|_| {
+                CodecError::Io(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "control writer stopped",
+                ))
+            })
+    }
+}
+
+#[derive(Default)]
+struct Control {
+    writer: Option<FrameWriter>,
+    rx: Option<BoxRecv>,
 }
 
 impl Control {
     fn new(tx: BoxSend, rx: BoxRecv) -> Self {
         Self {
-            tx: Some(Arc::new(TokioMutex::new(tx))),
+            writer: Some(spawn_writer(tx)),
             rx: Some(rx),
         }
     }
 
-    fn tx_arc(&self) -> Arc<TokioMutex<BoxSend>> {
-        self.tx
-            .as_ref()
-            .expect("control send side is present")
-            .clone()
+    fn writer(&self) -> &FrameWriter {
+        self.writer.as_ref().expect("control send side is present")
     }
 
-    fn tx_arc_ref(&self) -> &Arc<TokioMutex<BoxSend>> {
-        self.tx.as_ref().expect("control send side is present")
+    fn take_writer(&mut self) -> Option<FrameWriter> {
+        self.writer.take()
+    }
+
+    fn done_handle(&self) -> watch::Receiver<bool> {
+        self.writer().done.clone()
     }
 
     fn take_rx(&mut self) -> Option<BoxRecv> {
@@ -129,8 +163,7 @@ impl Control {
     }
 
     async fn send<T: serde::Serialize>(&mut self, tag: u8, msg: &T) -> Result<(), CodecError> {
-        let tx = self.tx_arc();
-        send_frame(&tx, tag, msg).await
+        self.writer().send(tag, msg).await
     }
 
     async fn recv(&mut self) -> Result<ControlMsg, CodecError> {
@@ -146,14 +179,14 @@ impl Control {
 struct ExchangeState {
     peer_folders: HashMap<FolderId, FolderState>,
     ours: HashMap<FolderId, FolderState>,
-    senders: HashMap<FolderId, tokio::task::JoinHandle<()>>,
+    senders: HashMap<FolderId, watch::Sender<bool>>,
     ever_shared: HashSet<FolderId>,
 }
 
 impl ExchangeState {
-    fn abort_senders(&mut self) {
-        for (_, handle) in self.senders.drain() {
-            handle.abort();
+    fn cancel_senders(&mut self) {
+        for (_, slot) in self.senders.drain() {
+            slot.send_replace(true);
         }
     }
 }
@@ -190,18 +223,75 @@ pub async fn run(
     let (claim, peer_claim) = match admission {
         Ok(Ok(pair)) => pair,
         Ok(Err(failed)) => {
-            link.close();
+            shutdown_session(control, &link).await;
             return failed;
         }
         Err(_) => {
             end.problem = Some("hello deadline passed".to_string());
-            link.close();
+            shutdown_session(control, &link).await;
             return end;
         }
     };
-    end = exchange(&mut control, &link, &remote, &deps, claim, peer_claim).await;
+    let rt = SessionRuntime {
+        remote,
+        violations: Violations::default(),
+        permits: Arc::new(Semaphore::new(MAX_INBOUND_TRANSFERS)),
+        ping_permits: Arc::new(Semaphore::new(super::transfer::PING_PERMITS)),
+        close_signal: CloseSignal::default(),
+        sender_live: Arc::new(AtomicUsize::new(0)),
+    };
+    let done = control.done_handle();
+    let acceptor = spawn_stream_acceptor(&link, &deps, &rt);
+    end = exchange(&mut control, &remote, &deps, claim, peer_claim, &rt).await;
+    acceptor.abort();
+    drop(control);
+    let _ = timeout(CLOSE_DRAIN, wait_writer_done(&done)).await;
     link.close();
     end
+}
+
+fn spawn_stream_acceptor(
+    link: &Arc<dyn Link>,
+    deps: &SessionDeps,
+    rt: &SessionRuntime,
+) -> tokio::task::JoinHandle<()> {
+    let stream_deps = DepsForStreams {
+        folders: deps.folders.clone(),
+        files: deps.files.clone(),
+        close_signal: rt.close_signal.clone(),
+        permits: rt.permits.clone(),
+        ping_permits: rt.ping_permits.clone(),
+    };
+    let link = link.clone();
+    let remote = rt.remote;
+    let violations = rt.violations.clone();
+    tokio::spawn(async move {
+        while let Ok((tx, rx)) = link.accept_bi().await {
+            tokio::spawn(dispatch_stream(
+                stream_deps.clone(),
+                remote,
+                violations.clone(),
+                tx,
+                rx,
+            ));
+        }
+    })
+}
+
+async fn shutdown_session(mut control: Control, link: &Arc<dyn Link>) {
+    if let Some(done) = control.take_writer().map(|writer| writer.done) {
+        let _ = timeout(CLOSE_DRAIN, wait_writer_done(&done)).await;
+    }
+    link.close();
+}
+
+async fn wait_writer_done(done: &watch::Receiver<bool>) {
+    let mut done = done.clone();
+    while !*done.borrow_and_update() {
+        if done.changed().await.is_err() {
+            break;
+        }
+    }
 }
 
 async fn open_control(link: &dyn Link, outbound: bool) -> Result<Control, String> {
@@ -306,25 +396,19 @@ fn failed_with(failed: &mut SessionEnd, problem: String) -> SessionEnd {
 }
 
 async fn send_close(control: &mut Control, close: Close) -> Option<Close> {
-    match control.send(TAG_CLOSE, &close).await {
+    match control.writer().send(TAG_CLOSE, &close).await {
         Ok(()) => Some(close),
         Err(_) => None,
     }
 }
 
-async fn close_with_timeout(control: &mut Control, close: Close) -> Option<Close> {
-    timeout(CLOSE_DRAIN, send_close(control, close))
-        .await
-        .unwrap_or_default()
-}
-
 async fn exchange(
     control: &mut Control,
-    link: &Arc<dyn Link>,
     remote: &DeviceId,
     deps: &SessionDeps,
     claim: ClaimHandle,
     peer_claim: Option<(u64, u64)>,
+    rt: &SessionRuntime,
 ) -> SessionEnd {
     let mut end = SessionEnd::default();
     if let Err(e) = send_records(control, deps, remote, peer_claim).await {
@@ -385,15 +469,14 @@ async fn exchange(
             }
         }
     }
-    let rt = SessionRuntime {
-        remote: *remote,
-        violations: Violations::default(),
-        permits: Arc::new(Semaphore::new(MAX_INBOUND_TRANSFERS)),
-        close_signal: CloseSignal::default(),
+    let Some(writer) = control.take_writer() else {
+        end.problem = Some("control send side already taken".to_string());
+        return end;
     };
-    apply_folder_entries(
+    if let Some(close) = apply_folder_entries(
         deps,
-        control.tx_arc_ref(),
+        &writer,
+        rt,
         remote,
         &mut state,
         Folders {
@@ -402,13 +485,20 @@ async fn exchange(
             partial: false,
         },
     )
-    .await;
-    steady_loop(std::mem::take(control), link, deps, &rt, claim, state).await
+    .await
+    {
+        let end = SessionEnd {
+            sent: close_after_cancel(&writer, &mut state, &rt.sender_live, close).await,
+            ..SessionEnd::default()
+        };
+        return end;
+    }
+    steady_loop(writer, control.take_rx(), deps, rt, claim, state).await
 }
 
 async fn steady_loop(
-    mut control: Control,
-    link: &Arc<dyn Link>,
+    writer: FrameWriter,
+    rx: Option<BoxRecv>,
     deps: &SessionDeps,
     rt: &SessionRuntime,
     claim: ClaimHandle,
@@ -416,12 +506,13 @@ async fn steady_loop(
 ) -> SessionEnd {
     let mut end = SessionEnd::default();
     let remote = rt.remote;
-    let (frame_tx, mut frame_rx) = mpsc::channel::<Result<ControlMsg, CodecError>>(1);
-    let Some(rx) = control.take_rx() else {
+    let Some(rx) = rx else {
         end.problem = Some("control receive side already taken".to_string());
+        state.cancel_senders();
         return end;
     };
-    tokio::spawn(async move {
+    let (frame_tx, mut frame_rx) = mpsc::channel::<Result<ControlMsg, CodecError>>(1);
+    let reader = tokio::spawn(async move {
         let mut rx = rx;
         loop {
             let frame = match codec::read_frame(&mut rx).await {
@@ -463,7 +554,15 @@ async fn steady_loop(
                 match msg {
                     ControlMsg::Replicas(frame) => ingest_records(deps, &remote, &frame).await,
                     ControlMsg::Folders(frame) => {
-                        apply_folder_entries(deps, control.tx_arc_ref(), &remote, &mut state, frame).await;
+                        if let Some(close) =
+                            apply_folder_entries(deps, &writer, rt, &remote, &mut state, frame)
+                                .await
+                        {
+                            end.sent =
+                                close_after_cancel(&writer, &mut state, &rt.sender_live, close)
+                                    .await;
+                            break;
+                        }
                     }
                     ControlMsg::Index(batch) | ControlMsg::IndexUpdate(batch) => {
                         let declared_now = state
@@ -475,7 +574,13 @@ async fn steady_loop(
                         } else if state.ever_shared.contains(&batch.folder_id) {
                             tracing::debug!("dropped a batch left in flight for folder {}", batch.folder_id);
                         } else if rt.violations.record("batch for an unshared folder").await {
-                            end.sent = close_with_timeout(&mut control, Close::ProtocolError).await;
+                            end.sent = close_after_cancel(
+                                &writer,
+                                &mut state,
+                                &rt.sender_live,
+                                Close::ProtocolError,
+                            )
+                            .await;
                             break;
                         }
                     }
@@ -489,57 +594,55 @@ async fn steady_loop(
                     }
                 }
             }
-            stream = link.accept_bi() => {
-                match stream {
-                    Ok((tx, rx)) => {
-                        let stream_deps = DepsForStreams {
-                            folders: deps.folders.clone(),
-                            files: deps.files.clone(),
-                            close_signal: rt.close_signal.clone(),
-                        };
-                        tokio::spawn(dispatch_stream(
-                            stream_deps,
-                            rt.remote,
-                            rt.violations.clone(),
-                            rt.permits.clone(),
-                            tx,
-                            rx,
-                        ));
-                    }
-                    Err(e) => {
-                        end.problem = Some(format!("connection closed: {e}"));
-                        break;
-                    }
-                }
-            }
             close = rt.close_signal.wait() => {
-                end.sent = close_with_timeout(&mut control, close).await;
+                end.sent = close_after_cancel(&writer, &mut state, &rt.sender_live, close).await;
                 break;
             }
             close = deps.close_signal.wait() => {
-                end.sent = close_with_timeout(&mut control, close).await;
+                end.sent = close_after_cancel(&writer, &mut state, &rt.sender_live, close).await;
                 break;
             }
             eject = claim.ejected() => {
-                end.sent = close_with_timeout(&mut control, eject).await;
+                end.sent = close_after_cancel(&writer, &mut state, &rt.sender_live, eject).await;
                 break;
             }
         }
     }
-    state.abort_senders();
+    state.cancel_senders();
+    reader.abort();
     end
+}
+
+async fn close_after_cancel(
+    writer: &FrameWriter,
+    state: &mut ExchangeState,
+    live: &Arc<AtomicUsize>,
+    close: Close,
+) -> Option<Close> {
+    state.cancel_senders();
+    let _ = timeout(CLOSE_DRAIN, async {
+        while live.load(Ordering::SeqCst) > 0 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await;
+    match timeout(CLOSE_DRAIN, writer.send(TAG_CLOSE, &close)).await {
+        Ok(Ok(())) => Some(close),
+        _ => None,
+    }
 }
 
 async fn apply_folder_entries(
     deps: &SessionDeps,
-    tx: &Arc<TokioMutex<BoxSend>>,
+    writer: &FrameWriter,
+    rt: &SessionRuntime,
     remote: &DeviceId,
     state: &mut ExchangeState,
     frame: Folders,
-) {
+) -> Option<Close> {
     for entry in frame.folders {
         let peer_active = entry.shared && !entry.paused;
-        if entry.shared {
+        if entry.shared && deps.folders.shared(remote, entry.folder_id) {
             state.ever_shared.insert(entry.folder_id);
         }
         if peer_active && deps.folders.shared(remote, entry.folder_id) {
@@ -551,9 +654,13 @@ async fn apply_folder_entries(
         let restart = entry.restart;
         let first_seen = !state.peer_folders.contains_key(&entry.folder_id);
         state.peer_folders.insert(entry.folder_id, entry.clone());
+        if state.peer_folders.len() > MAX_PEER_FOLDERS || state.ever_shared.len() > MAX_PEER_FOLDERS
+        {
+            return Some(Close::ProtocolError);
+        }
         let displaced = restart || !peer_active;
-        if displaced && let Some(handle) = state.senders.remove(&entry.folder_id) {
-            handle.abort();
+        if displaced && let Some(slot) = state.senders.remove(&entry.folder_id) {
+            slot.send_replace(true);
         }
         if !peer_active {
             continue;
@@ -565,24 +672,38 @@ async fn apply_folder_entries(
             continue;
         };
         if our.shared && !our.paused && deps.folders.shared(remote, entry.folder_id) {
-            let handle = spawn_sender(deps, tx.clone(), *remote, our.clone(), entry.clone());
-            state.senders.insert(entry.folder_id, handle);
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            rt.sender_live.fetch_add(1, Ordering::SeqCst);
+            let guard = SenderGuard {
+                live: rt.sender_live.clone(),
+            };
+            let sender_deps = SenderDeps {
+                store: deps.store.clone(),
+                folders: deps.folders.clone(),
+            };
+            tokio::spawn(run_sender(
+                sender_deps,
+                writer.clone(),
+                cancel_rx,
+                guard,
+                *remote,
+                our.index_id,
+                entry.clone(),
+            ));
+            state.senders.insert(entry.folder_id, cancel_tx);
         }
     }
+    None
 }
 
-fn spawn_sender(
-    deps: &SessionDeps,
-    tx: Arc<TokioMutex<BoxSend>>,
-    remote: DeviceId,
-    our: FolderState,
-    peer_entry: FolderState,
-) -> tokio::task::JoinHandle<()> {
-    let sender_deps = SenderDeps {
-        store: deps.store.clone(),
-        folders: deps.folders.clone(),
-    };
-    tokio::spawn(run_sender(sender_deps, tx, remote, our, peer_entry))
+struct SenderGuard {
+    live: Arc<AtomicUsize>,
+}
+
+impl Drop for SenderGuard {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 struct SenderDeps {
@@ -592,23 +713,32 @@ struct SenderDeps {
 
 async fn run_sender(
     deps: SenderDeps,
-    tx: Arc<TokioMutex<BoxSend>>,
+    writer: FrameWriter,
+    mut cancel: watch::Receiver<bool>,
+    _guard: SenderGuard,
     remote: DeviceId,
-    our: FolderState,
+    advertised_index_id: u64,
     peer_entry: FolderState,
 ) {
     let folder = peer_entry.folder_id;
+    let our_index_id = deps
+        .store
+        .folder_index_id(folder)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(advertised_index_id);
     let mut incremental = peer_entry
         .progress
-        .is_some_and(|(index_id, _)| index_id == our.index_id);
+        .is_some_and(|(index_id, _)| index_id == our_index_id);
     if let Some((peer_index_id, peer_max_seq)) = peer_entry.progress
-        && peer_index_id == our.index_id
+        && peer_index_id == our_index_id
     {
         let stale = match deps.store.index_sent(folder, &remote).await {
-            Ok(Some((sent_index_id, sent_max_seq))) if sent_index_id == our.index_id => {
+            Ok(Some((sent_index_id, sent_max_seq))) if sent_index_id == our_index_id => {
                 peer_max_seq > sent_max_seq
             }
-            _ => true,
+            _ => peer_max_seq > 0,
         };
         if stale {
             if let Err(e) = deps.store.rotate_index_id(folder).await {
@@ -622,14 +752,32 @@ async fn run_sender(
         .folders
         .outbound(&remote, &peer_entry, incremental)
         .await;
-    while let Some(mut batch) = batches.recv().await {
+    loop {
+        if *cancel.borrow_and_update() {
+            return;
+        }
+        let batch = tokio::select! {
+            batch = batches.recv() => match batch {
+                Some(batch) => batch,
+                None => return,
+            },
+            changed = cancel.changed() => {
+                if changed.is_err() || *cancel.borrow_and_update() {
+                    return;
+                }
+                continue;
+            }
+        };
+        let mut batch = batch;
         batch.epoch = peer_entry.epoch;
         let tag = if incremental {
             TAG_INDEX_UPDATE
         } else {
             TAG_INDEX
         };
-        if let Err(e) = send_records_then_batch(&tx, &deps, &remote, folder, tag, batch).await {
+        if let Err(e) =
+            send_records_then_batch(&writer, &mut cancel, &deps, &remote, folder, tag, batch).await
+        {
             tracing::warn!("sending index for folder {folder} failed: {e}");
             return;
         }
@@ -637,14 +785,14 @@ async fn run_sender(
 }
 
 async fn send_records_then_batch(
-    tx: &Arc<TokioMutex<BoxSend>>,
+    writer: &FrameWriter,
+    cancel: &mut watch::Receiver<bool>,
     deps: &SenderDeps,
     remote: &DeviceId,
     folder: FolderId,
     tag: u8,
     batch: IndexBatch,
 ) -> Result<(), String> {
-    let mut guard = tx.lock().await;
     let current_id = deps.store.records_id();
     let above = match deps.store.records_sent(remote).await.unwrap_or(None) {
         Some((records_id, rseq)) if records_id == current_id => rseq,
@@ -656,6 +804,9 @@ async fn send_records_then_batch(
         .await
         .map_err(|e| format!("could not read replica records: {e}"))?;
     for chunk in records.chunks(MAX_RECORDS_PER_FRAME) {
+        if *cancel.borrow_and_update() {
+            return Ok(());
+        }
         let last_rseq = chunk.last().map(|(_, rseq)| *rseq).unwrap_or(0);
         let frame = Replicas {
             records_id: current_id,
@@ -666,10 +817,8 @@ async fn send_records_then_batch(
             .mark_records_sent(remote, current_id, last_rseq)
             .await
             .map_err(|e| format!("failed to record records_sent for {remote}: {e}"))?;
-        let payload =
-            codec::encode(TAG_REPLICAS, &frame).map_err(|e| format!("record frame: {e}"))?;
-        let mut framed: &mut BoxSend = &mut guard;
-        codec::write_frame(&mut framed, TAG_REPLICAS, &payload)
+        writer
+            .send(TAG_REPLICAS, &frame)
             .await
             .map_err(|e| format!("record frame: {e}"))?;
     }
@@ -677,9 +826,8 @@ async fn send_records_then_batch(
         .mark_index_sent(folder, remote, batch.index_id, batch.last_seq)
         .await
         .map_err(|e| format!("failed to record index_sent for folder {folder}: {e}"))?;
-    let payload = codec::encode(tag, &batch).map_err(|e| format!("batch frame: {e}"))?;
-    let mut framed: &mut BoxSend = &mut guard;
-    codec::write_frame(&mut framed, tag, &payload)
+    writer
+        .send(tag, &batch)
         .await
         .map_err(|e| format!("batch frame: {e}"))
 }
@@ -695,7 +843,7 @@ async fn send_records(
         Some((records_id, rseq)) if records_id == current_id => {
             match deps.store.records_sent(remote).await {
                 Ok(Some((sent_id, sent_rseq))) if sent_id == current_id => rseq > sent_rseq,
-                _ => true,
+                _ => rseq > 0,
             }
         }
         _ => false,

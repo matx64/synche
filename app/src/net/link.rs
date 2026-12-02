@@ -3,7 +3,11 @@ use async_trait::async_trait;
 use std::io;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-pub type BoxSend = Box<dyn AsyncWrite + Send + Unpin>;
+pub trait StreamTx: AsyncWrite + Unpin + Send {
+    fn reset_stream(&mut self);
+}
+
+pub type BoxSend = Box<dyn StreamTx>;
 pub type BoxRecv = Box<dyn AsyncRead + Send + Unpin>;
 
 #[async_trait]
@@ -26,6 +30,12 @@ impl IrohLink {
     pub fn remote_id(&self) -> Result<DeviceId, iroh::KeyParsingError> {
         let id = self.conn.remote_id();
         Ok(DeviceId::from_bytes(*id.as_bytes()))
+    }
+}
+
+impl StreamTx for iroh::endpoint::SendStream {
+    fn reset_stream(&mut self) {
+        let _ = self.reset(iroh::endpoint::VarInt::from_u32(0));
     }
 }
 

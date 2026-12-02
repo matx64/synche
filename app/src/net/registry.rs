@@ -2,7 +2,7 @@ use super::link::Link;
 use super::messages::Close;
 use super::transfer::STREAM_PING;
 use crate::model::DeviceId;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -62,6 +62,7 @@ pub struct SessionSet {
     ping_window: Duration,
     live: Arc<StdMutex<HashMap<DeviceId, LiveSession>>>,
     errors: Arc<StdMutex<HashMap<DeviceId, String>>>,
+    revoked: Arc<StdMutex<HashSet<DeviceId>>>,
 }
 
 impl SessionSet {
@@ -75,7 +76,33 @@ impl SessionSet {
             ping_window: window,
             live: Arc::new(StdMutex::new(HashMap::new())),
             errors: Arc::new(StdMutex::new(HashMap::new())),
+            revoked: Arc::new(StdMutex::new(HashSet::new())),
         })
+    }
+
+    pub fn note_revoked(&self, key: &DeviceId) {
+        self.revoked.lock().expect("revoked set lock").insert(*key);
+    }
+
+    pub fn clear_revoked(&self, key: &DeviceId) {
+        self.revoked.lock().expect("revoked set lock").remove(key);
+    }
+
+    fn is_revoked(&self, key: &DeviceId) -> bool {
+        self.revoked.lock().expect("revoked set lock").contains(key)
+    }
+
+    async fn eject_revoked(&self, key: &DeviceId) {
+        let existing = self
+            .live
+            .lock()
+            .expect("session set lock")
+            .get(key)
+            .cloned();
+        if let Some(session) = existing {
+            *session.eject_reason.lock().await = Some(Close::NotTrusted);
+            session.eject.notify_waiters();
+        }
     }
 
     pub fn error(&self, key: &DeviceId) -> Option<String> {
@@ -100,6 +127,25 @@ impl SessionSet {
     }
 
     pub async fn claim(
+        &self,
+        key: &DeviceId,
+        instance: [u8; 16],
+        outbound: bool,
+        link: Arc<dyn Link>,
+    ) -> Claim {
+        if self.is_revoked(key) {
+            self.eject_revoked(key).await;
+            return Claim::Loser(Close::NotTrusted);
+        }
+        let decision = self.claim_decision(key, instance, outbound, link).await;
+        if self.is_revoked(key) {
+            self.eject_revoked(key).await;
+            return Claim::Loser(Close::NotTrusted);
+        }
+        decision
+    }
+
+    async fn claim_decision(
         &self,
         key: &DeviceId,
         instance: [u8; 16],

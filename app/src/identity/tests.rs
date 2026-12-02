@@ -601,4 +601,48 @@ async fn test_admission_and_pairing() {
             "accept without a pending request fails"
         );
     }
+
+    {
+        let node = test_node_with_ping_window(Duration::from_millis(100)).await;
+        let remote = DeviceId::from_bytes([0xF8; 32]);
+        node.trust.pair(remote, "revoked-mid").await.expect("pair");
+        let sim1 = crate::net::sim::pair();
+        let s1 = spawn_acceptor(
+            &node,
+            sim1.acceptor,
+            remote,
+            StubFolders::new(),
+            StubFiles::new(),
+        )
+        .await;
+        let mut p1 = RawPeer::open(&sim1.dialer).await;
+        p1.handshake(&hello_for("revoked-mid", fresh_instance()))
+            .await;
+        node.sessions.note_revoked(&remote);
+        let sim2 = crate::net::sim::pair();
+        let s2 = spawn_acceptor(
+            &node,
+            sim2.acceptor,
+            remote,
+            StubFolders::new(),
+            StubFiles::new(),
+        )
+        .await;
+        let mut p2 = RawPeer::open(&sim2.dialer).await;
+        p2.send_hello(&hello_for("revoked-mid", fresh_instance()))
+            .await;
+        assert_eq!(
+            p2.read_to_close().await,
+            Some(Close::NotTrusted),
+            "a claim for a noted-revoked key is refused even after admission"
+        );
+        let end1 = expect_end(s1).await;
+        assert_eq!(
+            end1.sent,
+            Some(Close::NotTrusted),
+            "the claim re-check ejects the live session of a revoked key"
+        );
+        expect_end(s2).await;
+        drop((node, p1));
+    }
 }

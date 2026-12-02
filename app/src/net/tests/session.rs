@@ -4,8 +4,8 @@ use super::{
     next_tags, pair_on_node, peer_folder_entry, prepared_session, sender_session, serve_hash,
     session_pair, spawn_acceptor, test_node,
 };
-use crate::identity::{fresh_instance, now_unix_ms};
-use crate::model::{DeviceId, ReplicaRecord};
+use crate::identity::{DeviceKey, fresh_instance, now_unix_ms};
+use crate::model::{DeviceId, FolderId, ReplicaRecord};
 use crate::net::codec::{TAG_CLOSE, TAG_FOLDERS, TAG_INDEX, TAG_INDEX_UPDATE, TAG_REPLICAS};
 use crate::net::link::Link;
 use crate::net::messages::{Close, FolderState, Folders, IndexBatch, Replicas};
@@ -16,7 +16,8 @@ use ed25519_dalek::SigningKey;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::time::timeout;
+use tokio::sync::mpsc;
+use tokio::time::{sleep, timeout};
 
 async fn open_session(
     node: &TestNode,
@@ -37,11 +38,54 @@ async fn open_session(
     (peer, session, sim.dialer, folders, files)
 }
 
+struct BurstFolders {
+    remote: DeviceId,
+}
+
+#[async_trait::async_trait]
+impl crate::net::session::FolderExchange for BurstFolders {
+    async fn advertise(&self, _peer: &DeviceId) -> Vec<FolderState> {
+        vec![peer_folder_entry(7, 1, None)]
+    }
+
+    fn shared(&self, peer: &DeviceId, folder: FolderId) -> bool {
+        *peer == self.remote && folder == PEER_FOLDER
+    }
+
+    fn watch(
+        &self,
+        _peer: &DeviceId,
+        _folder: FolderId,
+    ) -> Option<tokio::sync::watch::Receiver<FolderState>> {
+        None
+    }
+
+    async fn outbound(
+        &self,
+        _peer: &DeviceId,
+        _peer_entry: &FolderState,
+        _incremental: bool,
+    ) -> mpsc::Receiver<IndexBatch> {
+        let (tx, rx) = mpsc::channel(crate::net::session::OUTBOUND_CHANNEL);
+        tokio::spawn(async move {
+            for i in 0..5000u64 {
+                let mut batch = batch_for(PEER_FOLDER, Vec::new());
+                batch.last_seq = i;
+                if tx.send(batch).await.is_err() {
+                    return;
+                }
+            }
+        });
+        rx
+    }
+
+    async fn forward_batch(&self, _peer: &DeviceId, _batch: IndexBatch) {}
+}
+
 /// Table T1: session admission and enforcement, one row per peer behavior.
 #[tokio::test]
 async fn test_wire_session() {
     let remote = DeviceId::from_bytes([0x55; 32]);
-
     {
         let node = test_node().await;
         let (mut peer, session, _link, _folders, _files) = open_session(&node, remote).await;
@@ -57,7 +101,6 @@ async fn test_wire_session() {
         assert_eq!(end.sent, Some(Close::ProtocolError));
         drop(node);
     }
-
     {
         let node = test_node().await;
         let (mut peer, session, _link, _folders, _files) = open_session(&node, remote).await;
@@ -75,7 +118,6 @@ async fn test_wire_session() {
         assert_eq!(end.sent, None);
         drop(node);
     }
-
     {
         let (node, peer, session, link, ..) = session_pair(remote).await;
         for stream_type in [7u8, 8, STREAM_GIT] {
@@ -94,7 +136,6 @@ async fn test_wire_session() {
         );
         drop((peer, node));
     }
-
     {
         let (node, mut peer, session, _link, folders, _files) = session_pair(remote).await;
         let unshared = batch_for(UNSHARED_FOLDER, vec![file_info("a.txt", &[(1, 1)])]);
@@ -113,7 +154,6 @@ async fn test_wire_session() {
         );
         drop(node);
     }
-
     {
         let (node, mut peer, session, _link, folders, _files) = session_pair(remote).await;
         folders.share_with(remote, PEER_FOLDER).await;
@@ -133,7 +173,6 @@ async fn test_wire_session() {
         );
         drop(node);
     }
-
     {
         let (node, mut peer, session, _link, _folders, _files) = session_pair(remote).await;
         node.hold_folder(PEER_FOLDER, 1, 3).await;
@@ -159,7 +198,6 @@ async fn test_wire_session() {
         );
         drop(node);
     }
-
     {
         let (node, mut peer, session, _link, folders, _files) = session_pair(remote).await;
         folders.share_with(remote, PEER_FOLDER).await;
@@ -197,7 +235,6 @@ async fn test_wire_session() {
         );
         drop(node);
     }
-
     {
         let (node, mut peer, session, link, folders, _files) = session_pair(remote).await;
         folders.share_with(remote, PEER_FOLDER).await;
@@ -238,7 +275,6 @@ async fn test_wire_session() {
         );
         drop(node);
     }
-
     {
         let (node, peer, session, link, _folders, _files) = session_pair(remote).await;
         let mut hasher = blake3::Hasher::new();
@@ -260,7 +296,6 @@ async fn test_wire_session() {
         );
         drop((node, peer, session));
     }
-
     {
         let (node, peer, session, link, folders, files) = session_pair(remote).await;
         folders.share_with(remote, PEER_FOLDER).await;
@@ -284,7 +319,6 @@ async fn test_wire_session() {
         assert_eq!(sink.as_slice(), STREAM_SERVE_BYTES);
         drop((node, peer, session));
     }
-
     {
         let (node, peer, session, link, folders, _files) = session_pair(remote).await;
         folders.share_with(remote, PEER_FOLDER).await;
@@ -307,7 +341,6 @@ async fn test_wire_session() {
         );
         drop((node, peer, session));
     }
-
     {
         let (node, peer, session, link, folders, files) = session_pair(remote).await;
         folders.share_with(remote, PEER_FOLDER).await;
@@ -333,7 +366,6 @@ async fn test_wire_session() {
         );
         drop((node, peer, session));
     }
-
     {
         let (node, peer, session, link, folders, files) = session_pair(remote).await;
         folders.share_with(remote, PEER_FOLDER).await;
@@ -358,7 +390,6 @@ async fn test_wire_session() {
         );
         drop((node, peer, session));
     }
-
     {
         let (node, mut peer, session, _link, _folders, _files) = session_pair(remote).await;
         let payload = postcard::to_allocvec(&Close::Resync).expect("encode close");
@@ -368,7 +399,6 @@ async fn test_wire_session() {
         assert_eq!(end.sent, None);
         drop(node);
     }
-
     {
         let (node, mut peer, session, _link, _folders, _files) = session_pair(remote).await;
         let payload = postcard::to_allocvec(&Close::Normal).expect("encode close");
@@ -381,7 +411,6 @@ async fn test_wire_session() {
             "clean disconnect keeps no error record"
         );
     }
-
     {
         let node = test_node().await;
         let folders = StubFolders::new();
@@ -432,7 +461,6 @@ async fn test_wire_session() {
         drop((node, peer));
         let _ = timeout(WAIT, session.handle).await;
     }
-
     {
         let node = test_node().await;
         let folders = StubFolders::new();
@@ -483,7 +511,6 @@ async fn test_wire_session() {
         drop((node, peer));
         let _ = timeout(WAIT, session.handle).await;
     }
-
     {
         let node = test_node().await;
         let (mut peer, session, _link, _folders, _files) = open_session(&node, remote).await;
@@ -523,7 +550,6 @@ async fn test_wire_session() {
         drop((node, peer));
         let _ = timeout(WAIT, session.handle).await;
     }
-
     {
         let node = test_node().await;
         let a_remote = DeviceId::from_bytes([0x61; 32]);
@@ -551,7 +577,6 @@ async fn test_wire_session() {
         );
         drop((node, peer_a));
     }
-
     {
         let node = test_node().await;
         let batch = batch_for(PEER_FOLDER, vec![file_info("a.txt", &[(9, 1)])]);
@@ -581,7 +606,6 @@ async fn test_wire_session() {
         drop((node, peer));
         let _ = timeout(WAIT, session.handle).await;
     }
-
     {
         let node = test_node().await;
         let batch = batch_for(PEER_FOLDER, vec![file_info("a.txt", &[(9, 1)])]);
@@ -611,7 +635,6 @@ async fn test_wire_session() {
         drop((node, peer));
         let _ = timeout(WAIT, session.handle).await;
     }
-
     {
         let node = test_node().await;
         let (mut peer, session, _link, folders, _files) = sender_session(
@@ -659,7 +682,6 @@ async fn test_wire_session() {
         drop((node, peer));
         let _ = timeout(WAIT, session.handle).await;
     }
-
     {
         let node = test_node().await;
         node.store
@@ -700,7 +722,6 @@ async fn test_wire_session() {
         drop((node, peer));
         let _ = timeout(WAIT, session.handle).await;
     }
-
     {
         let node = test_node().await;
         node.store
@@ -727,7 +748,6 @@ async fn test_wire_session() {
         drop((node, peer));
         let _ = timeout(WAIT, session.handle).await;
     }
-
     {
         let node = test_node().await;
         node.hold_folder(PEER_FOLDER, 7, 10).await;
@@ -756,7 +776,6 @@ async fn test_wire_session() {
         drop((node, peer));
         let _ = timeout(WAIT, session.handle).await;
     }
-
     {
         let node = test_node().await;
         node.trust.pair(remote, "raw-peer").await.expect("pair");
@@ -811,7 +830,6 @@ async fn test_wire_session() {
         );
         drop((node, peer));
     }
-
     {
         let (node, mut peer, session, link, _folders, _files) = session_pair(remote).await;
         let mut probe = link.open_bi().await.expect("open ping stream");
@@ -829,7 +847,6 @@ async fn test_wire_session() {
         assert_eq!(end.sent, None, "a ping stream is not a violation");
         drop(node);
     }
-
     {
         let (node, peer, session, link, folders, files) = session_pair(remote).await;
         folders.share_with(remote, PEER_FOLDER).await;
@@ -857,5 +874,211 @@ async fn test_wire_session() {
             "rejected before any body byte reached the sink"
         );
         drop((node, peer, session));
+    }
+    {
+        let node = test_node().await;
+        let burst_remote = DeviceKey::generate().id();
+        node.trust
+            .pair(burst_remote, "raw-peer")
+            .await
+            .expect("pair");
+        let folders = Arc::new(BurstFolders {
+            remote: burst_remote,
+        });
+        let files = StubFiles::new();
+        let sim = pair();
+        let deps = crate::net::session::SessionDeps {
+            trust: node.trust.clone(),
+            store: node.store.clone(),
+            folders,
+            files,
+            sessions: node.sessions.clone(),
+            close_signal: node.close_signal.clone(),
+            config: node.config(),
+        };
+        let _session = tokio::spawn(crate::net::session::run(
+            Arc::new(sim.acceptor),
+            burst_remote,
+            false,
+            deps,
+        ));
+        let mut peer = RawPeer::open(&sim.dialer).await;
+        peer.send_hello(&hello_for("raw-peer", fresh_instance()))
+            .await;
+        peer.read_peer_exchange().await;
+        peer.send_folders(&Folders {
+            folders: vec![peer_folder_entry(7, 1, None)],
+            more: false,
+            partial: false,
+        })
+        .await;
+        let _ = timeout(Duration::from_millis(300), sleep(Duration::ZERO)).await;
+        let mut entry = peer_folder_entry(7, 2, None);
+        entry.restart = true;
+        peer.send_folders(&Folders {
+            folders: vec![entry],
+            more: false,
+            partial: true,
+        })
+        .await;
+        let mut n = 0usize;
+        loop {
+            match timeout(
+                Duration::from_millis(500),
+                crate::net::codec::read_frame(&mut peer.rx),
+            )
+            .await
+            {
+                Err(_) => break,
+                Ok(Err(e)) => {
+                    panic!("frame {n} after a displaced sender keeps the stream aligned: {e}")
+                }
+                Ok(Ok((tag, payload))) => {
+                    if tag == TAG_INDEX {
+                        postcard::from_bytes::<IndexBatch>(&payload)
+                            .expect("index frame decodes whole");
+                    }
+                    n += 1;
+                    if n > 20000 {
+                        break;
+                    }
+                }
+            }
+        }
+        assert!(
+            n > 1000,
+            "sender replacement between frames never splits a frame: {n}"
+        );
+        drop(node);
+    }
+    {
+        let node = test_node().await;
+        let (mut peer, session, _link, _folders, _files) = sender_session(
+            &node,
+            remote,
+            vec![peer_folder_entry(7, 1, None)],
+            Vec::new(),
+        )
+        .await;
+        peer.send_hello(&hello_for("raw-peer", fresh_instance()))
+            .await;
+        peer.read_peer_exchange().await;
+        let entry = FolderState {
+            folder_id: UNSHARED_FOLDER,
+            shared: true,
+            name_hint: "sneaky".to_string(),
+            index_id: 9,
+            max_seq: 0,
+            progress: None,
+            vouches: Vec::new(),
+            epoch: 1,
+            restart: false,
+            paused: false,
+        };
+        peer.send_folders(&Folders {
+            folders: vec![entry],
+            more: false,
+            partial: false,
+        })
+        .await;
+        let batch = batch_for(UNSHARED_FOLDER, vec![file_info("a.txt", &[(1, 1)])]);
+        for _ in 0..3 {
+            peer.send_batch(TAG_INDEX, &batch).await;
+        }
+        let end = expect_end(session).await;
+        assert_eq!(
+            end.sent,
+            Some(Close::ProtocolError),
+            "a peer-declared folder we never share cannot launder its batches"
+        );
+        drop((node, peer));
+    }
+    {
+        let node = test_node().await;
+        node.trust.pair(remote, "raw-peer").await.expect("pair");
+        let sim = crate::net::sim::pair();
+        let folders = StubFolders::new();
+        folders.share_with(remote, PEER_FOLDER).await;
+        folders
+            .set_advertise(remote, vec![peer_folder_entry(7, 1, None)])
+            .await;
+        let session = spawn_acceptor(
+            &node,
+            sim.acceptor,
+            remote,
+            folders.clone(),
+            StubFiles::new(),
+        )
+        .await;
+        sim.dialer.set_outbound(crate::net::sim::Sabotage {
+            delay_ms: Some(1),
+            ..crate::net::sim::Sabotage::default()
+        });
+        let mut peer = RawPeer::open(&sim.dialer).await;
+        peer.send_hello(&hello_for("raw-peer", fresh_instance()))
+            .await;
+        peer.read_peer_exchange().await;
+        peer.send_folders(&Folders {
+            folders: vec![peer_folder_entry(7, 1, None)],
+            more: false,
+            partial: false,
+        })
+        .await;
+        let total = 500usize;
+        let send_budget = Duration::from_millis(300);
+        for i in 0..total {
+            let mut batch = batch_for(PEER_FOLDER, vec![file_info("a.txt", &[(1, 1)])]);
+            batch.last_seq = i as u64;
+            let started = std::time::Instant::now();
+            timeout(send_budget, peer.send_batch(TAG_INDEX_UPDATE, &batch))
+                .await
+                .expect("batch send is not stalled by the sim pipeline");
+            let took = started.elapsed();
+            assert!(
+                took < Duration::from_millis(250),
+                "batch {i} send took {took:?}; a writer parked on a full pipeline must wake as the pipeline drains"
+            );
+        }
+        let payload = postcard::to_allocvec(&Close::Normal).expect("encode close");
+        timeout(send_budget, peer.send_unchecked_frame(TAG_CLOSE, &payload))
+            .await
+            .expect("close send is not stalled by the sim pipeline");
+        let end = timeout(WAIT, expect_end(session))
+            .await
+            .expect("session ends");
+        assert_eq!(
+            end.received,
+            Some(Close::Normal),
+            "writer wakes after the pipeline drains: {:?}",
+            end.problem
+        );
+        assert_eq!(
+            folders.forwarded().await.len(),
+            total,
+            "every batch of a saturated pipeline is forwarded"
+        );
+        drop(node);
+    }
+    {
+        let (node, _peer, _session, link, _folders, _files) = session_pair(remote).await;
+        let mut probe = link
+            .open_bi()
+            .await
+            .expect("open ping stream during exchange");
+        probe
+            .0
+            .write_all(&[STREAM_PING, 0x5A])
+            .await
+            .expect("write ping");
+        let mut echoed = [0u8; 1];
+        timeout(WAIT, probe.1.read_exact(&mut echoed))
+            .await
+            .expect("ping echoed while the session is still exchanging")
+            .expect("read pong");
+        assert_eq!(
+            echoed[0], 0x5A,
+            "streams are accepted from claim time, not only in steady state"
+        );
+        drop(node);
     }
 }

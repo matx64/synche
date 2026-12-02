@@ -21,10 +21,15 @@ pub const TRANSFER_CHUNK: usize = 256 * 1024;
 pub const TRANSFER_STALL: Duration = Duration::from_secs(60);
 pub const PING_TIMEOUT: Duration = Duration::from_secs(10);
 
+pub const PING_PERMITS: usize = 4;
+
+#[derive(Clone)]
 pub struct DepsForStreams {
     pub folders: Arc<dyn FolderExchange>,
     pub files: Arc<dyn FileServer>,
     pub close_signal: CloseSignal,
+    pub permits: Arc<Semaphore>,
+    pub ping_permits: Arc<Semaphore>,
 }
 
 #[async_trait]
@@ -43,7 +48,6 @@ pub(super) async fn dispatch_stream(
     deps: DepsForStreams,
     peer: DeviceId,
     violations: Violations,
-    permits: Arc<Semaphore>,
     tx: BoxSend,
     mut rx: BoxRecv,
 ) {
@@ -52,11 +56,9 @@ pub(super) async fn dispatch_stream(
         return;
     }
     match type_byte[0] {
-        STREAM_FILE => {
-            serve_transfer(&deps, peer, violations, permits, tx, rx).await;
-        }
+        STREAM_FILE => serve_transfer(&deps, peer, violations, tx, rx).await,
         STREAM_PING => {
-            let Some(_permit) = permits.acquire().await.ok() else {
+            let Some(_permit) = deps.ping_permits.acquire().await.ok() else {
                 return;
             };
             let mut tx = tx;
@@ -70,14 +72,16 @@ pub(super) async fn dispatch_stream(
             let _ = tx.write_all(&payload).await;
         }
         STREAM_GIT => {
-            drop(tx);
+            let mut tx = tx;
+            tx.reset_stream();
             tracing::warn!("peer opened a git stream without the git capability");
             if violations.record("git stream without the capability").await {
                 deps.close_signal.signal(Close::ProtocolError);
             }
         }
         other => {
-            drop(tx);
+            let mut tx = tx;
+            tx.reset_stream();
             tracing::warn!("peer opened a stream of unknown type {other}");
             if violations.record("unknown stream type").await {
                 deps.close_signal.signal(Close::ProtocolError);
@@ -90,7 +94,6 @@ async fn serve_transfer(
     deps: &DepsForStreams,
     peer: DeviceId,
     violations: Violations,
-    permits: Arc<Semaphore>,
     tx: BoxSend,
     mut rx: BoxRecv,
 ) {
@@ -116,7 +119,7 @@ async fn serve_transfer(
             return;
         }
     };
-    let Some(_permit) = permits.acquire().await.ok() else {
+    let Some(_permit) = deps.permits.acquire().await.ok() else {
         let _ = respond(&mut tx, &Response::Busy).await;
         return;
     };
