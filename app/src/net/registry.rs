@@ -23,6 +23,18 @@ struct LiveSession {
     eject_reason: Arc<StdMutex<Option<Close>>>,
 }
 
+impl LiveSession {
+    fn eject_with(&self, reason: Close) {
+        {
+            let mut slot = self.eject_reason.lock().expect("eject reason lock");
+            if slot.is_none() || reason == Close::NotTrusted {
+                *slot = Some(reason);
+            }
+        }
+        self.eject.notify_waiters();
+    }
+}
+
 pub enum Claim {
     Keeper(ClaimHandle),
     Loser(Close),
@@ -82,9 +94,9 @@ impl SessionSet {
         })
     }
 
-    pub async fn note_revoked(&self, key: &DeviceId) {
+    pub fn note_revoked(&self, key: &DeviceId) {
         self.revoked.lock().expect("revoked set lock").insert(*key);
-        self.eject_revoked(key).await;
+        self.eject_revoked(key);
     }
 
     pub fn clear_revoked(&self, key: &DeviceId) {
@@ -95,7 +107,7 @@ impl SessionSet {
         self.revoked.lock().expect("revoked set lock").contains(key)
     }
 
-    async fn eject_revoked(&self, key: &DeviceId) {
+    fn eject_revoked(&self, key: &DeviceId) {
         let existing = self
             .live
             .lock()
@@ -103,8 +115,7 @@ impl SessionSet {
             .get(key)
             .cloned();
         if let Some(session) = existing {
-            *session.eject_reason.lock().expect("eject reason lock") = Some(Close::NotTrusted);
-            session.eject.notify_waiters();
+            session.eject_with(Close::NotTrusted);
         }
     }
 
@@ -125,7 +136,7 @@ impl SessionSet {
         deadline: Instant,
     ) -> Claim {
         if self.is_revoked(key) {
-            self.eject_revoked(key).await;
+            self.eject_revoked(key);
             return Claim::Loser(Close::NotTrusted);
         }
         let mut decision = None;
@@ -142,7 +153,7 @@ impl SessionSet {
         }
         let decision = decision.unwrap_or(Claim::Loser(Close::Duplicate));
         if self.is_revoked(key) {
-            self.eject_revoked(key).await;
+            self.eject_revoked(key);
             return Claim::Loser(Close::NotTrusted);
         }
         decision
@@ -184,9 +195,7 @@ impl SessionSet {
                 .await
                 .is_ok_and(|pong| pong.is_ok());
             if !alive {
-                return self
-                    .replace(key, instance, outbound, link, Close::Duplicate, &existing)
-                    .await;
+                return self.replace(key, instance, outbound, link, Close::Duplicate, &existing);
             }
             if existing.outbound == outbound {
                 return Some(Claim::Loser(Close::Duplicate));
@@ -201,7 +210,6 @@ impl SessionSet {
                 return Some(Claim::Loser(Close::Duplicate));
             }
             self.replace(key, instance, outbound, link, Close::Duplicate, &existing)
-                .await
         } else {
             let alive = timeout(self.ping_window, probe_pong(&existing.link))
                 .await
@@ -225,11 +233,8 @@ impl SessionSet {
                     Close::DuplicateIdentity,
                     &existing,
                 )
-                .await
             } else {
-                *existing.eject_reason.lock().expect("eject reason lock") =
-                    Some(Close::DuplicateIdentity);
-                existing.eject.notify_waiters();
+                existing.eject_with(Close::DuplicateIdentity);
                 self.errors
                     .lock()
                     .expect("session errors lock")
@@ -239,7 +244,7 @@ impl SessionSet {
         }
     }
 
-    async fn replace(
+    fn replace(
         &self,
         key: &DeviceId,
         instance: [u8; 16],
@@ -279,8 +284,7 @@ impl SessionSet {
         } else {
             ejected_with
         };
-        *previous.eject_reason.lock().expect("eject reason lock") = Some(reason);
-        previous.eject.notify_waiters();
+        previous.eject_with(reason);
         keeper.map(Claim::Keeper)
     }
 }

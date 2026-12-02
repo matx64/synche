@@ -143,12 +143,20 @@ async fn serve_transfer(
     if respond(&mut tx, &Response::Ok { size }).await.is_err() {
         return;
     }
-    if let Err(e) = files
-        .stream(request.folder_id, &request.hash, request.offset, &mut tx)
-        .await
-    {
-        tracing::warn!("serving content failed: {e}");
-        return;
+    let streamed = tokio::select! {
+        result = files.stream(request.folder_id, &request.hash, request.offset, &mut tx) => Some(result),
+        _ = close_signal.wait() => None,
+    };
+    match streamed {
+        None => {
+            tx.reset_stream();
+            return;
+        }
+        Some(Err(e)) => {
+            tracing::warn!("serving content failed: {e}");
+            return;
+        }
+        Some(Ok(())) => {}
     }
     let _ = tx.shutdown().await;
 }

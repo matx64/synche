@@ -639,7 +639,7 @@ async fn test_admission_and_pairing() {
         let mut p1 = RawPeer::open(&sim1.dialer).await;
         p1.handshake(&hello_for("revoked-mid", fresh_instance()))
             .await;
-        node.sessions.note_revoked(&remote).await;
+        node.sessions.note_revoked(&remote);
         let end1 = expect_end(s1).await;
         assert_eq!(
             end1.sent,
@@ -687,7 +687,7 @@ async fn test_admission_and_pairing() {
         peer.send_hello(&hello_for("revoked-early", fresh_instance()))
             .await;
         peer.read_peer_exchange().await;
-        node.sessions.note_revoked(&remote).await;
+        node.sessions.note_revoked(&remote);
         let end = expect_end(session).await;
         assert_eq!(
             end.sent,

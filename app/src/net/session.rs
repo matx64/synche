@@ -516,6 +516,7 @@ async fn exchange(
         Ok(Ok(ready)) => ready,
         Ok(Err(end)) => return end,
         Err(close) => {
+            rt.close_signal.signal(close);
             let deadline = *rt.closing_at.get_or_init(|| Instant::now() + CLOSE_DRAIN);
             let sent = match timeout_at(deadline, control.writer().send(TAG_CLOSE, &close)).await {
                 Ok(Ok(())) => Some(close),
@@ -673,6 +674,7 @@ async fn close_after_cancel(
     rt: &SessionRuntime,
     close: Close,
 ) -> Option<Close> {
+    rt.close_signal.signal(close);
     state.cancel_senders();
     let deadline = *rt.closing_at.get_or_init(|| Instant::now() + CLOSE_DRAIN);
     let _ = timeout_at(deadline, async {
