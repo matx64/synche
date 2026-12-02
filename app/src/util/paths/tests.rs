@@ -1,0 +1,174 @@
+use super::*;
+
+fn rel(path: &str) -> RelativePath {
+    RelativePath::try_new(path).unwrap()
+}
+
+const HASH: [u8; 32] = [7u8; 32];
+const DEVICE: &str = "abcdefgh1345";
+
+fn long_stem(bytes: usize) -> String {
+    let mut stem = String::new();
+    while stem.len() < bytes {
+        stem.push('a');
+    }
+    stem
+}
+
+#[test]
+fn paths_and_conflict_names() {
+    for path in [
+        "",
+        "/tmp/file",
+        "..",
+        "../file",
+        "../etc/passwd",
+        "a/../../b",
+        "sync/../../file",
+        "a\\b\\c",
+        "a/b\\c",
+        "a\0b",
+        "sync/\0",
+    ] {
+        assert!(
+            RelativePath::try_new(path).is_err(),
+            "expected reject: {path:?}"
+        );
+    }
+    for path in ["sync", "sync/file.txt", "sync/nested/file.txt"] {
+        assert!(rel(path).is_safe_sync_path(), "{path}");
+    }
+    assert!(
+        RelativePath::try_new(&long_stem(256)).is_err(),
+        "component above 255 bytes"
+    );
+    assert!(
+        rel(&long_stem(255)).is_safe_sync_path(),
+        "component at 255 bytes"
+    );
+    let deep = format!("{}/{}", long_stem(100), long_stem(4000));
+    assert!(
+        RelativePath::try_new(&deep).is_err(),
+        "path above 4096 bytes"
+    );
+
+    for origin in [
+        "reports/img.jpg",
+        "reports/README",
+        "reports/2024/archive.tar.gz",
+    ] {
+        let origin = rel(origin);
+        let copy = origin.conflict_file_name(1_717_000_000_000, DEVICE, &HASH);
+        assert!(copy.is_conflict_file(), "{copy}");
+        assert_eq!(copy.conflict_origin().as_ref(), Some(&origin), "{copy}");
+    }
+
+    let copy = rel("reports/img.jpg");
+    let copy_of_copy = copy.conflict_file_name(42, DEVICE, &HASH);
+    assert!(copy_of_copy.is_conflict_file(), "{copy_of_copy}");
+    assert_eq!(
+        copy_of_copy.conflict_origin().as_ref(),
+        Some(&copy),
+        "conflict of a conflict parses to the previous copy"
+    );
+
+    for path in [
+        "sync/foo_CONFLICT_notvalid.txt",
+        "sync/foo_CONFLICT_abc_abcdefgh1234_a1b2c3d4.txt",
+        "sync/foo_CONFLICT_123_abcdefgh1234_zzzzzzzz.txt",
+        "sync/foo_CONFLICT_123_abcdefgh1234_a1b2c3d.txt",
+        "sync/foo_CONFLICT_123_abcdefgh1234_a1b2c3d4_999999.txt",
+        "sync/foo_CONFLICT_123_abcdefgh1234_a1b2c3d4_.txt",
+        "sync/photo.png",
+    ] {
+        let path = rel(path);
+        assert!(!path.is_conflict_file(), "should not detect: {path}");
+        assert_eq!(path.conflict_origin(), None, "{path}");
+    }
+
+    let multi = format!("{}é{}", long_stem(199), long_stem(49));
+    assert_eq!(multi.len(), 250, "origin name is 250 bytes");
+    let multi_path = rel(&format!("reports/{multi}.txt"));
+    let copy = multi_path.conflict_file_name(4_000_000_000, DEVICE, &HASH);
+    let name = copy.as_str().rsplit('/').next().unwrap();
+    assert!(
+        name.len() <= 255,
+        "copy name within 255 bytes: {}",
+        name.len()
+    );
+    assert!(copy.is_conflict_file(), "{copy}");
+    assert_eq!(
+        copy.conflict_origin().as_ref(),
+        Some(&multi_path.conflict_trunc()),
+        "cut on a character boundary, extension kept"
+    );
+    assert!(multi_path.conflict_trunc().as_str().ends_with(".txt"));
+
+    let deep_dir = std::iter::repeat_n(long_stem(250), 15)
+        .chain(std::iter::once(long_stem(150)))
+        .collect::<Vec<_>>()
+        .join("/");
+    let near_cap = rel(&format!("{deep_dir}/{}", long_stem(170)));
+    assert!(
+        RelativePath::try_new(near_cap.as_str()).is_ok(),
+        "origin path near 4096 bytes"
+    );
+    let copy = near_cap.conflict_file_name(1, DEVICE, &HASH);
+    assert!(
+        copy.as_str().len() <= 4096,
+        "copy path within 4096 bytes: {}",
+        copy.as_str().len()
+    );
+    let name = copy.as_str().rsplit('/').next().unwrap();
+    assert!(
+        name.len() <= 255,
+        "copy name within 255 bytes: {}",
+        name.len()
+    );
+
+    let long_origin = rel(&format!("reports/{}.txt", long_stem(204)));
+    let copy = long_origin.conflict_file_name(1, DEVICE, &HASH);
+    let mut with_n = copy.as_str().to_string();
+    with_n.replace_range(
+        with_n.rfind('.').expect("copy keeps its extension")..,
+        "_99999.txt",
+    );
+    let with_n = rel(&with_n);
+    assert!(with_n.is_conflict_file(), "{with_n}");
+    assert!(
+        with_n.as_str().rsplit('/').next().unwrap().len() <= 255,
+        "truncated copy with _99999 stays within 255 bytes"
+    );
+    assert_eq!(
+        with_n.conflict_origin().as_ref(),
+        Some(&long_origin.conflict_trunc()),
+        "conflict_origin returns trunc(P) for a truncated copy"
+    );
+
+    let trunc = multi_path.conflict_trunc();
+    let four_digit = multi_path.conflict_file_name(4_000_000_000, DEVICE, &HASH);
+    let negative = multi_path.conflict_file_name(-5, DEVICE, &HASH);
+    assert_eq!(
+        four_digit.conflict_origin().as_ref(),
+        Some(&trunc),
+        "4-digit ms"
+    );
+    assert_eq!(
+        negative.conflict_origin().as_ref(),
+        Some(&trunc),
+        "negative mtime"
+    );
+    let negative_name = negative.as_str().rsplit('/').next().unwrap();
+    assert!(
+        negative_name.contains("_CONFLICT_0_"),
+        "negative mtime is written as 0, got {negative_name}"
+    );
+
+    let nfd = "cafe\u{0301}.txt";
+    let normalized = RelativePath::try_new(nfd).unwrap();
+    assert_eq!(
+        normalized.as_str(),
+        "caf\u{e9}.txt",
+        "NFD input becomes NFC"
+    );
+}

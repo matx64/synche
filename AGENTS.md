@@ -39,7 +39,18 @@ It runs `fmt-check` (rustfmt), `lint` (`cargo clippy -p synche --all-targets --l
 
 ## Architecture
 
-Single Cargo workspace (root `Cargo.toml`) with one member crate at `app/`. Rust source lives under `app/src/` and follows a **hexagonal / ports-and-adapters** layout. Read this section before navigating individual files — the layer boundaries matter.
+Single Cargo workspace (root `Cargo.toml`) with one member crate at `app/`. The crate has two targets: the 0.0.x **binary** (`app/src/main.rs`, still the only wired code) and a **library** (`app/src/lib.rs`) hosting the 0.1.0 core rewrite (`docs/design/0001-core-v1.md`) as it lands milestone by milestone. The lib modules are **not yet wired** into the binary — the binary keeps running the 0.0.x paths until the rework's final milestone. Never add `#[allow(...)]` (dead_code included) to keep unwired lib code quiet; the `pub mod` declarations are the intended sink. Rust source lives under `app/src/` and the 0.0.x code follows a **hexagonal / ports-and-adapters** layout. Read this section before navigating individual files — the layer boundaries matter.
+
+### Core v1 foundations (milestone 2a, lib target only)
+
+- `app/src/model/` — pure data model: `FileInfo`, `Version` (vector over `ReplicaId`), `ReplicaRecord` (Ed25519-signed, `ReplicaId = BLAKE3(device || nonce)[0..8]`, message prefix `synche-replica-v1`), compare/merge/winner per doc sections 7.4/10.1, and the H1–H4 hostile-peer rules. No I/O, no async.
+- `app/src/util/` — `paths` (the `RelativePath` successor: NFC normalization, 4096-byte path / 255-byte component caps, conflict-copy name build/parse with the fixed 51-byte trunc reserve and `_<n>` suffix, z-base-32 short-id encode/decode for `DeviceId` text forms) and `hash` (BLAKE3 with the before/after `(dev, inode, size, mtime_ns, ctime_ns)` signature retry returning the validated signature).
+- `app/src/store/` — sqlx SQLite store, schema v1 (`docs/design` section 13.2), WAL + `synchronous=FULL` + `foreign_keys=ON`, device generation token (`meta.generation` + `<data dir>/generation`, written outside-first), lazy per-open replica (`author_counter` creates it on first draw), unclean-open holdoff, `index_sent`/`records_sent` with max semantics (id change replaces), tombstone UPSERT keeping the original `tombstoned_at`, GC, and the 0.0.x `data.db` → `data.db.0.0.x.bak` move.
+- `app/src/config/` — `toml_edit` load/save preserving unknown keys and comments; 0.0.x upgrade (13.3): backup to `config.toml.0.0.x.bak`, drop `[[directory]]` (names reported) and `[ports] presence`/`transport` (warned).
+
+**sqlx**: the whole crate is on sqlx 0.9 (both targets share one libsqlite3-sys). New deps beyond the 0.0.x set: `blake3`, `postcard`, `toml_edit`, `unicode-normalization`, `ed25519-dalek`, `thiserror`, `getrandom`.
+
+The v1 test areas and their budgets: `app/src/model` 2, `app/src/util` 1, `app/src/store` 1, `app/src/config` 1 (doc tables T3, T4, T8, T8b). The budgets for the remaining v1 areas land as those modules do.
 
 ### Layers
 
