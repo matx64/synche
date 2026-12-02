@@ -314,6 +314,27 @@ pub fn short_id(bytes: &[u8]) -> String {
     out
 }
 
+pub fn device_id_text(id: DeviceId) -> String {
+    let mut out = String::with_capacity(52);
+    let mut bits = 0u32;
+    let mut acc = 0u32;
+    for &byte in id.as_bytes() {
+        acc = (acc << 8) | byte as u32;
+        bits += 8;
+        while bits >= 5 {
+            bits -= 5;
+            let index = ((acc >> bits) & 0x1f) as usize;
+            out.push(SHORT_ID_ALPHABET[index] as char);
+        }
+    }
+    if bits > 0 {
+        let index = ((acc << (5 - bits)) & 0x1f) as usize;
+        out.push(SHORT_ID_ALPHABET[index] as char);
+    }
+    debug_assert_eq!(out.len(), 52);
+    out
+}
+
 pub fn device_id_from_text(text: &str) -> Option<[u8; 32]> {
     if text.is_empty() || text.len() > 52 || !text.bytes().all(|b| SHORT_ID_ALPHABET.contains(&b)) {
         return None;

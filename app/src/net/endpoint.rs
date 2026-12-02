@@ -1,0 +1,99 @@
+use super::link::IrohLink;
+use crate::identity::DeviceKey;
+use crate::model::DeviceId;
+use iroh::endpoint::presets;
+use iroh::endpoint::{IdleTimeout, QuicTransportConfig};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::time::Duration;
+use thiserror::Error;
+
+pub const ALPN: &[u8] = b"synche/1";
+pub const DEFAULT_SYNC_PORT: u16 = 42882;
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Error)]
+pub enum EndpointError {
+    #[error("the QUIC idle timeout does not fit the varint bound")]
+    IdleTimeout,
+    #[error("remote id is not a valid endpoint id")]
+    BadRemoteId,
+    #[error(transparent)]
+    Bind(#[from] iroh::endpoint::BindError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+pub fn endpoint_id(id: DeviceId) -> Result<iroh::PublicKey, iroh::KeyParsingError> {
+    iroh::PublicKey::from_bytes(id.as_bytes())
+}
+
+pub struct NetEndpoint {
+    inner: iroh::Endpoint,
+    id: DeviceId,
+}
+
+impl NetEndpoint {
+    pub async fn bind(key: &DeviceKey, port: u16) -> Result<Self, EndpointError> {
+        let idle = IdleTimeout::try_from(IDLE_TIMEOUT).map_err(|_| EndpointError::IdleTimeout)?;
+        let transport = QuicTransportConfig::builder()
+            .keep_alive_interval(KEEPALIVE_INTERVAL)
+            .max_idle_timeout(Some(idle))
+            .build();
+        let inner = iroh::Endpoint::builder(presets::Minimal)
+            .secret_key(key.iroh_secret())
+            .alpns(vec![ALPN.to_vec()])
+            .relay_mode(iroh::RelayMode::Disabled)
+            .transport_config(transport)
+            .bind_addr(SocketAddr::new(IpAddr::from(Ipv4Addr::UNSPECIFIED), port))
+            .map_err(|e| io::Error::other(e.to_string()))?
+            .bind()
+            .await?;
+        Ok(Self {
+            inner,
+            id: key.id(),
+        })
+    }
+
+    pub fn id(&self) -> DeviceId {
+        self.id
+    }
+
+    pub async fn connect(
+        &self,
+        remote: DeviceId,
+        addresses: &[SocketAddr],
+    ) -> Result<IrohLink, EndpointError> {
+        let key = endpoint_id(remote).map_err(|_| EndpointError::BadRemoteId)?;
+        let mut addr = iroh::EndpointAddr::new(key);
+        for address in addresses {
+            addr = addr.with_ip_addr(*address);
+        }
+        let conn = self
+            .inner
+            .connect(addr, ALPN)
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        Ok(IrohLink::new(conn))
+    }
+
+    pub async fn next_connection(
+        &self,
+    ) -> Option<Result<IrohLink, iroh::endpoint::ConnectingError>> {
+        loop {
+            let incoming = self.inner.accept().await?;
+            match incoming.await {
+                Ok(conn) => return Some(Ok(IrohLink::new(conn))),
+                Err(e) => {
+                    tracing::warn!("iroh connection failed during handshake: {e}");
+                    continue;
+                }
+            }
+        }
+    }
+
+    pub async fn close(&self) {
+        self.inner.close().await;
+    }
+}

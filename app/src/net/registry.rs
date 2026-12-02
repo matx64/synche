@@ -1,0 +1,214 @@
+//! One live session per remote device: claims, simultaneous-dial collapse,
+//! and duplicate-identity handling.
+
+use super::link::Link;
+use super::messages::Close;
+use crate::model::DeviceId;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+use tokio::sync::{Mutex as TokioMutex, Notify};
+use tokio::time::timeout;
+
+pub const DUPLICATE_PING_WINDOW: Duration = Duration::from_secs(5);
+pub const DUPLICATED_IDENTITY_ERROR: &str = "duplicated identity";
+
+#[derive(Clone)]
+struct LiveSession {
+    instance: [u8; 16],
+    outbound: bool,
+    link: Arc<dyn Link>,
+    eject: Arc<Notify>,
+    eject_reason: Arc<TokioMutex<Option<Close>>>,
+}
+
+pub enum Claim {
+    Keeper(ClaimHandle),
+    Loser(Close),
+}
+
+pub struct ClaimHandle {
+    key: DeviceId,
+    eject: Arc<Notify>,
+    eject_reason: Arc<TokioMutex<Option<Close>>>,
+    live: Arc<StdMutex<HashMap<DeviceId, LiveSession>>>,
+}
+
+impl ClaimHandle {
+    pub async fn ejected(&self) -> Close {
+        loop {
+            let notified = self.eject.notified();
+            if let Some(close) = *self.eject_reason.lock().await {
+                return close;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl Drop for ClaimHandle {
+    fn drop(&mut self) {
+        if let Ok(mut live) = self.live.lock()
+            && let Some(existing) = live.get(&self.key)
+            && Arc::ptr_eq(&existing.eject, &self.eject)
+        {
+            live.remove(&self.key);
+        }
+    }
+}
+
+pub struct SessionSet {
+    local: DeviceId,
+    ping_window: Duration,
+    live: Arc<StdMutex<HashMap<DeviceId, LiveSession>>>,
+    errors: Arc<StdMutex<HashMap<DeviceId, String>>>,
+}
+
+impl SessionSet {
+    pub fn new(local: DeviceId) -> Arc<Self> {
+        Self::with_ping_window(local, DUPLICATE_PING_WINDOW)
+    }
+
+    pub fn with_ping_window(local: DeviceId, window: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            local,
+            ping_window: window,
+            live: Arc::new(StdMutex::new(HashMap::new())),
+            errors: Arc::new(StdMutex::new(HashMap::new())),
+        })
+    }
+
+    pub fn error(&self, key: &DeviceId) -> Option<String> {
+        self.errors
+            .lock()
+            .expect("session errors lock")
+            .get(key)
+            .cloned()
+    }
+
+    pub async fn claim(
+        &self,
+        key: &DeviceId,
+        instance: [u8; 16],
+        outbound: bool,
+        link: Arc<dyn Link>,
+    ) -> Claim {
+        let existing = {
+            let mut live = self.live.lock().expect("session set lock");
+            match live.get(key) {
+                None => {
+                    let session = LiveSession {
+                        instance,
+                        outbound,
+                        link: link.clone(),
+                        eject: Arc::new(Notify::new()),
+                        eject_reason: Arc::new(TokioMutex::new(None)),
+                    };
+                    let handle = ClaimHandle {
+                        key: *key,
+                        eject: session.eject.clone(),
+                        eject_reason: session.eject_reason.clone(),
+                        live: self.live.clone(),
+                    };
+                    live.insert(*key, session);
+                    self.errors.lock().expect("session errors lock").remove(key);
+                    return Claim::Keeper(handle);
+                }
+                Some(existing) => existing.clone(),
+            }
+        };
+        if existing.instance == instance {
+            if existing.outbound == outbound {
+                return Claim::Loser(Close::Duplicate);
+            }
+            let self_is_smaller = self.local.as_bytes() < key.as_bytes();
+            let existing_survives = if self_is_smaller {
+                existing.outbound
+            } else {
+                !existing.outbound
+            };
+            if existing_survives {
+                return Claim::Loser(Close::Duplicate);
+            }
+            self.replace(key, instance, outbound, link, Close::Duplicate, &existing)
+                .await
+        } else {
+            let dead = timeout(self.ping_window, existing.link.closed())
+                .await
+                .is_ok();
+            let still_same = self
+                .live
+                .lock()
+                .expect("session set lock")
+                .get(key)
+                .is_some_and(|current| Arc::ptr_eq(&current.link, &existing.link));
+            if !still_same {
+                return Claim::Loser(Close::Duplicate);
+            }
+            if dead {
+                self.replace(
+                    key,
+                    instance,
+                    outbound,
+                    link,
+                    Close::DuplicateIdentity,
+                    &existing,
+                )
+                .await
+            } else {
+                *existing.eject_reason.lock().await = Some(Close::DuplicateIdentity);
+                existing.eject.notify_one();
+                self.errors
+                    .lock()
+                    .expect("session errors lock")
+                    .insert(*key, DUPLICATED_IDENTITY_ERROR.to_string());
+                Claim::Loser(Close::DuplicateIdentity)
+            }
+        }
+    }
+
+    async fn replace(
+        &self,
+        key: &DeviceId,
+        instance: [u8; 16],
+        outbound: bool,
+        link: Arc<dyn Link>,
+        ejected_with: Close,
+        previous: &LiveSession,
+    ) -> Claim {
+        {
+            let mut live = self.live.lock().expect("session set lock");
+            let displaced = live
+                .get(key)
+                .is_some_and(|current| !Arc::ptr_eq(&current.link, &previous.link));
+            if displaced {
+                return Claim::Loser(Close::Duplicate);
+            }
+            live.insert(
+                *key,
+                LiveSession {
+                    instance,
+                    outbound,
+                    link,
+                    eject: Arc::new(Notify::new()),
+                    eject_reason: Arc::new(TokioMutex::new(None)),
+                },
+            );
+        }
+        *previous.eject_reason.lock().await = Some(ejected_with);
+        previous.eject.notify_one();
+        let handle = {
+            let live = self.live.lock().expect("session set lock");
+            let Some(inserted) = live.get(key) else {
+                return Claim::Loser(Close::Duplicate);
+            };
+            ClaimHandle {
+                key: *key,
+                eject: inserted.eject.clone(),
+                eject_reason: inserted.eject_reason.clone(),
+                live: self.live.clone(),
+            }
+        };
+        Claim::Keeper(handle)
+    }
+}
