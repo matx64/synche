@@ -22,7 +22,7 @@ Synche is primarily written in Rust with a simple web frontend.
 
 ### Prerequisites
 
-- [Rust and Cargo](https://rustup.rs/) (version 1.88 or later — see `rust-version` in `app/Cargo.toml`)
+- [Rust and Cargo](https://rustup.rs/) (version 1.94 or later — see `rust-version` in `app/Cargo.toml`)
 - [Git](https://git-scm.com/downloads)
 - [Just](https://github.com/casey/just) (runs the development recipes and the pre-commit hook)
 - [Watchexec](https://github.com/watchexec/watchexec) (optional, only for `just dev`)

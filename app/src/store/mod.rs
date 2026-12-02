@@ -1,0 +1,576 @@
+mod schema;
+
+use crate::model::{
+    DeviceId, FileInfo, FolderId, MAX_ISSUABLE_COUNTER, REPLICA_CAP, RecordError, ReplicaId,
+    ReplicaRecord,
+};
+use crate::util::hash::FileSignature;
+use crate::util::paths::RelativePath;
+use queries::{
+    GenerationFile, connect, create_schema, file_row_from_row, folder_to_blob, hold_off_for,
+    insert_records, kind_to_int, meta_int, meta_u64, prepare_store_file, random_u64,
+    read_generation, record_count, replica_record_from_row, set_meta, set_meta_generation_in_tx,
+    set_meta_in_tx, set_meta_u64, set_meta_u64_in_tx, table_exists, u128_to_blob, write_generation,
+};
+use sqlx::{Pool, Row, Sqlite};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use thiserror::Error;
+use tokio::sync::Mutex;
+
+mod queries;
+
+pub const SCHEMA_VERSION: i64 = 1;
+
+const DB_FILE: &str = "data.db";
+const GENERATION_FILE: &str = "generation";
+const LEGACY_BAK_SUFFIX: &str = ".0.0.x.bak";
+const CORRUPT_BAK_SUFFIX: &str = ".corrupt.bak";
+pub trait Signer: Send + Sync {
+    fn sign(&self, msg: &[u8]) -> [u8; 64];
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct StoreLimits {
+    pub replica_cap: u64,
+}
+
+impl Default for StoreLimits {
+    fn default() -> Self {
+        Self {
+            replica_cap: REPLICA_CAP,
+        }
+    }
+}
+
+#[derive(Error, Debug)]
+pub enum StoreError {
+    #[error("store schema version {found} is newer than this binary supports ({supported})")]
+    NewerSchema { found: i64, supported: i64 },
+    #[error("own replica record signature failed verification")]
+    BadOwnRecord,
+    #[error("replica id {0:x} is already stored with a different (device, nonce) record")]
+    RecordCollision(ReplicaId),
+    #[error("replica limit reached")]
+    ReplicaLimit,
+    #[error("authoring held off for another {ms} ms")]
+    HeldOff { ms: i64 },
+    #[error(transparent)]
+    Sql(#[from] sqlx::Error),
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    #[error(transparent)]
+    Encoding(#[from] postcard::Error),
+    #[error("authoring counter reached the poison floor; no further counters can be issued")]
+    CounterExhausted,
+    #[error("entropy source unavailable")]
+    Entropy,
+}
+
+pub struct VerifiedRecord {
+    record: ReplicaRecord,
+    replica_id: ReplicaId,
+}
+
+impl VerifiedRecord {
+    pub fn verify(record: ReplicaRecord) -> Result<Self, RecordError> {
+        let replica_id = record.verify()?;
+        Ok(Self { record, replica_id })
+    }
+
+    pub fn replica_id(&self) -> ReplicaId {
+        self.replica_id
+    }
+
+    pub fn record(&self) -> &ReplicaRecord {
+        &self.record
+    }
+}
+
+pub struct Store {
+    pool: Pool<Sqlite>,
+    device: DeviceId,
+    signer: Arc<dyn Signer>,
+    replica: Mutex<Option<ReplicaId>>,
+    counter: AtomicU64,
+    records_id: AtomicU64,
+    records_id_lock: Mutex<()>,
+    generation: u64,
+    opened_at_ms: i64,
+    hold_off_ms: i64,
+    limits: StoreLimits,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store")
+            .field("records_id", &self.records_id.load(Ordering::Relaxed))
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Store {
+    pub async fn open(
+        data_dir: &Path,
+        device: DeviceId,
+        signer: Arc<dyn Signer>,
+        now_ms: i64,
+        limits: StoreLimits,
+    ) -> Result<Store, StoreError> {
+        let db_path = data_dir.join(DB_FILE);
+        prepare_store_file(&db_path).await?;
+
+        let pool = connect(&db_path).await?;
+
+        if table_exists(&pool, "meta").await?
+            && let Some(found) = meta_int(&pool, "schema_version").await?
+            && found > SCHEMA_VERSION
+        {
+            pool.close().await;
+            return Err(StoreError::NewerSchema {
+                found,
+                supported: SCHEMA_VERSION,
+            });
+        }
+
+        create_schema(&pool).await?;
+        set_meta(&pool, "schema_version", SCHEMA_VERSION).await?;
+
+        let store_gen = meta_u64(&pool, "generation").await?.unwrap_or(0);
+        let file_gen = match read_generation(&data_dir.join(GENERATION_FILE)).await? {
+            GenerationFile::Value(value) => value,
+            GenerationFile::Missing => store_gen,
+            GenerationFile::Unparseable => store_gen.saturating_add(1),
+        };
+        let stored_records_id = meta_u64(&pool, "records_id").await?.unwrap_or(0);
+        let rotate = file_gen > store_gen || stored_records_id == 0;
+        let records_id = if rotate {
+            random_u64().ok_or(StoreError::Entropy)?
+        } else {
+            stored_records_id
+        };
+        let generation = store_gen.max(file_gen).saturating_add(1);
+        let unclean = meta_int(&pool, "unclean_opens").await?.unwrap_or(0) + 1;
+        let hold_off_ms = hold_off_for(unclean);
+
+        write_generation(&data_dir.join(GENERATION_FILE), generation).await?;
+
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+        set_meta_in_tx(&mut tx, "unclean_opens", unclean).await?;
+        set_meta_generation_in_tx(&mut tx, generation).await?;
+        set_meta_u64_in_tx(&mut tx, "records_id", records_id).await?;
+        tx.commit().await?;
+
+        Ok(Store {
+            pool,
+            device,
+            signer,
+            replica: Mutex::new(None),
+            counter: AtomicU64::new(1),
+            records_id: AtomicU64::new(records_id),
+            records_id_lock: Mutex::new(()),
+            generation,
+            opened_at_ms: now_ms,
+            hold_off_ms,
+            limits,
+        })
+    }
+
+    pub fn records_id(&self) -> u64 {
+        self.records_id.load(Ordering::Relaxed)
+    }
+
+    pub async fn rotate_records_id(&self) -> Result<u64, StoreError> {
+        let records_id = random_u64().ok_or(StoreError::Entropy)?;
+        let _guard = self.records_id_lock.lock().await;
+        set_meta_u64(&self.pool, "records_id", records_id).await?;
+        self.records_id.store(records_id, Ordering::Relaxed);
+        Ok(records_id)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn authoring_hold_off(&self) -> i64 {
+        self.hold_off_ms
+    }
+
+    pub async fn issued_max(&self) -> Option<u64> {
+        if self.replica.lock().await.is_none() {
+            return None;
+        }
+        Some(self.counter.load(Ordering::Relaxed) - 1)
+    }
+
+    pub async fn mark_healthy(&self) -> Result<(), StoreError> {
+        set_meta(&self.pool, "unclean_opens", 0).await?;
+        Ok(())
+    }
+
+    pub async fn shutdown_clean(&self) -> Result<(), StoreError> {
+        self.mark_healthy().await
+    }
+
+    pub async fn author_counter(&self, now_ms: i64) -> Result<u64, StoreError> {
+        let mut slot = self.replica.lock().await;
+        if slot.is_none() {
+            create_replica(self, &mut slot, now_ms).await?;
+        }
+        let next = self.counter.load(Ordering::SeqCst);
+        if next > MAX_ISSUABLE_COUNTER {
+            return Err(StoreError::CounterExhausted);
+        }
+        self.counter.store(next + 1, Ordering::SeqCst);
+        Ok(next)
+    }
+
+    pub async fn replica(&self) -> Option<ReplicaId> {
+        *self.replica.lock().await
+    }
+
+    pub async fn insert_records(
+        &self,
+        records: &[VerifiedRecord],
+    ) -> Result<Vec<ReplicaId>, StoreError> {
+        insert_records(&self.pool, records).await
+    }
+
+    pub async fn record(&self, replica_id: ReplicaId) -> Result<Option<ReplicaRecord>, StoreError> {
+        let row = sqlx::query("SELECT device, nonce, sig FROM replicas WHERE replica = ?")
+            .bind(replica_id as i64)
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            None => Ok(None),
+            Some(row) => Ok(Some(replica_record_from_row(&row)?)),
+        }
+    }
+
+    pub async fn record_count(&self, device: &DeviceId) -> Result<u64, StoreError> {
+        record_count(&self.pool, device).await
+    }
+
+    pub async fn all_records(&self) -> Result<Vec<ReplicaRecord>, StoreError> {
+        let rows = sqlx::query("SELECT device, nonce, sig FROM replicas ORDER BY rseq")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push(replica_record_from_row(&row)?);
+        }
+        Ok(out)
+    }
+
+    pub async fn set_replicas_have(
+        &self,
+        device: &DeviceId,
+        records_id: u64,
+        rseq: u64,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO replicas_have (device, records_id, rseq) VALUES (?, ?, ?)
+             ON CONFLICT(device) DO UPDATE SET records_id = excluded.records_id, rseq = excluded.rseq",
+        )
+        .bind(device.as_bytes().as_slice())
+        .bind(records_id as i64)
+        .bind(rseq as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn replicas_have(&self, device: &DeviceId) -> Result<Option<(u64, u64)>, StoreError> {
+        let row = sqlx::query("SELECT records_id, rseq FROM replicas_have WHERE device = ?")
+            .bind(device.as_bytes().as_slice())
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            None => Ok(None),
+            Some(row) => Ok(Some((
+                row.try_get::<i64, _>("records_id")? as u64,
+                row.try_get::<i64, _>("rseq")? as u64,
+            ))),
+        }
+    }
+
+    pub async fn mark_records_sent(
+        &self,
+        device: &DeviceId,
+        records_id: u64,
+        rseq: u64,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO records_sent (device, records_id, rseq) VALUES (?, ?, ?)
+             ON CONFLICT(device) DO UPDATE SET
+                records_id = excluded.records_id,
+                rseq = CASE WHEN records_sent.records_id = excluded.records_id
+                    THEN MAX(records_sent.rseq, excluded.rseq)
+                    ELSE excluded.rseq END",
+        )
+        .bind(device.as_bytes().as_slice())
+        .bind(records_id as i64)
+        .bind(rseq as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn records_sent(&self, device: &DeviceId) -> Result<Option<(u64, u64)>, StoreError> {
+        let row = sqlx::query("SELECT records_id, rseq FROM records_sent WHERE device = ?")
+            .bind(device.as_bytes().as_slice())
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            None => Ok(None),
+            Some(row) => Ok(Some((
+                row.try_get::<i64, _>("records_id")? as u64,
+                row.try_get::<i64, _>("rseq")? as u64,
+            ))),
+        }
+    }
+
+    pub async fn mark_index_sent(
+        &self,
+        folder_id: FolderId,
+        device: &DeviceId,
+        index_id: u64,
+        seq: u64,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO index_sent (folder_id, device, index_id, seq) VALUES (?, ?, ?, ?)
+             ON CONFLICT(folder_id, device) DO UPDATE SET
+                index_id = excluded.index_id,
+                seq = CASE WHEN index_sent.index_id = excluded.index_id
+                    THEN MAX(index_sent.seq, excluded.seq)
+                    ELSE excluded.seq END",
+        )
+        .bind(folder_to_blob(folder_id).as_slice())
+        .bind(device.as_bytes().as_slice())
+        .bind(index_id as i64)
+        .bind(seq as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn index_sent(
+        &self,
+        folder_id: FolderId,
+        device: &DeviceId,
+    ) -> Result<Option<(u64, u64)>, StoreError> {
+        let row =
+            sqlx::query("SELECT index_id, seq FROM index_sent WHERE folder_id = ? AND device = ?")
+                .bind(folder_to_blob(folder_id).as_slice())
+                .bind(device.as_bytes().as_slice())
+                .fetch_optional(&self.pool)
+                .await?;
+        match row {
+            None => Ok(None),
+            Some(row) => Ok(Some((
+                row.try_get::<i64, _>("index_id")? as u64,
+                row.try_get::<i64, _>("seq")? as u64,
+            ))),
+        }
+    }
+
+    pub async fn upsert_folder(&self, row: &FolderRow) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO folders (folder_id, name, adoption_id, index_id, max_seq, generation, root_dev,
+                                  restore_pending, rejections_overflow, state)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(folder_id) DO UPDATE SET
+                name = excluded.name,
+                adoption_id = excluded.adoption_id,
+                index_id = excluded.index_id,
+                max_seq = MAX(folders.max_seq, excluded.max_seq),
+                generation = MAX(folders.generation, excluded.generation),
+                root_dev = excluded.root_dev,
+                restore_pending = excluded.restore_pending,
+                rejections_overflow = excluded.rejections_overflow,
+                state = excluded.state",
+        )
+        .bind(folder_to_blob(row.folder_id).as_slice())
+        .bind(&row.name)
+        .bind(u128_to_blob(row.adoption_id).as_slice())
+        .bind(row.index_id as i64)
+        .bind(row.max_seq as i64)
+        .bind(row.generation as i64)
+        .bind(row.root_dev as i64)
+        .bind(row.restore_pending)
+        .bind(row.rejections_overflow)
+        .bind(&row.state)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn folder_max_seq(&self, folder_id: FolderId) -> Result<Option<u64>, StoreError> {
+        let row = sqlx::query("SELECT max_seq FROM folders WHERE folder_id = ?")
+            .bind(folder_to_blob(folder_id).as_slice())
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            None => Ok(None),
+            Some(row) => Ok(Some(row.try_get::<i64, _>("max_seq")? as u64)),
+        }
+    }
+
+    pub async fn put_file(
+        &self,
+        folder_id: FolderId,
+        file: &FileInfo,
+        local_sig: Option<FileSignature>,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let version = postcard::to_allocvec(&file.version.to_pairs())?;
+        let local_sig = match local_sig {
+            Some(sig) => Some(postcard::to_allocvec(&sig)?),
+            None => None,
+        };
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO files (folder_id, path, kind, size, mtime_ns, executable, hash,
+                                symlink_target, deleted, version, modified_by, seq, local_sig,
+                                ignored, tombstoned_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, CASE WHEN ? THEN ? ELSE NULL END)
+             ON CONFLICT(folder_id, path) DO UPDATE SET
+                kind = excluded.kind,
+                size = excluded.size,
+                mtime_ns = excluded.mtime_ns,
+                executable = excluded.executable,
+                hash = excluded.hash,
+                symlink_target = excluded.symlink_target,
+                deleted = excluded.deleted,
+                version = excluded.version,
+                modified_by = excluded.modified_by,
+                seq = excluded.seq,
+                local_sig = excluded.local_sig,
+                tombstoned_at = CASE WHEN excluded.deleted != 0
+                    THEN COALESCE(files.tombstoned_at, excluded.tombstoned_at)
+                    ELSE NULL END",
+        )
+        .bind(folder_to_blob(folder_id).as_slice())
+        .bind(file.path.as_str())
+        .bind(kind_to_int(file.kind))
+        .bind(file.size as i64)
+        .bind(file.mtime_ns)
+        .bind(file.executable)
+        .bind(file.hash.as_ref().map(|h| h.as_slice()))
+        .bind(file.symlink_target.as_deref())
+        .bind(file.deleted)
+        .bind(version.as_slice())
+        .bind(file.modified_by.as_bytes().as_slice())
+        .bind(file.seq as i64)
+        .bind(local_sig.as_deref())
+        .bind(file.deleted)
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE folders SET max_seq = MAX(max_seq, ?) WHERE folder_id = ?")
+            .bind(file.seq as i64)
+            .bind(folder_to_blob(folder_id).as_slice())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn get_file(
+        &self,
+        folder_id: FolderId,
+        path: &RelativePath,
+    ) -> Result<Option<FileRow>, StoreError> {
+        let row = sqlx::query(
+            "SELECT path, kind, size, mtime_ns, executable, hash, symlink_target, deleted,
+                    version, modified_by, seq, local_sig, ignored, tombstoned_at
+             FROM files WHERE folder_id = ? AND path = ?",
+        )
+        .bind(folder_to_blob(folder_id).as_slice())
+        .bind(path.as_str())
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            None => Ok(None),
+            Some(row) => Ok(Some(file_row_from_row(&row)?)),
+        }
+    }
+
+    pub async fn gc_tombstones(&self, cutoff_ms: i64) -> Result<u64, StoreError> {
+        let result = sqlx::query(
+            "DELETE FROM files WHERE deleted = 1 AND tombstoned_at IS NOT NULL AND tombstoned_at < ?",
+        )
+        .bind(cutoff_ms)
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected())
+    }
+
+    pub async fn close(&self) {
+        self.pool.close().await;
+    }
+}
+
+pub struct FolderRow {
+    pub folder_id: FolderId,
+    pub name: String,
+    pub adoption_id: u128,
+    pub index_id: u64,
+    pub max_seq: u64,
+    pub generation: u64,
+    pub root_dev: u64,
+    pub restore_pending: bool,
+    pub rejections_overflow: bool,
+    pub state: String,
+}
+
+pub struct FileRow {
+    pub file: FileInfo,
+    pub ignored: bool,
+    pub tombstoned_at: Option<i64>,
+    pub local_sig: Option<FileSignature>,
+}
+
+async fn create_replica(
+    store: &Store,
+    slot: &mut Option<ReplicaId>,
+    now_ms: i64,
+) -> Result<(), StoreError> {
+    let hold_off_until = store.opened_at_ms + store.hold_off_ms;
+    if now_ms < hold_off_until {
+        return Err(StoreError::HeldOff {
+            ms: hold_off_until - now_ms,
+        });
+    }
+    let own_records = record_count(&store.pool, &store.device).await?;
+    if own_records >= store.limits.replica_cap {
+        return Err(StoreError::ReplicaLimit);
+    }
+    let mut last_collision: Option<ReplicaId> = None;
+    for _ in 0..3 {
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|_| StoreError::Entropy)?;
+        let mut record = ReplicaRecord {
+            device: store.device,
+            nonce,
+            sig: [0u8; 64],
+        };
+        record.sig = store.signer.sign(&record.signing_message());
+        let verified = VerifiedRecord::verify(record).map_err(|_| StoreError::BadOwnRecord)?;
+        let collisions = insert_records(&store.pool, std::slice::from_ref(&verified)).await?;
+        if let Some(&id) = collisions.first() {
+            last_collision = Some(id);
+        } else {
+            *slot = Some(verified.replica_id());
+            return Ok(());
+        }
+    }
+    Err(StoreError::RecordCollision(
+        last_collision.unwrap_or_default(),
+    ))
+}
+
+#[cfg(test)]
+mod tests;

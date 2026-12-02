@@ -21,7 +21,7 @@ multiple-versions = "warn"
 [advisories]
 version = 2
 ignore = [
-    { id = "RUSTSEC-2026-0459", reason = "fixed libsqlite3-sys needs sqlx >= 0.9; sqlx bump is a separate planned change" },
+    { id = "RUSTSEC-2026-0620", reason = "unpatched curve25519-dalek AVX-512 backend; nightly-only, not enabled by our stable build, worst case a valid signature is rejected; revisit when ed25519-dalek moves to curve25519-dalek >= 5.1" },
 ]
 
 [sources]
