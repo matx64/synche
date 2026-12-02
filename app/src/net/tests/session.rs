@@ -1149,16 +1149,20 @@ async fn test_wire_session() {
             let kept = (a2, b2);
             (vec![a1, b1], kept)
         };
-        sleep(Duration::from_secs(2)).await;
-        let settled = (
-            retired.iter().all(|s| s.handle.is_finished()),
-            !kept.0.handle.is_finished() && !kept.1.handle.is_finished(),
-        );
+        let displaced_done = timeout(WAIT, async {
+            while !retired.iter().all(|s| s.handle.is_finished()) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
         assert!(
-            settled.0 && settled.1,
-            "exactly one connection survives a crossed dial: displaced done {:?}, kept done {:?}",
-            settled.0,
-            !settled.1
+            displaced_done.is_ok(),
+            "the displaced connection of a crossed dial ends"
+        );
+        sleep(Duration::from_millis(200)).await;
+        assert!(
+            !kept.0.handle.is_finished() && !kept.1.handle.is_finished(),
+            "exactly one connection survives a crossed dial"
         );
         let r1 = expect_end(retired.pop().expect("retired session")).await;
         let r2 = expect_end(retired.pop().expect("retired session")).await;

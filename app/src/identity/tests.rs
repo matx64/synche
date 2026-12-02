@@ -339,22 +339,26 @@ async fn test_admission_and_pairing() {
             StubFiles::new(),
         )
         .await;
-        sleep(Duration::from_secs(2)).await;
         let a_smaller = a.key.id().as_bytes() < b.key.id().as_bytes();
-        let survivors = if a_smaller {
-            (
-                !a1.handle.is_finished() && !b1.handle.is_finished(),
-                a2.handle.is_finished() && b2.handle.is_finished(),
-            )
+        let (kept, displaced) = if a_smaller {
+            ((&a1, &b1), (&a2, &b2))
         } else {
-            (
-                !a2.handle.is_finished() && !b2.handle.is_finished(),
-                a1.handle.is_finished() && b1.handle.is_finished(),
-            )
+            ((&a2, &b2), (&a1, &b1))
         };
+        let displaced_done = timeout(WAIT, async {
+            while !(displaced.0.handle.is_finished() && displaced.1.handle.is_finished()) {
+                sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
         assert!(
-            survivors.0 && survivors.1,
-            "exactly one connection survives a simultaneous dial: {survivors:?}"
+            displaced_done.is_ok(),
+            "the displaced connection of a simultaneous dial ends"
+        );
+        sleep(Duration::from_millis(200)).await;
+        assert!(
+            !kept.0.handle.is_finished() && !kept.1.handle.is_finished(),
+            "exactly one connection survives a simultaneous dial"
         );
         let a2_end = timeout(WAIT, a2.handle)
             .await
@@ -661,5 +665,35 @@ async fn test_admission_and_pairing() {
         );
         expect_end(s2).await;
         drop((node, p1));
+    }
+
+    {
+        let node = test_node_with_ping_window(Duration::from_millis(100)).await;
+        let remote = DeviceId::from_bytes([0xF9; 32]);
+        node.trust
+            .pair(remote, "revoked-early")
+            .await
+            .expect("pair");
+        let sim = crate::net::sim::pair();
+        let session = spawn_acceptor(
+            &node,
+            sim.acceptor,
+            remote,
+            StubFolders::new(),
+            StubFiles::new(),
+        )
+        .await;
+        let mut peer = RawPeer::open(&sim.dialer).await;
+        peer.send_hello(&hello_for("revoked-early", fresh_instance()))
+            .await;
+        peer.read_peer_exchange().await;
+        node.sessions.note_revoked(&remote).await;
+        let end = expect_end(session).await;
+        assert_eq!(
+            end.sent,
+            Some(Close::NotTrusted),
+            "a revoked peer that never sends Folders is still ejected"
+        );
+        drop((node, peer));
     }
 }

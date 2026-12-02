@@ -7,8 +7,8 @@ use std::io;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::{Mutex as TokioMutex, Notify};
-use tokio::time::timeout;
+use tokio::sync::Notify;
+use tokio::time::{Instant, timeout};
 
 pub const DUPLICATE_PING_WINDOW: Duration = Duration::from_secs(5);
 const CLAIM_RETRIES: usize = 8;
@@ -20,7 +20,7 @@ struct LiveSession {
     outbound: bool,
     link: Arc<dyn Link>,
     eject: Arc<Notify>,
-    eject_reason: Arc<TokioMutex<Option<Close>>>,
+    eject_reason: Arc<StdMutex<Option<Close>>>,
 }
 
 pub enum Claim {
@@ -31,7 +31,7 @@ pub enum Claim {
 pub struct ClaimHandle {
     key: DeviceId,
     eject: Arc<Notify>,
-    eject_reason: Arc<TokioMutex<Option<Close>>>,
+    eject_reason: Arc<StdMutex<Option<Close>>>,
     live: Arc<StdMutex<HashMap<DeviceId, LiveSession>>>,
 }
 
@@ -39,7 +39,8 @@ impl ClaimHandle {
     pub async fn ejected(&self) -> Close {
         loop {
             let notified = self.eject.notified();
-            if let Some(close) = *self.eject_reason.lock().await {
+            let reason = *self.eject_reason.lock().expect("eject reason lock");
+            if let Some(close) = reason {
                 return close;
             }
             notified.await;
@@ -102,7 +103,7 @@ impl SessionSet {
             .get(key)
             .cloned();
         if let Some(session) = existing {
-            *session.eject_reason.lock().await = Some(Close::NotTrusted);
+            *session.eject_reason.lock().expect("eject reason lock") = Some(Close::NotTrusted);
             session.eject.notify_waiters();
         }
     }
@@ -121,13 +122,17 @@ impl SessionSet {
         instance: [u8; 16],
         outbound: bool,
         link: Arc<dyn Link>,
+        deadline: Instant,
     ) -> Claim {
         if self.is_revoked(key) {
             self.eject_revoked(key).await;
             return Claim::Loser(Close::NotTrusted);
         }
         let mut decision = None;
-        for _ in 0..CLAIM_RETRIES {
+        for attempt in 0..CLAIM_RETRIES {
+            if attempt > 0 && Instant::now() + self.ping_window > deadline {
+                break;
+            }
             decision = self
                 .claim_decision(key, instance, outbound, link.clone())
                 .await;
@@ -159,7 +164,7 @@ impl SessionSet {
                         outbound,
                         link: link.clone(),
                         eject: Arc::new(Notify::new()),
-                        eject_reason: Arc::new(TokioMutex::new(None)),
+                        eject_reason: Arc::new(StdMutex::new(None)),
                     };
                     let handle = ClaimHandle {
                         key: *key,
@@ -222,7 +227,8 @@ impl SessionSet {
                 )
                 .await
             } else {
-                *existing.eject_reason.lock().await = Some(Close::DuplicateIdentity);
+                *existing.eject_reason.lock().expect("eject reason lock") =
+                    Some(Close::DuplicateIdentity);
                 existing.eject.notify_waiters();
                 self.errors
                     .lock()
@@ -253,7 +259,7 @@ impl SessionSet {
                     outbound,
                     link: link.clone(),
                     eject: Arc::new(Notify::new()),
-                    eject_reason: Arc::new(TokioMutex::new(None)),
+                    eject_reason: Arc::new(StdMutex::new(None)),
                 };
                 let handle = ClaimHandle {
                     key: *key,
@@ -268,7 +274,12 @@ impl SessionSet {
                 None
             }
         };
-        *previous.eject_reason.lock().await = Some(ejected_with);
+        let reason = if keeper.is_some() && self.is_revoked(key) {
+            Close::NotTrusted
+        } else {
+            ejected_with
+        };
+        *previous.eject_reason.lock().expect("eject reason lock") = Some(reason);
         previous.eject.notify_waiters();
         keeper.map(Claim::Keeper)
     }

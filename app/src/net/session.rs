@@ -229,9 +229,17 @@ pub async fn run(
     };
     let (admitted_tx, admitted_rx) = watch::channel(false);
     let acceptor = spawn_stream_acceptor(&link, &deps, &rt, admitted_rx);
-    let admission = timeout(
-        HELLO_DEADLINE,
-        handshake(&mut control, &link, &remote, outbound, &deps),
+    let admit_deadline = Instant::now() + HELLO_DEADLINE;
+    let admission = timeout_at(
+        admit_deadline,
+        handshake(
+            &mut control,
+            &link,
+            &remote,
+            outbound,
+            &deps,
+            admit_deadline,
+        ),
     )
     .await;
     let (claim, peer_claim) = match admission {
@@ -328,6 +336,7 @@ async fn handshake(
     remote: &DeviceId,
     outbound: bool,
     deps: &SessionDeps,
+    admit_deadline: Instant,
 ) -> Result<Handshake, SessionEnd> {
     let mut failed = SessionEnd::default();
     let hello = Hello {
@@ -387,7 +396,13 @@ async fn handshake(
     }
     match deps
         .sessions
-        .claim(remote, peer_hello.instance, outbound, link.clone())
+        .claim(
+            remote,
+            peer_hello.instance,
+            outbound,
+            link.clone(),
+            admit_deadline,
+        )
         .await
     {
         Claim::Keeper(handle) => {
@@ -415,24 +430,22 @@ async fn send_close(control: &mut Control, close: Close) -> Option<Close> {
     }
 }
 
-async fn exchange(
+async fn pre_steady(
     control: &mut Control,
     remote: &DeviceId,
     deps: &SessionDeps,
-    claim: ClaimHandle,
     peer_claim: Option<(u64, u64)>,
-    rt: &SessionRuntime,
-) -> SessionEnd {
+) -> Result<(ExchangeState, Vec<FolderState>), SessionEnd> {
     let mut end = SessionEnd::default();
     if let Err(e) = send_records(control, deps, remote, peer_claim).await {
         note_peer_close(control, &mut end).await;
         if end.received.is_none() {
             end.problem = Some(e);
         }
-        return end;
+        return Err(end);
     }
     let our_entries = deps.folders.advertise(remote).await;
-    let mut state = ExchangeState {
+    let state = ExchangeState {
         peer_folders: HashMap::new(),
         ours: our_entries
             .iter()
@@ -446,7 +459,7 @@ async fn exchange(
         if end.received.is_none() {
             end.problem = Some(e);
         }
-        return end;
+        return Err(end);
     }
     let mut incoming: Vec<FolderState> = Vec::new();
     loop {
@@ -454,11 +467,11 @@ async fn exchange(
             Ok(msg) => msg,
             Err(CodecError::UnexpectedEof) => {
                 end.problem = Some("peer closed the control stream".to_string());
-                return end;
+                return Err(end);
             }
             Err(e) => {
                 end.problem = Some(format!("bad control frame: {e}"));
-                return end;
+                return Err(end);
             }
         };
         match msg {
@@ -471,20 +484,54 @@ async fn exchange(
             }
             ControlMsg::Close(close) => {
                 end.received = Some(close);
-                return end;
+                return Err(end);
             }
             other => {
                 end.problem = Some(format!(
                     "unexpected control message with tag {}",
                     other.tag()
                 ));
-                return end;
+                return Err(end);
             }
         }
     }
+    Ok((state, incoming))
+}
+
+async fn exchange(
+    control: &mut Control,
+    remote: &DeviceId,
+    deps: &SessionDeps,
+    claim: ClaimHandle,
+    peer_claim: Option<(u64, u64)>,
+    rt: &SessionRuntime,
+) -> SessionEnd {
+    let pre = tokio::select! {
+        result = pre_steady(control, remote, deps, peer_claim) => Ok(result),
+        close = rt.close_signal.wait() => Err(close),
+        close = deps.close_signal.wait() => Err(close),
+        eject = claim.ejected() => Err(eject),
+    };
+    let (mut state, incoming) = match pre {
+        Ok(Ok(ready)) => ready,
+        Ok(Err(end)) => return end,
+        Err(close) => {
+            let deadline = *rt.closing_at.get_or_init(|| Instant::now() + CLOSE_DRAIN);
+            let sent = match timeout_at(deadline, control.writer().send(TAG_CLOSE, &close)).await {
+                Ok(Ok(())) => Some(close),
+                _ => None,
+            };
+            return SessionEnd {
+                sent,
+                ..SessionEnd::default()
+            };
+        }
+    };
     let Some(writer) = control.take_writer() else {
-        end.problem = Some("control send side already taken".to_string());
-        return end;
+        return SessionEnd {
+            problem: Some("control send side already taken".to_string()),
+            ..SessionEnd::default()
+        };
     };
     if let Some(close) = apply_folder_entries(
         deps,
