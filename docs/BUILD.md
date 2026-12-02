@@ -9,7 +9,7 @@ This guide provides instructions on how to build, run, and configure **Synche** 
 
 To build Synche from source, you will need:
 
-- [Rust](https://www.rust-lang.org/tools/install) (version **1.88** or later — the project MSRV, kept in `rust-version` in `app/Cargo.toml`; `rust-toolchain.toml` tracks stable)
+- [Rust](https://www.rust-lang.org/tools/install) (version **1.94** or later — the project MSRV, kept in `rust-version` in `app/Cargo.toml`; `rust-toolchain.toml` tracks stable)
 - [Git](https://git-scm.com/downloads)
 - [Just](https://github.com/casey/just) (optional but recommended — see the development recipes below)
 
