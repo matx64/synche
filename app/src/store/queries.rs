@@ -48,6 +48,36 @@ pub(super) async fn prepare_store_file(db_path: &Path) -> Result<(), StoreError>
         }
         Err(e) => return Err(e.into()),
     };
+    let quick_check = sqlx::query("PRAGMA quick_check").fetch_one(&pool).await;
+    match quick_check {
+        Ok(row) => {
+            let healthy = row
+                .try_get::<String, _>(0)
+                .map(|verdict| verdict == "ok")
+                .unwrap_or(false);
+            if !healthy {
+                pool.close().await;
+                move_store_aside(
+                    db_path,
+                    CORRUPT_BAK_SUFFIX,
+                    "existing data.db fails the integrity check; starting a fresh store",
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+        Err(e) if is_sqlite_corruption(&e) => {
+            pool.close().await;
+            move_store_aside(
+                db_path,
+                CORRUPT_BAK_SUFFIX,
+                &format!("existing data.db is corrupt ({e}); starting a fresh store"),
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(_) => {}
+    }
     let probe =
         sqlx::query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entries'")
             .fetch_optional(&pool)
@@ -95,7 +125,10 @@ async fn move_store_aside(db_path: &Path, suffix: &str, reason: &str) -> Result<
 
 fn is_sqlite_corruption(err: &sqlx::Error) -> bool {
     match err {
-        sqlx::Error::Database(db) => matches!(db.code().as_deref(), Some("11") | Some("26")),
+        sqlx::Error::Database(db) => db
+            .code()
+            .and_then(|code| code.parse::<i64>().ok())
+            .is_some_and(|code| code & 0xff == 11 || code & 0xff == 26),
         _ => false,
     }
 }
@@ -189,6 +222,14 @@ pub(super) async fn set_meta_u64(
     Ok(())
 }
 
+pub(super) async fn set_meta_generation_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    value: u64,
+) -> Result<(), StoreError> {
+    let stored = meta_u64_in_tx(tx, "generation").await?.unwrap_or(0);
+    set_meta_u64_in_tx(tx, "generation", stored.max(value)).await
+}
+
 pub(super) async fn set_meta_u64_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     key: &str,
@@ -276,6 +317,7 @@ pub(super) async fn insert_records(
                 verified.replica_id()
             );
             collisions.push(verified.replica_id());
+            continue;
         }
         sqlx::query(
             "INSERT INTO replicas (replica, device, nonce, sig, rseq, last_ref)

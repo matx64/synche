@@ -231,6 +231,15 @@ fn paths_and_conflict_names() {
     let no_stem_sub = rel("sub/_CONFLICT_1_ybndrfg8ejkm_deadbeef");
     assert!(!no_stem_sub.is_conflict_file(), "{no_stem_sub}");
     assert_eq!(no_stem_sub.conflict_origin(), None, "{no_stem_sub}");
+    for hostile in [
+        ".._CONFLICT_1_ybndrfg8ejkm_deadbeef",
+        "a/._CONFLICT_1_ybndrfg8ejkm_deadbeef",
+        "a/.._CONFLICT_1_ybndrfg8ejkm_deadbeef_7",
+    ] {
+        let hostile = rel(hostile);
+        assert!(!hostile.is_conflict_file(), "{hostile}");
+        assert_eq!(hostile.conflict_origin(), None, "{hostile}");
+    }
 
     let deep_dir = std::iter::repeat_n(long_stem(250), 16)
         .chain(std::iter::once(long_stem(72)))

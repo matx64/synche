@@ -7,12 +7,11 @@ use crate::model::{
 use crate::util::hash::FileSignature;
 use crate::util::paths::RelativePath;
 use queries::{
-    GenerationFile, connect, create_schema, folder_to_blob, hold_off_for, insert_records, meta_int,
-    meta_u64, prepare_store_file, random_u64, read_generation, record_count,
-    replica_record_from_row, set_meta, set_meta_in_tx, set_meta_u64, set_meta_u64_in_tx,
-    table_exists, u128_to_blob, write_generation,
+    GenerationFile, connect, create_schema, file_row_from_row, folder_to_blob, hold_off_for,
+    insert_records, kind_to_int, meta_int, meta_u64, prepare_store_file, random_u64,
+    read_generation, record_count, replica_record_from_row, set_meta, set_meta_generation_in_tx,
+    set_meta_in_tx, set_meta_u64, set_meta_u64_in_tx, table_exists, u128_to_blob, write_generation,
 };
-use queries::{file_row_from_row, kind_to_int};
 use sqlx::{Pool, Row, Sqlite};
 use std::path::Path;
 use std::sync::Arc;
@@ -143,7 +142,7 @@ impl Store {
         let file_gen = match read_generation(&data_dir.join(GENERATION_FILE)).await? {
             GenerationFile::Value(value) => value,
             GenerationFile::Missing => store_gen,
-            GenerationFile::Unparseable => u64::MAX,
+            GenerationFile::Unparseable => store_gen.saturating_add(1),
         };
         let stored_records_id = meta_u64(&pool, "records_id").await?.unwrap_or(0);
         let rotate = file_gen > store_gen || stored_records_id == 0;
@@ -160,7 +159,7 @@ impl Store {
 
         let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         set_meta_in_tx(&mut tx, "unclean_opens", unclean).await?;
-        set_meta_u64_in_tx(&mut tx, "generation", generation).await?;
+        set_meta_generation_in_tx(&mut tx, generation).await?;
         set_meta_u64_in_tx(&mut tx, "records_id", records_id).await?;
         tx.commit().await?;
 
@@ -216,14 +215,16 @@ impl Store {
     }
 
     pub async fn author_counter(&self, now_ms: i64) -> Result<u64, StoreError> {
-        if self.counter.load(Ordering::Relaxed) > MAX_ISSUABLE_COUNTER {
-            return Err(StoreError::CounterExhausted);
-        }
         let mut slot = self.replica.lock().await;
         if slot.is_none() {
             create_replica(self, &mut slot, now_ms).await?;
         }
-        Ok(self.counter.fetch_add(1, Ordering::Relaxed))
+        let next = self.counter.load(Ordering::SeqCst);
+        if next > MAX_ISSUABLE_COUNTER {
+            return Err(StoreError::CounterExhausted);
+        }
+        self.counter.store(next + 1, Ordering::SeqCst);
+        Ok(next)
     }
 
     pub async fn replica(&self) -> Option<ReplicaId> {

@@ -156,6 +156,11 @@ impl RelativePath {
         }
         let suffix = &file[marker + CONFLICT_MARKER.len()..];
         let ext = parse_conflict_suffix(suffix)?;
+        let origin = match ext {
+            Some(ext) => format!("{dir}{origin_stem}.{ext}"),
+            None => format!("{dir}{origin_stem}"),
+        };
+        validate(&origin).ok()?;
         Some((dir, origin_stem, ext))
     }
 }

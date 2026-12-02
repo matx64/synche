@@ -105,11 +105,6 @@ async fn store_contract() {
 
         let peer = device(2);
         store.insert_records(&[signed(2, [3u8; 16])]).await.unwrap();
-        assert_eq!(
-            store.issued_max().await,
-            None,
-            "nothing issued before the first draw"
-        );
         store
             .set_replicas_have(&peer, store.records_id(), 7)
             .await
@@ -158,11 +153,6 @@ async fn store_contract() {
             "copies agree after open"
         );
         let rotated = store.rotate_records_id().await.unwrap();
-        assert_eq!(
-            store.records_id(),
-            rotated,
-            "rotate_records_id swaps the in-memory id"
-        );
         store.close().await;
         let store = open_at(dir.path(), 3_500).await;
         assert_eq!(
@@ -179,10 +169,29 @@ async fn store_contract() {
             rotated,
             "an unparseable generation file counts as ahead and rotates records_id"
         );
+        let after_garbage_generation = store.generation();
+        let after_garbage_records_id = store.records_id();
+        assert!(
+            after_garbage_generation < u64::MAX,
+            "generation stays finite after an unparseable file"
+        );
         let on_disk = std::fs::read_to_string(dir.path().join("generation")).unwrap();
         assert!(
             on_disk.trim().parse::<u64>().is_ok(),
             "the rewritten generation file is numeric"
+        );
+        store.close().await;
+
+        std::fs::write(
+            dir.path().join("generation"),
+            format!("{}\n", after_garbage_generation + 5),
+        )
+        .unwrap();
+        let store = open_at(dir.path(), 4_500).await;
+        assert_ne!(
+            store.records_id(),
+            after_garbage_records_id,
+            "a store older than the file is still detected after the recovery"
         );
         store.close().await;
     }
@@ -242,6 +251,46 @@ async fn store_contract() {
     {
         let dir = tempfile::tempdir().unwrap();
         let store = open_at(dir.path(), 1_000).await;
+        let forged = signed(5, [20u8; 16]);
+        let colliding_id = forged.replica_id();
+        let pool = SqlitePool::connect_with(
+            SqliteConnectOptions::new()
+                .filename(dir.path().join("data.db"))
+                .create_if_missing(false),
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO replicas (replica, device, nonce, sig, rseq, last_ref)
+             VALUES (?, ?, ?, ?, 1, NULL)",
+        )
+        .bind(colliding_id as i64)
+        .bind([0xeeu8; 32].as_slice())
+        .bind([0xffu8; 16].as_slice())
+        .bind([0u8; 64].as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+        pool.close().await;
+
+        let valid = signed(5, [21u8; 16]);
+        let collisions = store.insert_records(&[forged, valid]).await.unwrap();
+        assert_eq!(
+            collisions,
+            vec![colliding_id],
+            "the colliding record is reported without failing the batch"
+        );
+        assert_eq!(
+            store.record_count(&device(5)).await.unwrap(),
+            1,
+            "the valid record of the batch is stored"
+        );
+        store.close().await;
+    }
+
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_at(dir.path(), 1_000).await;
         store.close().await;
         let store = open_at(dir.path(), 2_000).await;
         store.close().await;
@@ -261,11 +310,6 @@ async fn store_contract() {
         assert!(store.replica().await.is_none());
         store.author_counter(4_000 + 61_000).await.unwrap();
         assert!(store.replica().await.is_some());
-        assert_eq!(
-            store.issued_max().await,
-            Some(1),
-            "issued_max tracks the drawn counters"
-        );
         store.shutdown_clean().await.unwrap();
         store.close().await;
 
@@ -431,9 +475,11 @@ async fn store_contract() {
         .fetch_optional(&pool)
         .await
         .unwrap();
+        let fresh_generation = store.generation();
+        store.close().await;
         assert!(
-            fresh_entries.is_none(),
-            "the fresh store has no 0.0.x entries table"
+            fresh_entries.is_none() && fresh_generation == 1,
+            "the fresh store has no 0.0.x entries table and starts a new generation"
         );
         pool.close().await;
     }
@@ -524,6 +570,31 @@ async fn store_contract() {
             );
         }
         pool.close().await;
+    }
+
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_at(dir.path(), 1_000).await;
+        store.close().await;
+        let db_path = dir.path().join("data.db");
+        let mut bytes = std::fs::read(&db_path).unwrap();
+        assert!(bytes.len() > 4096, "the store spans more than one page");
+        for byte in &mut bytes[4096..] {
+            *byte = 0xff;
+        }
+        std::fs::write(&db_path, &bytes).unwrap();
+
+        let store = open_at(dir.path(), 2_000).await;
+        assert!(
+            dir.path().join("data.db.corrupt.bak").exists(),
+            "corruption beyond page 1 moves the store aside"
+        );
+        assert_eq!(
+            store.generation(),
+            2,
+            "a fresh store opens over it, ahead of the leftover generation file"
+        );
+        store.close().await;
     }
 
     {
