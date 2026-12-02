@@ -9,12 +9,14 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex as TokioMutex, Notify, mpsc, watch};
 
 const CHANNEL_CAP: usize = 256;
+const FRAGMENT_GAP_MS: u64 = 1;
 
 #[derive(Clone, Copy, Default)]
 pub struct Sabotage {
     pub drop_every: Option<u32>,
     pub delay_ms: Option<u64>,
     pub kill_after_bytes: Option<u64>,
+    pub fragment_after: Option<usize>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,7 +87,7 @@ enum Chunk {
 }
 
 struct ChanTx {
-    tx: mpsc::Sender<Chunk>,
+    pipeline: mpsc::Sender<Chunk>,
     finished: bool,
     drained: Arc<Notify>,
     sabotage: Sabotage,
@@ -97,7 +99,7 @@ struct ChanTx {
 impl Drop for ChanTx {
     fn drop(&mut self) {
         if !self.finished {
-            let _ = self.tx.try_send(Chunk::Reset);
+            let _ = self.pipeline.try_send(Chunk::Reset);
         }
     }
 }
@@ -105,6 +107,41 @@ impl Drop for ChanTx {
 impl ChanTx {
     fn reset_error() -> io::Error {
         io::Error::new(io::ErrorKind::ConnectionReset, "stream was reset")
+    }
+}
+
+async fn forward_pipeline(
+    mut rx: mpsc::Receiver<Chunk>,
+    tx: mpsc::Sender<Chunk>,
+    drained: Arc<Notify>,
+    sabotage: Sabotage,
+) {
+    while let Some(chunk) = rx.recv().await {
+        drained.notify_waiters();
+        let pieces: Vec<Chunk> = match chunk {
+            Chunk::Data(data)
+                if sabotage
+                    .fragment_after
+                    .is_some_and(|after| data.len() > after) =>
+            {
+                data.chunks(sabotage.fragment_after.unwrap_or(1))
+                    .map(|piece| Chunk::Data(piece.to_vec()))
+                    .collect()
+            }
+            other => vec![other],
+        };
+        for (index, piece) in pieces.into_iter().enumerate() {
+            if let Some(ms) = sabotage.delay_ms {
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+            }
+            if index > 0 {
+                tokio::time::sleep(Duration::from_millis(FRAGMENT_GAP_MS)).await;
+            }
+            if tx.send(piece).await.is_err() {
+                return;
+            }
+            drained.notify_waiters();
+        }
     }
 }
 
@@ -122,7 +159,7 @@ impl AsyncWrite for ChanTx {
             let sent = me.sent_bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
             if sent + buf.len() as u64 > after {
                 me.killed = true;
-                let _ = me.tx.try_send(Chunk::Reset);
+                let _ = me.pipeline.try_send(Chunk::Reset);
                 return Poll::Ready(Err(ChanTx::reset_error()));
             }
         }
@@ -132,19 +169,10 @@ impl AsyncWrite for ChanTx {
                 return Poll::Ready(Ok(buf.len()));
             }
         }
-        if let Some(ms) = me.sabotage.delay_ms {
-            let tx = me.tx.clone();
-            let data = Chunk::Data(buf.to_vec());
-            tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(ms)).await;
-                let _ = tx.try_send(data);
-            });
-            return Poll::Ready(Ok(buf.len()));
-        }
-        match me.tx.try_send(Chunk::Data(buf.to_vec())) {
+        match me.pipeline.try_send(Chunk::Data(buf.to_vec())) {
             Ok(()) => Poll::Ready(Ok(buf.len())),
             Err(mpsc::error::TrySendError::Full(_)) => {
-                if me.tx.capacity() > 0 {
+                if me.pipeline.capacity() > 0 {
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
@@ -165,7 +193,7 @@ impl AsyncWrite for ChanTx {
         _cx: &mut Context<'_>,
     ) -> Poll<io::Result<()>> {
         self.finished = true;
-        let _ = self.tx.try_send(Chunk::Eof);
+        let _ = self.pipeline.try_send(Chunk::Eof);
         Poll::Ready(Ok(()))
     }
 }
@@ -284,8 +312,22 @@ impl SimLink {
             Side::Acceptor => Side::Dialer,
         };
         let peer_sabotage = *self.wire.slot(peer_side).lock().expect("sim wire lock");
+        let (local_pipeline_tx, local_pipeline_rx) = mpsc::channel::<Chunk>(CHANNEL_CAP);
+        let (remote_pipeline_tx, remote_pipeline_rx) = mpsc::channel::<Chunk>(CHANNEL_CAP);
+        tokio::spawn(forward_pipeline(
+            local_pipeline_rx,
+            a_to_b_tx.clone(),
+            local_drained.clone(),
+            local_sabotage,
+        ));
+        tokio::spawn(forward_pipeline(
+            remote_pipeline_rx,
+            b_to_a_tx.clone(),
+            remote_drained.clone(),
+            peer_sabotage,
+        ));
         let local_tx = ChanTx {
-            tx: a_to_b_tx,
+            pipeline: local_pipeline_tx,
             finished: false,
             drained: local_drained.clone(),
             sabotage: local_sabotage,
@@ -301,7 +343,7 @@ impl SimLink {
         };
         let remote_pair: (BoxSend, BoxRecv) = (
             Box::new(ChanTx {
-                tx: b_to_a_tx,
+                pipeline: remote_pipeline_tx,
                 finished: false,
                 drained: remote_drained,
                 sabotage: peer_sabotage,

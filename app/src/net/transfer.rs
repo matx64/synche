@@ -19,6 +19,7 @@ pub const STREAM_PING: u8 = 15;
 pub const MAX_INBOUND_TRANSFERS: usize = 8;
 pub const TRANSFER_CHUNK: usize = 256 * 1024;
 pub const TRANSFER_STALL: Duration = Duration::from_secs(60);
+pub const PING_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct DepsForStreams {
     pub folders: Arc<dyn FolderExchange>,
@@ -55,9 +56,15 @@ pub(super) async fn dispatch_stream(
             serve_transfer(&deps, peer, violations, permits, tx, rx).await;
         }
         STREAM_PING => {
+            let Some(_permit) = permits.acquire().await.ok() else {
+                return;
+            };
             let mut tx = tx;
             let mut payload = [0u8; 1];
-            if rx.read_exact(&mut payload).await.is_err() {
+            if timeout(PING_TIMEOUT, rx.read_exact(&mut payload))
+                .await
+                .is_err()
+            {
                 return;
             }
             let _ = tx.write_all(&payload).await;
@@ -168,6 +175,7 @@ pub async fn pull<W: AsyncWrite + Unpin>(
     folder: FolderId,
     hash: &ContentHash,
     offset: u64,
+    expected_size: u64,
     hasher: &mut blake3::Hasher,
     sink: &mut W,
 ) -> Result<u64, PullError> {
@@ -193,7 +201,11 @@ pub async fn pull<W: AsyncWrite + Unpin>(
         }
     };
     let size = match response {
-        Response::Ok { size } => size,
+        Response::Ok { size } if size == expected_size => size,
+        Response::Ok { size } => {
+            tracing::warn!("peer advertised {size} bytes but we expected {expected_size}");
+            return Err(PullError::SizeMismatch);
+        }
         Response::NotAvailable => return Err(PullError::NotAvailable),
         Response::Unshared => return Err(PullError::Unshared),
         Response::Busy => return Err(PullError::Busy),

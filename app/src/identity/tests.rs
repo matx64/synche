@@ -379,6 +379,7 @@ async fn test_admission_and_pairing() {
         let mut p1 = RawPeer::open(&sim1.dialer).await;
         let instance = fresh_instance();
         p1.handshake(&hello_for("twice", instance)).await;
+        let _pongs = crate::net::tests::serve_probe_pongs(sim1.dialer);
         let s2 = spawn_acceptor(
             &node,
             sim2.acceptor,

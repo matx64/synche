@@ -86,6 +86,19 @@ impl SessionSet {
             .cloned()
     }
 
+    pub async fn revoke_session(&self, key: &DeviceId) {
+        let existing = self
+            .live
+            .lock()
+            .expect("session set lock")
+            .get(key)
+            .cloned();
+        if let Some(session) = existing {
+            *session.eject_reason.lock().await = Some(Close::NotTrusted);
+            session.eject.notify_waiters();
+        }
+    }
+
     pub async fn claim(
         &self,
         key: &DeviceId,
@@ -118,6 +131,14 @@ impl SessionSet {
             }
         };
         if existing.instance == instance {
+            let alive = timeout(self.ping_window, probe_pong(&existing.link))
+                .await
+                .is_ok_and(|pong| pong.is_ok());
+            if !alive {
+                return self
+                    .replace(key, instance, outbound, link, Close::Duplicate, &existing)
+                    .await;
+            }
             if existing.outbound == outbound {
                 return Claim::Loser(Close::Duplicate);
             }

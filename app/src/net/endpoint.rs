@@ -7,6 +7,8 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 use thiserror::Error;
+use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::mpsc;
 
 pub const ALPN: &[u8] = b"synche/1";
 pub const DEFAULT_SYNC_PORT: u16 = 42882;
@@ -29,9 +31,13 @@ pub fn endpoint_id(id: DeviceId) -> Result<iroh::PublicKey, iroh::KeyParsingErro
     iroh::PublicKey::from_bytes(id.as_bytes())
 }
 
+type Handshake = Result<IrohLink, iroh::endpoint::ConnectingError>;
+
 pub struct NetEndpoint {
     inner: iroh::Endpoint,
     id: DeviceId,
+    handshakes: TokioMutex<mpsc::Receiver<Handshake>>,
+    handshake_tx: mpsc::Sender<Handshake>,
 }
 
 impl NetEndpoint {
@@ -50,9 +56,12 @@ impl NetEndpoint {
             .map_err(|e| io::Error::other(e.to_string()))?
             .bind()
             .await?;
+        let (handshake_tx, handshakes) = mpsc::channel(16);
         Ok(Self {
             inner,
             id: key.id(),
+            handshakes: TokioMutex::new(handshakes),
+            handshake_tx,
         })
     }
 
@@ -78,17 +87,24 @@ impl NetEndpoint {
         Ok(IrohLink::new(conn))
     }
 
-    pub async fn next_connection(
-        &self,
-    ) -> Option<Result<IrohLink, iroh::endpoint::ConnectingError>> {
+    pub async fn next_connection(&self) -> Option<Handshake> {
         loop {
-            let incoming = self.inner.accept().await?;
-            match incoming.await {
-                Ok(conn) => return Some(Ok(IrohLink::new(conn))),
-                Err(e) => {
-                    tracing::warn!("iroh connection failed during handshake: {e}");
-                    continue;
-                }
+            let Some(incoming) = self.inner.accept().await else {
+                return self.handshakes.lock().await.recv().await;
+            };
+            let tx = self.handshake_tx.clone();
+            tokio::spawn(async move {
+                let handshake = match incoming.await {
+                    Ok(conn) => Ok(IrohLink::new(conn)),
+                    Err(e) => {
+                        tracing::warn!("iroh connection failed during handshake: {e}");
+                        Err(e)
+                    }
+                };
+                let _ = tx.send(handshake).await;
+            });
+            if let Some(handshake) = self.handshakes.lock().await.recv().await {
+                return Some(handshake);
             }
         }
     }

@@ -95,14 +95,22 @@ pub(crate) async fn test_node_with_parts(
         .expect("store"),
     );
     let load = crate::config::load(&config_dir).await.expect("config load");
-    let trust = TrustStore::new(load.doc, config_dir, local_id, store.clone(), whois);
+    let sessions = SessionSet::with_ping_window(local_id, window);
+    let trust = TrustStore::new(
+        load.doc,
+        config_dir,
+        local_id,
+        store.clone(),
+        whois,
+        sessions.clone(),
+    );
     TestNode {
         _dirs: dirs,
         key,
         instance: fresh_instance(),
         store,
         trust,
-        sessions: SessionSet::with_ping_window(local_id, window),
+        sessions,
         close_signal: CloseSignal::default(),
     }
 }
@@ -545,6 +553,38 @@ pub(crate) async fn prepared_session(
     peer.handshake(&hello_for("raw-peer", fresh_instance()))
         .await;
     (peer, session, sim.dialer, files)
+}
+
+pub(crate) async fn sender_session(
+    node: &TestNode,
+    remote: DeviceId,
+    advertise: Vec<FolderState>,
+    batches: Vec<IndexBatch>,
+) -> (
+    RawPeer,
+    RunningSession,
+    SimLink,
+    Arc<StubFolders>,
+    Arc<StubFiles>,
+) {
+    node.trust.pair(remote, "raw-peer").await.expect("pair");
+    let folders = StubFolders::new();
+    folders.share_with(remote, PEER_FOLDER).await;
+    folders.set_advertise(remote, advertise).await;
+    folders.set_batches(batches).await;
+    let files = StubFiles::new();
+    let sim = pair();
+    let session = spawn_acceptor(node, sim.acceptor, remote, folders.clone(), files.clone()).await;
+    let peer = RawPeer::open(&sim.dialer).await;
+    (peer, session, sim.dialer, folders, files)
+}
+
+pub(crate) async fn next_tags(peer: &mut RawPeer, wait: Duration) -> Vec<u8> {
+    let mut tags = Vec::new();
+    while let Ok(Ok((tag, _))) = timeout(wait, super::codec::read_frame(&mut peer.rx)).await {
+        tags.push(tag);
+    }
+    tags
 }
 
 pub(crate) async fn session_pair(

@@ -147,20 +147,20 @@ impl ConfigDoc {
             self.config.revoked.remove(position);
         }
         if let Some(list) = self.doc["revoked"].as_array_of_tables_mut() {
-            let mut index = None;
-            for (position, table) in list.iter().enumerate() {
-                if table
-                    .get("id")
-                    .and_then(Item::as_str)
-                    .and_then(device_id_from_text)
-                    .is_some_and(|bytes| bytes == *id.as_bytes())
-                {
-                    index = Some(position);
-                    break;
+            loop {
+                let position = list.iter().position(|table| {
+                    table
+                        .get("id")
+                        .and_then(Item::as_str)
+                        .and_then(device_id_from_text)
+                        .is_some_and(|bytes| bytes == *id.as_bytes())
+                });
+                match position {
+                    Some(position) => {
+                        list.remove(position);
+                    }
+                    None => break,
                 }
-            }
-            if let Some(index) = index {
-                list.remove(index);
             }
             if list.is_empty() {
                 self.doc.remove("revoked");
@@ -195,7 +195,7 @@ impl ConfigDoc {
         let Some(position) = self.config.devices.iter().position(|d| d.id == id) else {
             return false;
         };
-        let device = self.config.devices.remove(position);
+        self.config.devices.remove(position);
         if let Some(list) = self.doc["device"].as_array_of_tables_mut() {
             let mut index = None;
             for (position, table) in list.iter().enumerate() {
@@ -216,7 +216,9 @@ impl ConfigDoc {
                 self.doc.remove("device");
             }
         }
-        let _ = &device;
+        if self.config.revoked.iter().any(|entry| entry.id == id) {
+            return true;
+        }
         self.doc["revoked"].or_insert(Item::ArrayOfTables(toml_edit::ArrayOfTables::new()));
         let mut table = Table::new();
         table.insert("id", value(crate::util::paths::device_id_text(id)));

@@ -1,21 +1,21 @@
 use super::{
     HELD_HASH, PEER_FOLDER, RawPeer, RunningSession, STREAM_SERVE_BYTES, StubFiles, StubFolders,
     TestNode, UNKNOWN_HASH, UNSHARED_FOLDER, WAIT, batch_for, expect_end, file_info, hello_for,
-    pair_on_node, peer_folder_entry, prepared_session, serve_hash, session_pair, spawn_acceptor,
-    test_node,
+    next_tags, pair_on_node, peer_folder_entry, prepared_session, sender_session, serve_hash,
+    session_pair, spawn_acceptor, test_node,
 };
-use crate::identity::fresh_instance;
+use crate::identity::{fresh_instance, now_unix_ms};
 use crate::model::{DeviceId, ReplicaRecord};
-use crate::net::codec::{TAG_CLOSE, TAG_INDEX, TAG_INDEX_UPDATE, TAG_REPLICAS};
+use crate::net::codec::{TAG_CLOSE, TAG_FOLDERS, TAG_INDEX, TAG_INDEX_UPDATE, TAG_REPLICAS};
 use crate::net::link::Link;
 use crate::net::messages::{Close, FolderState, Folders, IndexBatch, Replicas};
 use crate::net::session::{PullError, STREAM_GIT, STREAM_PING, pull};
-use crate::net::sim::{SimLink, pair};
+use crate::net::sim::{Sabotage, SimLink, pair};
 use crate::store::VerifiedRecord;
 use ed25519_dalek::SigningKey;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 
 async fn open_session(
@@ -248,6 +248,7 @@ async fn test_wire_session() {
             UNSHARED_FOLDER,
             &HELD_HASH,
             0,
+            STREAM_SERVE_BYTES.len() as u64,
             &mut hasher,
             &mut sink,
         )
@@ -268,9 +269,17 @@ async fn test_wire_session() {
             .await;
         let mut hasher = blake3::Hasher::new();
         let mut sink = Vec::new();
-        let size = pull(&link, PEER_FOLDER, &serve_hash(), 0, &mut hasher, &mut sink)
-            .await
-            .expect("held content must be served");
+        let size = pull(
+            &link,
+            PEER_FOLDER,
+            &serve_hash(),
+            0,
+            STREAM_SERVE_BYTES.len() as u64,
+            &mut hasher,
+            &mut sink,
+        )
+        .await
+        .expect("held content must be served");
         assert_eq!(size, STREAM_SERVE_BYTES.len() as u64);
         assert_eq!(sink.as_slice(), STREAM_SERVE_BYTES);
         drop((node, peer, session));
@@ -281,9 +290,17 @@ async fn test_wire_session() {
         folders.share_with(remote, PEER_FOLDER).await;
         let mut hasher = blake3::Hasher::new();
         let mut sink = Vec::new();
-        let error = pull(&link, PEER_FOLDER, &UNKNOWN_HASH, 0, &mut hasher, &mut sink)
-            .await
-            .expect_err("unknown hash must not be served");
+        let error = pull(
+            &link,
+            PEER_FOLDER,
+            &UNKNOWN_HASH,
+            0,
+            STREAM_SERVE_BYTES.len() as u64,
+            &mut hasher,
+            &mut sink,
+        )
+        .await
+        .expect_err("unknown hash must not be served");
         assert!(
             matches!(error, PullError::NotAvailable),
             "Request for an unknown hash: {error:?}"
@@ -299,9 +316,17 @@ async fn test_wire_session() {
             .await;
         let mut hasher = blake3::Hasher::new();
         let mut sink = Vec::new();
-        let error = pull(&link, PEER_FOLDER, &serve_hash(), 0, &mut hasher, &mut sink)
-            .await
-            .expect_err("oversize transfer must be rejected");
+        let error = pull(
+            &link,
+            PEER_FOLDER,
+            &serve_hash(),
+            0,
+            STREAM_SERVE_BYTES.len() as u64,
+            &mut hasher,
+            &mut sink,
+        )
+        .await
+        .expect_err("oversize transfer must be rejected");
         assert!(
             matches!(error, PullError::TooManyBytes),
             "transfer larger than the advertised size: {error:?}"
@@ -316,9 +341,17 @@ async fn test_wire_session() {
         files.hold(PEER_FOLDER, serve_hash(), &wrong).await;
         let mut hasher = blake3::Hasher::new();
         let mut sink = Vec::new();
-        let error = pull(&link, PEER_FOLDER, &serve_hash(), 0, &mut hasher, &mut sink)
-            .await
-            .expect_err("content mismatch must be rejected");
+        let error = pull(
+            &link,
+            PEER_FOLDER,
+            &serve_hash(),
+            0,
+            wrong.len() as u64,
+            &mut hasher,
+            &mut sink,
+        )
+        .await
+        .expect_err("content mismatch must be rejected");
         assert!(
             matches!(error, PullError::HashMismatch),
             "transfer content does not match the requested hash: {error:?}"
@@ -396,7 +429,7 @@ async fn test_wire_session() {
             .expect("index_sent")
             .expect("index_sent recorded before the frame left");
         assert_eq!(sent, (7, second_last_seq), "progress advances");
-        drop(node);
+        drop((node, peer));
         let _ = timeout(WAIT, session.handle).await;
     }
 
@@ -447,7 +480,7 @@ async fn test_wire_session() {
             .expect("index_sent")
             .expect("index_sent under the new index_id");
         assert_eq!(sent, (frame.index_id, full_last_seq), "progress resets");
-        drop(node);
+        drop((node, peer));
         let _ = timeout(WAIT, session.handle).await;
     }
 
@@ -487,7 +520,7 @@ async fn test_wire_session() {
             "a claim above our sent record rotates records_id"
         );
         assert_eq!(frame.records.len(), 1, "the full record list is re-sent");
-        drop(node);
+        drop((node, peer));
         let _ = timeout(WAIT, session.handle).await;
     }
 
@@ -517,5 +550,312 @@ async fn test_wire_session() {
             "a sibling session on the same node is unaffected by the other session's violations"
         );
         drop((node, peer_a));
+    }
+
+    {
+        let node = test_node().await;
+        let batch = batch_for(PEER_FOLDER, vec![file_info("a.txt", &[(9, 1)])]);
+        let (mut peer, session, _link, _folders, _files) = sender_session(
+            &node,
+            remote,
+            vec![peer_folder_entry(7, 1, None)],
+            vec![batch],
+        )
+        .await;
+        peer.send_hello(&hello_for("raw-peer", fresh_instance()))
+            .await;
+        peer.read_peer_exchange().await;
+        let mut entry = peer_folder_entry(8, 1, None);
+        entry.paused = true;
+        peer.send_folders(&Folders {
+            folders: vec![entry],
+            more: false,
+            partial: false,
+        })
+        .await;
+        let tags = next_tags(&mut peer, Duration::from_millis(500)).await;
+        assert!(
+            !tags.contains(&TAG_INDEX) && !tags.contains(&TAG_INDEX_UPDATE),
+            "a paused peer entry starts no sender: {tags:?}"
+        );
+        drop((node, peer));
+        let _ = timeout(WAIT, session.handle).await;
+    }
+
+    {
+        let node = test_node().await;
+        let batch = batch_for(PEER_FOLDER, vec![file_info("a.txt", &[(9, 1)])]);
+        let (mut peer, session, _link, _folders, _files) = sender_session(
+            &node,
+            remote,
+            vec![peer_folder_entry(7, 1, None)],
+            vec![batch],
+        )
+        .await;
+        peer.send_hello(&hello_for("raw-peer", fresh_instance()))
+            .await;
+        peer.read_peer_exchange().await;
+        let mut entry = peer_folder_entry(8, 1, None);
+        entry.shared = false;
+        peer.send_folders(&Folders {
+            folders: vec![entry],
+            more: false,
+            partial: false,
+        })
+        .await;
+        let tags = next_tags(&mut peer, Duration::from_millis(500)).await;
+        assert!(
+            !tags.contains(&TAG_INDEX),
+            "an unshared peer entry starts no sender: {tags:?}"
+        );
+        drop((node, peer));
+        let _ = timeout(WAIT, session.handle).await;
+    }
+
+    {
+        let node = test_node().await;
+        let (mut peer, session, _link, folders, _files) = sender_session(
+            &node,
+            remote,
+            vec![peer_folder_entry(7, 1, None)],
+            Vec::new(),
+        )
+        .await;
+        peer.send_hello(&hello_for("raw-peer", fresh_instance()))
+            .await;
+        peer.read_peer_exchange().await;
+        peer.send_folders(&Folders {
+            folders: vec![peer_folder_entry(8, 1, None)],
+            more: false,
+            partial: false,
+        })
+        .await;
+        let _ = next_tags(&mut peer, Duration::from_millis(300)).await;
+        node.store
+            .author_counter(now_unix_ms())
+            .await
+            .expect("author");
+        let replica = node.store.replica().await.expect("replica");
+        folders
+            .set_batches(vec![batch_for(
+                PEER_FOLDER,
+                vec![file_info("a.txt", &[(replica, 1)])],
+            )])
+            .await;
+        let mut entry = peer_folder_entry(8, 2, None);
+        entry.restart = true;
+        peer.send_folders(&Folders {
+            folders: vec![entry],
+            more: false,
+            partial: true,
+        })
+        .await;
+        let tags = next_tags(&mut peer, Duration::from_millis(500)).await;
+        assert_eq!(
+            tags.first(),
+            Some(&TAG_REPLICAS),
+            "a replica created mid-session flushes its record before the batch that uses it: {tags:?}"
+        );
+        drop((node, peer));
+        let _ = timeout(WAIT, session.handle).await;
+    }
+
+    {
+        let node = test_node().await;
+        node.store
+            .author_counter(now_unix_ms())
+            .await
+            .expect("author");
+        let recs = node.store.records_for_send(0).await.expect("records");
+        let max = recs.last().map(|(_, r)| *r).expect("one record");
+        node.store
+            .mark_records_sent(&remote, node.store.records_id(), max)
+            .await
+            .expect("mark");
+        let (mut peer, session, _link, _folders, _files) = sender_session(
+            &node,
+            remote,
+            vec![peer_folder_entry(7, 1, None)],
+            Vec::new(),
+        )
+        .await;
+        peer.send_hello(&hello_for("raw-peer", fresh_instance()))
+            .await;
+        let mut got = 0usize;
+        loop {
+            let (tag, payload) = peer.recv_frame().await.expect("exchange frame");
+            if tag == TAG_REPLICAS {
+                let frame = postcard::from_bytes::<Replicas>(&payload).expect("replicas frame");
+                got += frame.records.len();
+            }
+            if tag == TAG_FOLDERS {
+                break;
+            }
+        }
+        assert_eq!(
+            got,
+            recs.len(),
+            "Hello with replicas_have = None must get every record"
+        );
+        drop((node, peer));
+        let _ = timeout(WAIT, session.handle).await;
+    }
+
+    {
+        let node = test_node().await;
+        node.store
+            .author_counter(now_unix_ms())
+            .await
+            .expect("author");
+        let before = node.store.records_id();
+        let (mut peer, session, _link, _folders, _files) = sender_session(
+            &node,
+            remote,
+            vec![peer_folder_entry(7, 1, None)],
+            Vec::new(),
+        )
+        .await;
+        let mut hello = hello_for("raw-peer", fresh_instance());
+        hello.replicas_have = Some((before, 50));
+        peer.send_hello(&hello).await;
+        peer.read_peer_exchange().await;
+        assert_ne!(
+            node.store.records_id(),
+            before,
+            "claim on our records_id with nothing ever sent must rotate"
+        );
+        drop((node, peer));
+        let _ = timeout(WAIT, session.handle).await;
+    }
+
+    {
+        let node = test_node().await;
+        node.hold_folder(PEER_FOLDER, 7, 10).await;
+        let (mut peer, session, _link, _folders, _files) = sender_session(
+            &node,
+            remote,
+            vec![peer_folder_entry(7, 1, None)],
+            Vec::new(),
+        )
+        .await;
+        peer.send_hello(&hello_for("raw-peer", fresh_instance()))
+            .await;
+        peer.read_peer_exchange().await;
+        peer.send_folders(&Folders {
+            folders: vec![peer_folder_entry(8, 1, Some((7, 150)))],
+            more: false,
+            partial: false,
+        })
+        .await;
+        let _ = next_tags(&mut peer, Duration::from_millis(300)).await;
+        assert_ne!(
+            node.store.folder_index_id(PEER_FOLDER).await.expect("id"),
+            Some(7),
+            "progress claim with no index_sent must rotate"
+        );
+        drop((node, peer));
+        let _ = timeout(WAIT, session.handle).await;
+    }
+
+    {
+        let node = test_node().await;
+        node.trust.pair(remote, "raw-peer").await.expect("pair");
+        let folders = StubFolders::new();
+        folders.share_with(remote, PEER_FOLDER).await;
+        folders
+            .set_advertise(remote, vec![peer_folder_entry(7, 1, None)])
+            .await;
+        node.hold_folder(PEER_FOLDER, 7, 10).await;
+        let files = StubFiles::new();
+        let sim = pair();
+        sim.dialer.set_outbound(Sabotage {
+            fragment_after: Some(3),
+            ..Sabotage::default()
+        });
+        let session = spawn_acceptor(&node, sim.acceptor, remote, folders.clone(), files).await;
+        let mut peer = RawPeer::open(&sim.dialer).await;
+        peer.send_hello(&hello_for("raw-peer", fresh_instance()))
+            .await;
+        peer.read_peer_exchange().await;
+        peer.send_folders(&Folders {
+            folders: vec![peer_folder_entry(8, 1, None)],
+            more: false,
+            partial: false,
+        })
+        .await;
+        let split = batch_for(PEER_FOLDER, vec![file_info("a.txt", &[(1, 1)])]);
+        let payload = postcard::to_allocvec(&split).expect("encode batch");
+        peer.send_unchecked_frame(TAG_INDEX, &payload).await;
+        let mut probe = sim.dialer.open_bi().await.expect("probe stream mid-frame");
+        probe
+            .0
+            .write_all(&[STREAM_PING, 0xAB])
+            .await
+            .expect("write probe byte");
+        let clean = batch_for(PEER_FOLDER, vec![file_info("b.txt", &[(2, 2)])]);
+        peer.send_batch(TAG_INDEX_UPDATE, &clean).await;
+        let payload = postcard::to_allocvec(&Close::Normal).expect("encode close");
+        peer.send_unchecked_frame(TAG_CLOSE, &payload).await;
+        let end = expect_end(session).await;
+        assert_eq!(
+            end.received,
+            Some(Close::Normal),
+            "control stream stays aligned while a frame is half-delivered: {:?}",
+            end.problem
+        );
+        assert_eq!(end.sent, None);
+        assert_eq!(
+            folders.forwarded().await.len(),
+            2,
+            "both batches decoded across the half-delivered frame"
+        );
+        drop((node, peer));
+    }
+
+    {
+        let (node, mut peer, session, link, _folders, _files) = session_pair(remote).await;
+        let mut probe = link.open_bi().await.expect("open ping stream");
+        probe
+            .0
+            .write_all(&[STREAM_PING, 0xAB])
+            .await
+            .expect("write ping");
+        let mut echoed = [0u8; 1];
+        probe.1.read_exact(&mut echoed).await.expect("ping echoed");
+        assert_eq!(echoed[0], 0xAB, "type-15 ping echoes one payload byte");
+        let payload = postcard::to_allocvec(&Close::Normal).expect("encode close");
+        peer.send_unchecked_frame(TAG_CLOSE, &payload).await;
+        let end = expect_end(session).await;
+        assert_eq!(end.sent, None, "a ping stream is not a violation");
+        drop(node);
+    }
+
+    {
+        let (node, peer, session, link, folders, files) = session_pair(remote).await;
+        folders.share_with(remote, PEER_FOLDER).await;
+        let wrong = b"abc".to_vec();
+        files.hold(PEER_FOLDER, serve_hash(), &wrong).await;
+        let mut hasher = blake3::Hasher::new();
+        let mut sink = Vec::new();
+        let error = pull(
+            &link,
+            PEER_FOLDER,
+            &serve_hash(),
+            0,
+            STREAM_SERVE_BYTES.len() as u64,
+            &mut hasher,
+            &mut sink,
+        )
+        .await
+        .expect_err("size mismatch must be rejected");
+        assert!(
+            matches!(error, PullError::SizeMismatch),
+            "Response::Ok{{size}} mismatching the expected size: {error:?}"
+        );
+        assert!(
+            sink.is_empty(),
+            "rejected before any body byte reached the sink"
+        );
+        drop((node, peer, session));
     }
 }
