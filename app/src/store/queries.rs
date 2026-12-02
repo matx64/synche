@@ -300,18 +300,27 @@ pub(super) async fn insert_records(
     records: &[VerifiedRecord],
 ) -> Result<Vec<ReplicaId>, StoreError> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let collisions = insert_records_in_tx(&mut tx, records).await?;
+    tx.commit().await?;
+    Ok(collisions)
+}
+
+pub(super) async fn insert_records_in_tx(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    records: &[VerifiedRecord],
+) -> Result<Vec<ReplicaId>, StoreError> {
     let table_max: i64 = sqlx::query("SELECT COALESCE(MAX(rseq), 0) AS max_rseq FROM replicas")
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?
         .try_get("max_rseq")?;
-    let stored = meta_u64_in_tx(&mut tx, "rseq").await?.unwrap_or(0) as i64;
+    let stored = meta_u64_in_tx(tx, "rseq").await?.unwrap_or(0) as i64;
     let mut next = table_max.max(stored) + 1;
     let mut collisions = Vec::new();
     for verified in records {
         let record = verified.record();
         let existing = sqlx::query("SELECT device, nonce FROM replicas WHERE replica = ?")
             .bind(verified.replica_id() as i64)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?;
         if let Some(row) = existing {
             let device: Vec<u8> = row.try_get("device")?;
@@ -337,12 +346,11 @@ pub(super) async fn insert_records(
         .bind(record.nonce.as_slice())
         .bind(record.sig.as_slice())
         .bind(next)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         next += 1;
     }
-    set_meta_u64_in_tx(&mut tx, "rseq", (next - 1).max(0) as u64).await?;
-    tx.commit().await?;
+    set_meta_u64_in_tx(tx, "rseq", (next - 1).max(0) as u64).await?;
     Ok(collisions)
 }
 
@@ -471,4 +479,23 @@ pub(super) fn file_row_from_row(row: &SqliteRow) -> Result<FileRow, StoreError> 
         tombstoned_at,
         local_sig,
     })
+}
+
+pub(super) async fn folder_version_axes(
+    pool: &Pool<Sqlite>,
+    folder_id: FolderId,
+) -> Result<Vec<ReplicaId>, StoreError> {
+    let rows = sqlx::query("SELECT version FROM files WHERE folder_id = ?")
+        .bind(folder_to_blob(folder_id).as_slice())
+        .fetch_all(pool)
+        .await?;
+    let mut out = std::collections::BTreeSet::new();
+    for row in rows {
+        let version: Vec<u8> = row.try_get("version")?;
+        let pairs: Vec<(u64, u64)> = postcard::from_bytes(&version)?;
+        for (replica, _) in pairs {
+            out.insert(replica);
+        }
+    }
+    Ok(out.into_iter().collect())
 }

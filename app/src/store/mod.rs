@@ -7,10 +7,11 @@ use crate::model::{
 use crate::util::hash::FileSignature;
 use crate::util::paths::RelativePath;
 use queries::{
-    GenerationFile, connect, create_schema, file_row_from_row, folder_to_blob, hold_off_for,
-    insert_records, kind_to_int, meta_int, meta_u64, prepare_store_file, random_u64,
-    read_generation, record_count, replica_record_from_row, set_meta, set_meta_generation_in_tx,
-    set_meta_in_tx, set_meta_u64, set_meta_u64_in_tx, table_exists, u128_to_blob, write_generation,
+    GenerationFile, connect, create_schema, file_row_from_row, folder_to_blob, folder_version_axes,
+    hold_off_for, insert_records, insert_records_in_tx, kind_to_int, meta_int, meta_u64,
+    prepare_store_file, random_u64, read_generation, record_count, replica_record_from_row,
+    set_meta, set_meta_generation_in_tx, set_meta_in_tx, set_meta_u64, set_meta_u64_in_tx,
+    table_exists, u128_to_blob, write_generation,
 };
 use sqlx::{Pool, Row, Sqlite};
 use std::path::Path;
@@ -238,6 +239,28 @@ impl Store {
         insert_records(&self.pool, records).await
     }
 
+    pub async fn ingest_records(
+        &self,
+        device: &DeviceId,
+        records_id: u64,
+        rseq: u64,
+        records: &[VerifiedRecord],
+    ) -> Result<Vec<ReplicaId>, StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let collisions = insert_records_in_tx(&mut tx, records).await?;
+        sqlx::query(
+            "INSERT INTO replicas_have (device, records_id, rseq) VALUES (?, ?, ?)
+             ON CONFLICT(device) DO UPDATE SET records_id = excluded.records_id, rseq = excluded.rseq",
+        )
+        .bind(device.as_bytes().as_slice())
+        .bind(records_id as i64)
+        .bind(rseq as i64)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(collisions)
+    }
+
     pub async fn record(&self, replica_id: ReplicaId) -> Result<Option<ReplicaRecord>, StoreError> {
         let row = sqlx::query("SELECT device, nonce, sig FROM replicas WHERE replica = ?")
             .bind(replica_id as i64)
@@ -260,6 +283,26 @@ impl Store {
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
             out.push(replica_record_from_row(&row)?);
+        }
+        Ok(out)
+    }
+
+    pub async fn records_for_send(
+        &self,
+        above_rseq: u64,
+    ) -> Result<Vec<(ReplicaRecord, u64)>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT device, nonce, sig, rseq FROM replicas WHERE rseq > ? ORDER BY rseq",
+        )
+        .bind(above_rseq as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            out.push((
+                replica_record_from_row(&row)?,
+                row.try_get::<i64, _>("rseq")? as u64,
+            ));
         }
         Ok(out)
     }
@@ -416,6 +459,128 @@ impl Store {
             None => Ok(None),
             Some(row) => Ok(Some(row.try_get::<i64, _>("max_seq")? as u64)),
         }
+    }
+
+    pub async fn set_vouches(
+        &self,
+        folder_id: FolderId,
+        vouches: &[crate::identity::Vouch],
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("DELETE FROM vouches WHERE folder_id = ?")
+            .bind(folder_to_blob(folder_id).as_slice())
+            .execute(&mut *tx)
+            .await?;
+        for vouch in vouches {
+            sqlx::query("INSERT INTO vouches (folder_id, device, revoked) VALUES (?, ?, ?)")
+                .bind(folder_to_blob(folder_id).as_slice())
+                .bind(vouch.device.as_bytes().as_slice())
+                .bind(u8::from(vouch.revoked))
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn any_revoked_vouch(&self, device: &DeviceId) -> Result<bool, StoreError> {
+        let row =
+            sqlx::query("SELECT 1 AS one FROM vouches WHERE device = ? AND revoked = 1 LIMIT 1")
+                .bind(device.as_bytes().as_slice())
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row.is_some())
+    }
+
+    pub async fn rotate_index_id(&self, folder_id: FolderId) -> Result<u64, StoreError> {
+        let index_id = random_u64().ok_or(StoreError::Entropy)?;
+        sqlx::query("UPDATE folders SET index_id = ? WHERE folder_id = ?")
+            .bind(index_id as i64)
+            .bind(folder_to_blob(folder_id).as_slice())
+            .execute(&self.pool)
+            .await?;
+        Ok(index_id)
+    }
+
+    pub async fn folder_index_id(&self, folder_id: FolderId) -> Result<Option<u64>, StoreError> {
+        let row = sqlx::query("SELECT index_id FROM folders WHERE folder_id = ?")
+            .bind(folder_to_blob(folder_id).as_slice())
+            .fetch_optional(&self.pool)
+            .await?;
+        match row {
+            None => Ok(None),
+            Some(row) => Ok(Some(row.try_get::<i64, _>("index_id")? as u64)),
+        }
+    }
+
+    pub async fn vouches_for(
+        &self,
+        folder_id: FolderId,
+    ) -> Result<Vec<crate::identity::Vouch>, StoreError> {
+        let rows = sqlx::query("SELECT device, revoked FROM vouches WHERE folder_id = ?")
+            .bind(folder_to_blob(folder_id).as_slice())
+            .fetch_all(&self.pool)
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let device: Vec<u8> = row.try_get("device")?;
+            let revoked: i64 = row.try_get("revoked")?;
+            out.push(crate::identity::Vouch {
+                device: DeviceId::from_bytes(device.try_into().map_err(|_| {
+                    StoreError::Sql(sqlx::Error::ColumnDecode {
+                        index: "device".into(),
+                        source: "vouch device must be 32 bytes".into(),
+                    })
+                })?),
+                revoked: revoked != 0,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn clear_vouches(&self, folder_id: FolderId) -> Result<u64, StoreError> {
+        let result = sqlx::query("DELETE FROM vouches WHERE folder_id = ?")
+            .bind(folder_to_blob(folder_id).as_slice())
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
+
+    pub async fn referenced_devices(
+        &self,
+        folder_id: FolderId,
+    ) -> Result<Vec<DeviceId>, StoreError> {
+        let mut out = std::collections::BTreeSet::new();
+        let rows = sqlx::query(
+            "SELECT DISTINCT modified_by FROM files WHERE folder_id = ? AND deleted = 0",
+        )
+        .bind(folder_to_blob(folder_id).as_slice())
+        .fetch_all(&self.pool)
+        .await?;
+        for row in rows {
+            let device: Vec<u8> = row.try_get("modified_by")?;
+            if let Ok(bytes) = <[u8; 32]>::try_from(device.as_slice()) {
+                out.insert(DeviceId::from_bytes(bytes));
+            }
+        }
+        let rejection_rows = sqlx::query(
+            "SELECT device FROM h2_rejections WHERE folder_id = ? AND device IS NOT NULL",
+        )
+        .bind(folder_to_blob(folder_id).as_slice())
+        .fetch_all(&self.pool)
+        .await?;
+        for row in rejection_rows {
+            let device: Vec<u8> = row.try_get("device")?;
+            if let Ok(bytes) = <[u8; 32]>::try_from(device.as_slice()) {
+                out.insert(DeviceId::from_bytes(bytes));
+            }
+        }
+        for replica_id in folder_version_axes(&self.pool, folder_id).await? {
+            if let Some(record) = self.record(replica_id).await? {
+                out.insert(record.device);
+            }
+        }
+        Ok(out.into_iter().collect())
     }
 
     pub async fn put_file(

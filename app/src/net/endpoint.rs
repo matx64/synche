@@ -1,0 +1,132 @@
+use super::link::IrohLink;
+use crate::identity::DeviceKey;
+use crate::model::DeviceId;
+use iroh::endpoint::presets;
+use iroh::endpoint::{IdleTimeout, QuicTransportConfig};
+use std::io;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+use thiserror::Error;
+use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::Semaphore;
+use tokio::sync::mpsc;
+
+pub const ALPN: &[u8] = b"synche/1";
+const MAX_PENDING_HANDSHAKES: usize = 64;
+pub const DEFAULT_SYNC_PORT: u16 = 42882;
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
+pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Error)]
+pub enum EndpointError {
+    #[error("the QUIC idle timeout does not fit the varint bound")]
+    IdleTimeout,
+    #[error("remote id is not a valid endpoint id")]
+    BadRemoteId,
+    #[error(transparent)]
+    Bind(#[from] iroh::endpoint::BindError),
+    #[error(transparent)]
+    Io(#[from] io::Error),
+}
+
+pub fn endpoint_id(id: DeviceId) -> Result<iroh::PublicKey, iroh::KeyParsingError> {
+    iroh::PublicKey::from_bytes(id.as_bytes())
+}
+
+type Handshake = Result<IrohLink, iroh::endpoint::ConnectingError>;
+
+pub struct NetEndpoint {
+    inner: iroh::Endpoint,
+    id: DeviceId,
+    handshakes: TokioMutex<mpsc::Receiver<Handshake>>,
+    handshake_tx: mpsc::Sender<Handshake>,
+    handshake_permits: Arc<Semaphore>,
+}
+
+impl NetEndpoint {
+    pub async fn bind(key: &DeviceKey, port: u16) -> Result<Self, EndpointError> {
+        let idle = IdleTimeout::try_from(IDLE_TIMEOUT).map_err(|_| EndpointError::IdleTimeout)?;
+        let transport = QuicTransportConfig::builder()
+            .keep_alive_interval(KEEPALIVE_INTERVAL)
+            .max_idle_timeout(Some(idle))
+            .build();
+        let inner = iroh::Endpoint::builder(presets::Minimal)
+            .secret_key(key.iroh_secret())
+            .alpns(vec![ALPN.to_vec()])
+            .relay_mode(iroh::RelayMode::Disabled)
+            .transport_config(transport)
+            .bind_addr(SocketAddr::new(IpAddr::from(Ipv4Addr::UNSPECIFIED), port))
+            .map_err(|e| io::Error::other(e.to_string()))?
+            .bind()
+            .await?;
+        let (handshake_tx, handshakes) = mpsc::channel(16);
+        Ok(Self {
+            inner,
+            id: key.id(),
+            handshakes: TokioMutex::new(handshakes),
+            handshake_tx,
+            handshake_permits: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
+        })
+    }
+
+    pub fn id(&self) -> DeviceId {
+        self.id
+    }
+
+    pub async fn connect(
+        &self,
+        remote: DeviceId,
+        addresses: &[SocketAddr],
+    ) -> Result<IrohLink, EndpointError> {
+        let key = endpoint_id(remote).map_err(|_| EndpointError::BadRemoteId)?;
+        let mut addr = iroh::EndpointAddr::new(key);
+        for address in addresses {
+            addr = addr.with_ip_addr(*address);
+        }
+        let conn = self
+            .inner
+            .connect(addr, ALPN)
+            .await
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        Ok(IrohLink::new(conn))
+    }
+
+    pub async fn next_connection(&self) -> Option<Handshake> {
+        loop {
+            tokio::select! {
+                incoming = self.inner.accept() => {
+                    let incoming = incoming?;
+                    let Ok(permit) = self.handshake_permits.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let tx = self.handshake_tx.clone();
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let handshake = match incoming.await {
+                            Ok(conn) => Ok(IrohLink::new(conn)),
+                            Err(e) => {
+                                tracing::warn!("iroh connection failed during handshake: {e}");
+                                Err(e)
+                            }
+                        };
+                        let _ = tx.send(handshake).await;
+                    });
+                }
+                handshake = async {
+                    let mut rx = self.handshakes.lock().await;
+                    rx.recv().await
+                } => {
+                    if handshake.is_some() {
+                        return handshake;
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+
+    pub async fn close(&self) {
+        self.inner.close().await;
+    }
+}

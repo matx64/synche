@@ -127,6 +127,113 @@ impl ConfigDoc {
         }
     }
 
+    pub fn add_device(
+        &mut self,
+        id: DeviceId,
+        name: &str,
+        addresses: Vec<String>,
+        introduced_by: IntroducedBy,
+    ) {
+        if self.config.devices.iter().any(|d| d.id == id) {
+            return;
+        }
+        let mut stale = Vec::new();
+        for (position, entry) in self.config.revoked.iter().enumerate() {
+            if entry.id == id {
+                stale.push(position);
+            }
+        }
+        for position in stale.into_iter().rev() {
+            self.config.revoked.remove(position);
+        }
+        if let Some(list) = self.doc["revoked"].as_array_of_tables_mut() {
+            loop {
+                let position = list.iter().position(|table| {
+                    table
+                        .get("id")
+                        .and_then(Item::as_str)
+                        .and_then(device_id_from_text)
+                        .is_some_and(|bytes| bytes == *id.as_bytes())
+                });
+                match position {
+                    Some(position) => {
+                        list.remove(position);
+                    }
+                    None => break,
+                }
+            }
+            if list.is_empty() {
+                self.doc.remove("revoked");
+            }
+        }
+        self.doc["device"].or_insert(Item::ArrayOfTables(toml_edit::ArrayOfTables::new()));
+        let mut table = Table::new();
+        table.insert("id", value(crate::util::paths::device_id_text(id)));
+        table.insert("name", value(name));
+        if !addresses.is_empty() {
+            let mut array = toml_edit::Array::new();
+            for address in &addresses {
+                array.push(address.clone());
+            }
+            table.insert("addresses", value(array));
+        }
+        table.insert("introduced_by", value(introduced_by.as_str()));
+        table.set_position(self.config.devices.len() as isize);
+        self.doc["device"]
+            .as_array_of_tables_mut()
+            .expect("device key just created or already an array of tables")
+            .push(table);
+        self.config.devices.push(TrustedDevice {
+            id,
+            name: name.to_string(),
+            addresses,
+            introduced_by,
+        });
+    }
+
+    pub fn revoke_device(&mut self, id: DeviceId, revoked_at: &str) -> bool {
+        let Some(position) = self.config.devices.iter().position(|d| d.id == id) else {
+            return false;
+        };
+        self.config.devices.remove(position);
+        if let Some(list) = self.doc["device"].as_array_of_tables_mut() {
+            let mut index = None;
+            for (position, table) in list.iter().enumerate() {
+                if table
+                    .get("id")
+                    .and_then(Item::as_str)
+                    .and_then(device_id_from_text)
+                    .is_some_and(|bytes| bytes == *id.as_bytes())
+                {
+                    index = Some(position);
+                    break;
+                }
+            }
+            if let Some(index) = index {
+                list.remove(index);
+            }
+            if list.is_empty() {
+                self.doc.remove("device");
+            }
+        }
+        if self.config.revoked.iter().any(|entry| entry.id == id) {
+            return true;
+        }
+        self.doc["revoked"].or_insert(Item::ArrayOfTables(toml_edit::ArrayOfTables::new()));
+        let mut table = Table::new();
+        table.insert("id", value(crate::util::paths::device_id_text(id)));
+        table.insert("revoked_at", value(revoked_at));
+        self.doc["revoked"]
+            .as_array_of_tables_mut()
+            .expect("revoked key just created or already an array of tables")
+            .push(table);
+        self.config.revoked.push(RevokedDevice {
+            id,
+            revoked_at: revoked_at.to_string(),
+        });
+        true
+    }
+
     pub async fn save(&self, config_dir: &Path) -> Result<(), ConfigError> {
         let path = config_dir.join(CONFIG_FILE);
         let tmp = PathBuf::from(format!("{}.tmp", path.display()));
