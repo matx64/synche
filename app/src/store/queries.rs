@@ -48,35 +48,44 @@ pub(super) async fn prepare_store_file(db_path: &Path) -> Result<(), StoreError>
         }
         Err(e) => return Err(e.into()),
     };
-    let quick_check = sqlx::query("PRAGMA quick_check").fetch_one(&pool).await;
-    match quick_check {
-        Ok(row) => {
-            let healthy = row
-                .try_get::<String, _>(0)
-                .map(|verdict| verdict == "ok")
-                .unwrap_or(false);
-            if !healthy {
+    let unclean_opens = sqlx::query("SELECT value FROM meta WHERE key = 'unclean_opens'")
+        .fetch_optional(&pool)
+        .await
+        .ok()
+        .and_then(|row| row)
+        .and_then(|row| row.try_get::<i64, _>(0).ok())
+        .unwrap_or(0);
+    if unclean_opens > 0 {
+        let quick_check = sqlx::query("PRAGMA quick_check").fetch_one(&pool).await;
+        match quick_check {
+            Ok(row) => {
+                let healthy = row
+                    .try_get::<String, _>(0)
+                    .map(|verdict| verdict == "ok")
+                    .unwrap_or(false);
+                if !healthy {
+                    pool.close().await;
+                    move_store_aside(
+                        db_path,
+                        CORRUPT_BAK_SUFFIX,
+                        "existing data.db fails the integrity check; starting a fresh store",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+            Err(e) if is_sqlite_corruption(&e) => {
                 pool.close().await;
                 move_store_aside(
                     db_path,
                     CORRUPT_BAK_SUFFIX,
-                    "existing data.db fails the integrity check; starting a fresh store",
+                    &format!("existing data.db is corrupt ({e}); starting a fresh store"),
                 )
                 .await?;
                 return Ok(());
             }
+            Err(_) => {}
         }
-        Err(e) if is_sqlite_corruption(&e) => {
-            pool.close().await;
-            move_store_aside(
-                db_path,
-                CORRUPT_BAK_SUFFIX,
-                &format!("existing data.db is corrupt ({e}); starting a fresh store"),
-            )
-            .await?;
-            return Ok(());
-        }
-        Err(_) => {}
     }
     let probe =
         sqlx::query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'entries'")
@@ -340,8 +349,8 @@ pub(super) async fn insert_records(
 pub(super) async fn read_generation(path: &Path) -> Result<GenerationFile, std::io::Error> {
     match tokio::fs::read_to_string(path).await {
         Ok(text) => Ok(match text.trim().parse::<u64>() {
+            Ok(u64::MAX) | Err(_) => GenerationFile::Unparseable,
             Ok(value) => GenerationFile::Value(value),
-            Err(_) => GenerationFile::Unparseable,
         }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(GenerationFile::Missing),
         Err(e) => Err(e),

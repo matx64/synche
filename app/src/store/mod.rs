@@ -548,18 +548,28 @@ async fn create_replica(
     if own_records >= store.limits.replica_cap {
         return Err(StoreError::ReplicaLimit);
     }
-    let mut nonce = [0u8; 16];
-    getrandom::fill(&mut nonce).map_err(|_| StoreError::Entropy)?;
-    let mut record = ReplicaRecord {
-        device: store.device,
-        nonce,
-        sig: [0u8; 64],
-    };
-    record.sig = store.signer.sign(&record.signing_message());
-    let verified = VerifiedRecord::verify(record).map_err(|_| StoreError::BadOwnRecord)?;
-    insert_records(&store.pool, std::slice::from_ref(&verified)).await?;
-    *slot = Some(verified.replica_id());
-    Ok(())
+    let mut last_collision: Option<ReplicaId> = None;
+    for _ in 0..3 {
+        let mut nonce = [0u8; 16];
+        getrandom::fill(&mut nonce).map_err(|_| StoreError::Entropy)?;
+        let mut record = ReplicaRecord {
+            device: store.device,
+            nonce,
+            sig: [0u8; 64],
+        };
+        record.sig = store.signer.sign(&record.signing_message());
+        let verified = VerifiedRecord::verify(record).map_err(|_| StoreError::BadOwnRecord)?;
+        let collisions = insert_records(&store.pool, std::slice::from_ref(&verified)).await?;
+        if let Some(&id) = collisions.first() {
+            last_collision = Some(id);
+        } else {
+            *slot = Some(verified.replica_id());
+            return Ok(());
+        }
+    }
+    Err(StoreError::RecordCollision(
+        last_collision.unwrap_or_default(),
+    ))
 }
 
 #[cfg(test)]

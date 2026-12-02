@@ -29,9 +29,9 @@ pub async fn compute_hash(path: &Path) -> io::Result<HashedFile> {
     let mut best_effort = [0u8; HASH_LEN];
     for _ in 0..MAX_ATTEMPTS {
         let before = file_signature(path).await?;
-        let hash = hash_file_contents(path).await?;
+        let (hash, opened_matches) = hash_file_contents(path, &before).await?;
         let after = file_signature(path).await?;
-        if before == after {
+        if before == after && opened_matches {
             return Ok(HashedFile {
                 hash,
                 sig: Some(before),
@@ -45,18 +45,23 @@ pub async fn compute_hash(path: &Path) -> io::Result<HashedFile> {
     })
 }
 
-async fn hash_file_contents(path: &Path) -> io::Result<ContentHash> {
+async fn hash_file_contents(
+    path: &Path,
+    before: &FileSignature,
+) -> io::Result<(ContentHash, bool)> {
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let file = options.open(path).await?;
-    if !file.metadata().await?.is_file() {
+    let meta = file.metadata().await?;
+    if !meta.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "not a regular file",
         ));
     }
+    let opened_matches = opened_signature_matches(&meta, before);
     let mut file = file;
     let mut hasher = Hasher::new();
     let mut buffer = vec![0u8; CHUNK];
@@ -67,7 +72,18 @@ async fn hash_file_contents(path: &Path) -> io::Result<ContentHash> {
         }
         hasher.update(&buffer[..read]);
     }
-    Ok(hasher.finalize().into())
+    Ok((hasher.finalize().into(), opened_matches))
+}
+
+#[cfg(unix)]
+fn opened_signature_matches(meta: &std::fs::Metadata, before: &FileSignature) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.dev() == before.dev && meta.ino() == before.ino
+}
+
+#[cfg(not(unix))]
+fn opened_signature_matches(_meta: &std::fs::Metadata, _before: &FileSignature) -> bool {
+    true
 }
 
 async fn file_signature(path: &Path) -> io::Result<FileSignature> {
