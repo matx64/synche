@@ -9,6 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 pub const PART_SUFFIX: &str = ".part";
+pub const DISPLACED_SUFFIX: &str = ".displaced";
 pub const COPY_N_MAX: u32 = 99_999;
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
@@ -24,6 +25,20 @@ pub struct CommitOutcome {
     pub staged_stat: StatInfo,
     pub final_stat: Option<StatInfo>,
     pub displaced: Displaced,
+}
+
+pub async fn run_blocking<T: Send + 'static>(
+    work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(io::Error::other)?
+}
+
+pub fn displaced_path(staged: &Path) -> PathBuf {
+    let mut name = staged.as_os_str().to_os_string();
+    name.push(DISPLACED_SUFFIX);
+    PathBuf::from(name)
 }
 
 pub fn hash_hex(hash: &ContentHash) -> String {
@@ -269,6 +284,7 @@ fn finish_displaced(
 ) -> io::Result<Displaced> {
     let matches_expected = expected_sig.is_some_and(|sig| sig_matches_stat(&sig, displaced_stat));
     if !matches_expected {
+        std::fs::rename(staged, displaced_path(staged))?;
         return Ok(Displaced::Changed(*displaced_stat));
     }
     if displaced_stat.is_regular()
@@ -287,38 +303,87 @@ pub enum DeleteOutcome {
     Parked(ContentHash),
     Gone,
     Removed,
+    Changed(PathBuf),
 }
 
 pub fn commit_delete(
     root: &Path,
     rel: &RelativePath,
+    expected_sig: Option<FileSignature>,
     hash: Option<ContentHash>,
     wants_hash: &dyn Fn(&ContentHash) -> bool,
 ) -> io::Result<DeleteOutcome> {
     check_ancestors(root, rel).map_err(io::Error::other)?;
     let target = root.join(rel.as_str());
-    let stat = match lstat(&target) {
-        Ok(stat) => stat,
+    match lstat(&target) {
+        Ok(stat) if stat.is_dir() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "target is a directory",
+            ));
+        }
+        Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(DeleteOutcome::Gone),
         Err(e) => return Err(e),
+    }
+    let tmp = root.join(".synche/tmp");
+    std::fs::create_dir_all(&tmp)?;
+    let held = displaced_path(&tmp.join(format!("{}.{}.del", path_key(rel), unique_stamp())));
+    match std::fs::rename(&target, &held) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(DeleteOutcome::Gone),
+        Err(e) => return Err(e),
+    }
+    let stat = lstat(&held)?;
+    if stat.is_dir() {
+        let _ = rename_noreplace(&held, &target);
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target is a directory",
+        ));
+    }
+    let validated = match expected_sig {
+        Some(sig) => sig_matches_stat(&sig, &stat),
+        None => {
+            stat.is_regular()
+                && hash.is_some_and(|expected| {
+                    crate::util::hash::compute_hash_blocking(&held)
+                        .is_ok_and(|hashed| hashed.hash == expected)
+                })
+        }
     };
-    if let Some(hash) = hash
-        && wants_hash(&hash)
-        && stat.is_regular()
-    {
-        let parked = root.join(".synche/tmp/parked");
-        let _ = std::fs::create_dir_all(&parked);
-        std::fs::rename(&target, parked_path(&parked, &hash))?;
+    if !validated {
         if let Some(dir) = target.parent() {
             fsync_dir(dir)?;
         }
-        return Ok(DeleteOutcome::Parked(hash));
+        return Ok(DeleteOutcome::Changed(held));
     }
-    std::fs::remove_file(&target)?;
+    let outcome = match hash {
+        Some(hash) if wants_hash(&hash) && stat.is_regular() => {
+            let parked = root.join(".synche/tmp/parked");
+            std::fs::create_dir_all(&parked)?;
+            std::fs::rename(&held, parked_path(&parked, &hash))?;
+            DeleteOutcome::Parked(hash)
+        }
+        _ => {
+            std::fs::remove_file(&held)?;
+            DeleteOutcome::Removed
+        }
+    };
     if let Some(dir) = target.parent() {
         fsync_dir(dir)?;
     }
-    Ok(DeleteOutcome::Removed)
+    Ok(outcome)
+}
+
+fn unique_stamp() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{nanos}-{n}")
 }
 
 pub fn create_dir(root: &Path, rel: &RelativePath) -> io::Result<()> {
@@ -438,16 +503,22 @@ pub fn quarantine_displaced(
     displaced: &Path,
     origin: &RelativePath,
 ) -> Option<PathBuf> {
-    let dir = root.join(".synche/displaced");
-    std::fs::create_dir_all(&dir).ok()?;
+    quarantine_under(
+        &root.join(".synche/displaced"),
+        displaced,
+        &path_key(origin),
+    )
+}
+
+fn quarantine_under(dir: &Path, displaced: &Path, key: &str) -> Option<PathBuf> {
+    std::fs::create_dir_all(dir).ok()?;
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let mut n = 0u32;
     loop {
-        let name = format!("{}.{stamp}.{n}", path_key(origin));
-        let target = dir.join(name);
+        let target = dir.join(format!("{key}.{stamp}.{n}"));
         if std::fs::symlink_metadata(&target).is_err() {
             return rename_noreplace(displaced, &target).ok().map(|()| target);
         }
@@ -517,12 +588,20 @@ pub fn sweep_tmp(tmp: &Path, parked: &Path, needs: &NeedMap) -> io::Result<()> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        if let Some((path, _)) = decode_part_name(&name)
-            && needs.keys().any(|need| need.as_str() == path)
-        {
+        if let Some(key) = name.strip_suffix(DISPLACED_SUFFIX) {
+            let kept = tmp
+                .parent()
+                .map(|synche| synche.join("displaced"))
+                .and_then(|dir| quarantine_under(&dir, &entry.path(), key));
+            if kept.is_none() {
+                tracing::warn!("displaced content {name} could not be quarantined");
+            }
             continue;
         }
-        if name.ends_with(".link") {
+        let part = name.strip_suffix(".link").unwrap_or(&name);
+        if let Some((path, _)) = decode_part_name(part)
+            && needs.keys().any(|need| need.as_str() == path)
+        {
             continue;
         }
         let _ = std::fs::remove_file(entry.path());

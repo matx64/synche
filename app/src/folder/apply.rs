@@ -1,6 +1,6 @@
 use crate::folder::commit::{
-    CommitOutcome, Displaced, check_ancestors, commit_delete, commit_file, ensure_parents,
-    materialize_copy, materialize_symlink_copy, stage_symlink, symlink_copy_hash,
+    CommitOutcome, DeleteOutcome, Displaced, check_ancestors, commit_delete, commit_file,
+    ensure_parents, materialize_copy, materialize_symlink_copy, stage_symlink, symlink_copy_hash,
 };
 use crate::folder::needs::{self, NeedMap, TrackedNeed};
 use crate::folder::sys::{StatInfo, lstat};
@@ -136,10 +136,10 @@ impl FolderActor {
         &mut self,
         peer: crate::model::DeviceId,
         batch: crate::net::messages::IndexBatch,
-    ) {
-        if self.state.paused() {
+    ) -> usize {
+        if self.state.paused() || !self.remote_guard().await {
             tracing::debug!("folder paused; dropping a batch from {peer}");
-            return;
+            return 0;
         }
         let mut bs = BatchState::new();
         let mut batch = batch;
@@ -148,14 +148,15 @@ impl FolderActor {
                 tracing::warn!("apply dropped a row: {error}");
             }
         }
-        self.registry.note_violations(peer, bs.violations);
+        let violations = bs.violations;
         if let Err(error) = self.commit_batch(Some((peer, &batch)), &mut bs).await {
             tracing::warn!("batch transaction failed; disk state wins on the next scan: {error}");
-            return;
+            return violations;
         }
         self.apply_pending_needs(&mut bs);
         self.release_unblocked().await;
         self.publish_max_seq();
+        violations
     }
 
     pub(crate) async fn commit_batch(
@@ -388,10 +389,12 @@ impl FolderActor {
             return Ok(());
         }
         if merged.deleted {
-            return self.apply_remote_tombstone(merged, local_now, bs).await;
+            return self
+                .apply_remote_tombstone(merged, local_now, sig, bs)
+                .await;
         }
         match merged.kind {
-            Kind::Dir => self.apply_remote_dir(merged, local_now, bs).await,
+            Kind::Dir => self.apply_remote_dir(merged, local_now, sig, bs).await,
             Kind::Symlink => self.apply_remote_symlink(merged, local_now, sig, bs).await,
             Kind::File => {
                 let same_content = local_now.as_ref().is_some_and(|local| {
@@ -413,21 +416,31 @@ impl FolderActor {
         &mut self,
         merged: FileInfo,
         local_now: Option<IndexRow>,
+        sig: Option<FileSignature>,
         bs: &mut BatchState,
     ) -> Result<(), String> {
         let park_hash = local_now
             .as_ref()
             .filter(|local| !local.file.deleted)
             .and_then(|local| local.file.hash);
+        let base = local_now
+            .as_ref()
+            .map(|local| local.file.version.clone())
+            .unwrap_or_default();
         if local_now
             .as_ref()
             .is_some_and(|local| local.file.kind == Kind::Dir && !local.file.deleted)
         {
             return self.apply_remote_dir_tombstone(merged, bs).await;
         }
-        let wants = |hash: &ContentHash| needs::needs_wanting_hash(&self.pending_needs(bs), hash);
-        match commit_delete(&self.ctx.root, &merged.path, park_hash, &wants) {
-            Ok(_) => {
+        match self
+            .commit_delete_blocking(&merged.path, sig, park_hash, bs)
+            .await
+        {
+            Ok(outcome) => {
+                if let DeleteOutcome::Changed(held) = outcome {
+                    self.keep_displaced(&held, &merged.path, &base, bs).await;
+                }
                 self.write_row_now(merged, None, bs);
                 Ok(())
             }
@@ -475,13 +488,14 @@ impl FolderActor {
         &mut self,
         merged: FileInfo,
         local_now: Option<IndexRow>,
+        sig: Option<FileSignature>,
         bs: &mut BatchState,
     ) -> Result<(), String> {
         if let Err(error) = check_ancestors(&self.ctx.root, &merged.path) {
             self.record_failed_need(merged.clone(), &error, bs);
             return Ok(());
         }
-        if let Err(error) = ensure_parents(&self.ctx.root, &merged.path) {
+        if let Err(error) = self.ensure_parents_blocking(&merged.path).await {
             self.record_failed_need(merged.clone(), &error, bs);
             return Ok(());
         }
@@ -493,10 +507,7 @@ impl FolderActor {
                 self.write_row_now(merged, Some(stat.sig()), bs);
                 Ok(())
             }
-            Some(_) => {
-                let _ = local_now;
-                self.replace_file_with_dir(merged, bs).await
-            }
+            Some(_) => self.replace_file_with_dir(merged, local_now, sig, bs).await,
             None => match super::commit::create_dir(&self.ctx.root, &merged.path) {
                 Ok(()) => {
                     let sig = lstat(&abs).ok().map(|s| s.sig());
@@ -514,17 +525,28 @@ impl FolderActor {
     async fn replace_file_with_dir(
         &mut self,
         merged: FileInfo,
+        local_now: Option<IndexRow>,
+        sig: Option<FileSignature>,
         bs: &mut BatchState,
     ) -> Result<(), String> {
-        let local = self.read_row(&merged.path, bs).await;
-        if let Some(local) = local
-            && !local.file.deleted
+        let live = local_now.filter(|local| !local.file.deleted);
+        let base = live
+            .as_ref()
+            .map(|local| local.file.version.clone())
+            .unwrap_or_default();
+        let hash = live.as_ref().and_then(|local| local.file.hash);
+        match self
+            .commit_delete_blocking(&merged.path, sig, hash, bs)
+            .await
         {
-            let wants =
-                |hash: &ContentHash| needs::needs_wanting_hash(&self.pending_needs(bs), hash);
-            let _ = commit_delete(&self.ctx.root, &merged.path, local.file.hash, &wants);
-        } else {
-            let _ = std::fs::remove_file(self.ctx.abs(&merged.path));
+            Ok(DeleteOutcome::Changed(held)) => {
+                self.keep_displaced(&held, &merged.path, &base, bs).await;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                self.record_failed_need(merged, &format!("file removal failed: {e}"), bs);
+                return Ok(());
+            }
         }
         match super::commit::create_dir(&self.ctx.root, &merged.path) {
             Ok(()) => {
@@ -560,7 +582,7 @@ impl FolderActor {
                 self.record_failed_need(merged.clone(), &error, bs);
                 return Ok(());
             }
-            let _ = ensure_parents(&self.ctx.root, &merged.path);
+            let _ = self.ensure_parents_blocking(&merged.path).await;
             let Some(target) = merged.symlink_target.clone() else {
                 self.record_failed_need(merged, "symlink row without a target", bs);
                 return Ok(());
@@ -580,8 +602,10 @@ impl FolderActor {
                     return Ok(());
                 }
             };
-            let wants = |_hash: &ContentHash| false;
-            match commit_file(&self.ctx.root, &merged.path, &staged, sig, None, &wants) {
+            match self
+                .commit_file_blocking(&merged.path, &staged, sig, None, bs)
+                .await
+            {
                 Ok(outcome) => {
                     self.settle_commit(merged, &outcome, &staged, &base_version, bs)
                         .await;
@@ -676,6 +700,9 @@ impl FolderActor {
         loser: &FileInfo,
         bs: &mut BatchState,
     ) -> Result<bool, String> {
+        if !self.can_author().await {
+            return Ok(false);
+        }
         if loser.kind == Kind::Symlink {
             let copy_path = materialize_symlink_copy(&self.ctx.root, loser)
                 .map_err(|_| "copy name exhausted".to_string())?;
@@ -684,9 +711,6 @@ impl FolderActor {
             let copy_sig = lstat(&self.ctx.abs(&copy_path)).ok().map(|s| s.sig());
             bs.write_row(IndexRow::from_parts(copy_row, copy_sig, false));
             return Ok(true);
-        }
-        if !self.can_author().await {
-            return Ok(false);
         }
         let disk = self.ctx.abs(&loser.path);
         let source = match lstat(&disk) {
@@ -791,6 +815,58 @@ impl FolderActor {
             .push((tracked.row.path.clone(), error.to_string()));
         bs.put_need(tracked.row.clone());
         self.needs.insert(tracked.row.path.clone(), tracked);
+    }
+
+    pub(crate) async fn commit_file_blocking(
+        &self,
+        rel: &RelativePath,
+        staged: &std::path::Path,
+        sig: Option<FileSignature>,
+        local_hash: Option<ContentHash>,
+        bs: &BatchState,
+    ) -> std::io::Result<CommitOutcome> {
+        self.race("before_commit");
+        let root = self.ctx.root.clone();
+        let rel = rel.clone();
+        let staged = staged.to_path_buf();
+        let needs_map = self.pending_needs(bs);
+        super::commit::run_blocking(move || {
+            commit_file(&root, &rel, &staged, sig, local_hash, &|hash| {
+                needs::needs_wanting_hash(&needs_map, hash)
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn commit_delete_blocking(
+        &self,
+        rel: &RelativePath,
+        sig: Option<FileSignature>,
+        hash: Option<ContentHash>,
+        bs: &BatchState,
+    ) -> std::io::Result<DeleteOutcome> {
+        self.race("before_delete");
+        let root = self.ctx.root.clone();
+        let rel = rel.clone();
+        let needs_map = self.pending_needs(bs);
+        super::commit::run_blocking(move || {
+            commit_delete(&root, &rel, sig, hash, &|hash| {
+                needs::needs_wanting_hash(&needs_map, hash)
+            })
+        })
+        .await
+    }
+
+    pub(crate) async fn ensure_parents_blocking(&self, rel: &RelativePath) -> Result<(), String> {
+        let root = self.ctx.root.clone();
+        let rel = rel.clone();
+        super::commit::run_blocking(move || {
+            ensure_parents(&root, &rel)
+                .map(|_| ())
+                .map_err(std::io::Error::other)
+        })
+        .await
+        .map_err(|e| e.to_string())
     }
 
     pub(crate) fn pending_needs(&self, bs: &BatchState) -> NeedMap {
@@ -960,7 +1036,9 @@ impl FolderActor {
         bs: &mut BatchState,
     ) {
         if let Displaced::Changed(_) = &outcome.displaced {
-            self.keep_displaced(staged, &merged.path, base, bs).await;
+            let displaced = super::commit::displaced_path(staged);
+            self.keep_displaced(&displaced, &merged.path, base, bs)
+                .await;
         }
         let sig = match outcome.final_stat {
             Some(stat) => {

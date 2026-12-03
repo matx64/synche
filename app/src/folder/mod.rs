@@ -93,9 +93,19 @@ impl FolderStatus {
 pub enum FolderMsg {
     Rescan,
     Wake,
-    RemoteBatch(DeviceId, crate::net::messages::IndexBatch),
-    PullDone { path: RelativePath, staged: PathBuf },
-    PullFailed { path: RelativePath, error: String },
+    RemoteBatch(
+        DeviceId,
+        crate::net::messages::IndexBatch,
+        tokio::sync::oneshot::Sender<usize>,
+    ),
+    PullDone {
+        path: RelativePath,
+        staged: PathBuf,
+    },
+    PullFailed {
+        path: RelativePath,
+        error: String,
+    },
     Command(ApiCommand),
     Shutdown,
 }
@@ -296,29 +306,11 @@ pub trait Puller: Send + Sync {
 pub struct FolderRegistry {
     folders: StdRwLock<HashMap<FolderId, Arc<FolderCtx>>>,
     senders: StdRwLock<HashMap<FolderId, mpsc::Sender<FolderMsg>>>,
-    violations: StdMutex<HashMap<DeviceId, usize>>,
 }
 
 impl FolderRegistry {
     pub fn new() -> Arc<FolderRegistry> {
         Arc::new(FolderRegistry::default())
-    }
-
-    pub fn note_violations(&self, peer: DeviceId, count: usize) {
-        if count == 0 {
-            return;
-        }
-        if let Ok(mut map) = self.violations.lock() {
-            *map.entry(peer).or_insert(0) += count;
-        }
-    }
-
-    pub fn take_violations(&self, peer: &DeviceId) -> usize {
-        self.violations
-            .lock()
-            .ok()
-            .and_then(|mut map| map.remove(peer))
-            .unwrap_or(0)
     }
 
     pub fn register(&self, ctx: Arc<FolderCtx>) {

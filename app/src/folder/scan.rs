@@ -296,7 +296,9 @@ impl FolderActor {
             None => return Err("no folder row".to_string()),
         };
         let marker_file = marker::Marker::new(self.folder_id(), adoption, generation);
-        marker::write(&self.ctx.root, &marker_file).map_err(|e| e.to_string())?;
+        self.write_marker(marker_file)
+            .await
+            .map_err(|e| e.to_string())?;
         let index_id = if rotate_index_id {
             match self.store.rotate_index_id(self.folder_id()).await {
                 Ok(id) => Some(id),
@@ -321,6 +323,28 @@ impl FolderActor {
         self.restore_mode = restore_pending;
         self.pending_root_dev_write = !restore_pending;
         Ok(())
+    }
+
+    pub(crate) async fn remote_guard(&mut self) -> bool {
+        let root = match DirHandle::open_root(&self.ctx.root) {
+            Ok(root) => root,
+            Err(_) => {
+                self.pause("root missing").await;
+                return false;
+            }
+        };
+        match self.guard(&root).await {
+            GuardResult::Proceed => true,
+            GuardResult::Paused(reason) => {
+                self.pause(reason).await;
+                false
+            }
+            GuardResult::Failed(error) => {
+                tracing::warn!("folder guard failed: {error}");
+                self.pause("guard error").await;
+                false
+            }
+        }
     }
 
     pub(crate) async fn light_guard(
@@ -629,6 +653,7 @@ impl FolderActor {
         let total_chunks = rows.len().div_ceil(chunk_size);
         for (index, chunk) in rows.chunks(chunk_size).enumerate() {
             let is_final = index + 1 == total_chunks;
+            self.race("scan_chunk");
             let destructive =
                 chunk.iter().any(|row| row.file.deleted) || is_final && !drops.is_empty();
             if destructive
@@ -663,9 +688,9 @@ impl FolderActor {
         self.reapply_needs_for(&authored_paths).await;
         if completed && full {
             super::commit::sweep_parked_after_rescan(&self.ctx.parked_dir(), &self.needs).ok();
-            self.sync_watcher(&walk.found_dirs, true);
+            self.sync_watcher(&walk.found_dirs, true).await;
         } else if completed {
-            self.sync_watcher(&walk.found_dirs, false);
+            self.sync_watcher(&walk.found_dirs, false).await;
         }
         if completed && (!authored_paths.is_empty() || full) {
             self.try_generation_bump().await;
@@ -778,10 +803,12 @@ impl FolderActor {
         Ok(())
     }
 
-    fn sync_watcher(&self, found_dirs: &[PathBuf], prune: bool) {
-        if let Some(watcher) = &self.watcher {
-            watcher.sync(found_dirs, prune);
-        }
+    async fn sync_watcher(&self, found_dirs: &[PathBuf], prune: bool) {
+        let Some(watcher) = self.watcher.clone() else {
+            return;
+        };
+        let dirs = found_dirs.to_vec();
+        let _ = tokio::task::spawn_blocking(move || watcher.sync(&dirs, prune)).await;
     }
 
     async fn author_entry(

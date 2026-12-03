@@ -43,6 +43,9 @@ pub(crate) fn content_kind(content: &DiskContent) -> Kind {
 }
 
 pub(crate) fn disk_matches_row(content: &DiskContent, row: &FileInfo) -> bool {
+    if row.deleted {
+        return false;
+    }
     match content {
         DiskContent::Regular { hash, executable } => {
             row.kind == Kind::File

@@ -93,7 +93,7 @@ impl IgnoreRules {
             let exclude = info_exclude_path(&boundary);
             if let Some(exclude) = exclude {
                 let rules = cached_rules(cache, &exclude, || {
-                    parse_ignore_file_at(&exclude, &boundary)
+                    parse_ignore_file_at(&exclude, &boundary, &boundary)
                 });
                 if let Some(rules) = rules {
                     decision = from_match(rules.matched_path_or_any_parents(abs, is_dir));
@@ -110,7 +110,7 @@ impl IgnoreRules {
         }
         for dir in ancestor_dirs(abs, &boundary) {
             let path = dir.join(file_name);
-            let rules = cached_rules(cache, &path, || parse_ignore_file(&path));
+            let rules = cached_rules(cache, &path, || parse_ignore_file(&path, &boundary));
             if let Some(rules) = rules {
                 let matched = rules.matched_path_or_any_parents(abs, is_dir);
                 let decided = from_match(matched);
@@ -210,12 +210,19 @@ fn ignore_test_path(rel: &RelativePath) -> Option<RelativePath> {
     Some(rel.clone())
 }
 
-pub fn parse_ignore_file(path: &Path) -> Option<Gitignore> {
-    parse_ignore_file_at(path, path.parent().unwrap_or(Path::new("/")))
+pub fn parse_ignore_file(path: &Path, limit: &Path) -> Option<Gitignore> {
+    parse_ignore_file_at(path, path.parent().unwrap_or(Path::new("/")), limit)
 }
 
-fn parse_ignore_file_at(path: &Path, base: &Path) -> Option<Gitignore> {
-    if !path.is_file() {
+fn parse_ignore_file_at(path: &Path, base: &Path, limit: &Path) -> Option<Gitignore> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        let resolved = std::fs::canonicalize(path).ok()?;
+        let fence = std::fs::canonicalize(limit).ok()?;
+        if !resolved.starts_with(&fence) || !resolved.is_file() {
+            return None;
+        }
+    } else if !meta.is_file() {
         return None;
     }
     let mut builder = GitignoreBuilder::new(base);

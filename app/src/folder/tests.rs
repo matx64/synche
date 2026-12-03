@@ -283,7 +283,7 @@ impl Env {
             .expect("row present")
     }
 
-    async fn apply_batch(&mut self, files: Vec<FileInfo>) {
+    async fn apply_batch(&mut self, files: Vec<FileInfo>) -> usize {
         let epoch = self.actor.ctx.status().epoch;
         let index_id = self.row().await.index_id;
         let last_seq = files.iter().map(|f| f.seq).max().unwrap_or(0);
@@ -294,7 +294,7 @@ impl Env {
             last_seq,
             epoch,
         };
-        self.actor.apply_batch(self.peer, batch).await;
+        self.actor.apply_batch(self.peer, batch).await
     }
 
     fn peer_version(&self, counter: u64) -> Version {
@@ -359,6 +359,7 @@ const T5_ROWS: &[&str] = &[
     "conflict copy follows origin",
     "ignore files above the folder root are not applied",
     "repo exclude and linked worktree apply",
+    "symlinked ignore file outside the root is refused",
 ];
 
 #[tokio::test]
@@ -581,6 +582,36 @@ fn run_t5_row(name: &str) {
                 "the repository .gitignore above the folder root applies inside a repo"
             );
         }
+        "symlinked ignore file outside the root is refused" => {
+            write("outside.txt", "secret.txt\ninroot.txt\n");
+            write("folder/real.ignore", "inroot.txt\n");
+            let folder = root.join("folder");
+            std::os::unix::fs::symlink("../outside.txt", folder.join(".gitignore"))
+                .expect("outside link");
+            std::os::unix::fs::symlink("real.ignore", folder.join(".syncheignore"))
+                .expect("inside link");
+            std::fs::create_dir_all(folder.join(".git")).expect("repo marker");
+            let rules = IgnoreRules::new(vec![]);
+            let mut cache = ChainCache::new();
+            let secret = rules.decide(
+                &folder,
+                &RelativePath::try_new("secret.txt").expect("path"),
+                false,
+                &mut cache,
+            );
+            assert!(
+                !secret.is_ignored(),
+                "a symlinked ignore file leaving the folder must not apply"
+            );
+            let mut cache = ChainCache::new();
+            let inroot = rules.decide(
+                &folder,
+                &RelativePath::try_new("inroot.txt").expect("path"),
+                false,
+                &mut cache,
+            );
+            assert!(inroot.is_ignored(), "an in-folder symlink still applies");
+        }
         other => panic!("unknown T5 row: {other}"),
     }
 }
@@ -642,6 +673,15 @@ const T6_ROWS: &[&str] = &[
     "changed displaced content is kept as a copy or quarantined",
     "symlink loser leaves a copy",
     "local directory winning a conflict writes the merged row",
+    "ancestor swapped for a symlink before a pull commit",
+    "tombstone through an ancestor swapped for a symlink",
+    "tombstone commit keeps a file rewritten after the recheck",
+    "directory over a file keeps a file rewritten after the recheck",
+    "paused folder drops a remote batch",
+    "tmp sweep quarantines displaced content and expires links",
+    "failed pull of a replaced need records nothing",
+    "tombstone rows never match disk content",
+    "symlink conflict copy waits for the holdoff",
 ];
 
 #[tokio::test]
@@ -925,12 +965,13 @@ async fn run_t6_row(name: &str) {
                 "the displaced file changed after the check and must be kept as a copy"
             );
             assert_eq!(env.disk_bytes("doc.txt"), b"incoming".to_vec());
+            let kept = commit::displaced_path(&staged);
             assert!(
-                staged.exists(),
-                "the displaced content must survive at the staged path"
+                !staged.exists() && kept.exists(),
+                "the displaced content must survive under the non-swept name"
             );
             assert_eq!(
-                std::fs::read(&staged).expect("displaced"),
+                std::fs::read(&kept).expect("displaced"),
                 b"newer-and-longer-content"
             );
         }
@@ -1850,8 +1891,11 @@ async fn run_t6_row(name: &str) {
             let next = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
                 .await
                 .expect("the batch must arrive once the mailbox drains");
-            assert!(matches!(next, Some(FolderMsg::RemoteBatch(..))));
-            forward.await.expect("forward");
+            let Some(FolderMsg::RemoteBatch(_, _, done)) = next else {
+                panic!("the batch must arrive");
+            };
+            done.send(3).expect("reply");
+            assert_eq!(forward.await.expect("forward"), 3);
         }
         "watch starts from the real index id" => {
             use crate::net::session::FolderExchange;
@@ -1864,10 +1908,19 @@ async fn run_t6_row(name: &str) {
                 store: env.store.clone(),
                 trust: env.actor.trust.clone(),
             };
+            let baseline = Arc::strong_count(&env.actor.ctx);
             let rx = exchange.watch(&env.peer, FOLDER).expect("watch");
             let expected = env.row().await.index_id;
             assert_ne!(expected, 0);
             assert_eq!(rx.borrow().index_id, expected);
+            drop(rx);
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while Arc::strong_count(&env.actor.ctx) > baseline {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("a dropped watch receiver ends its forwarding task");
         }
         "hostile rows are counted as violations" => {
             let mut env = new_env("t6", true, vec![]).await;
@@ -1878,9 +1931,7 @@ async fn run_t6_row(name: &str) {
                 env.peer_version(1),
                 env.peer,
             );
-            env.apply_batch(vec![hashless]).await;
-            assert_eq!(env.actor.registry.take_violations(&env.peer), 1);
-            assert_eq!(env.actor.registry.take_violations(&env.peer), 0);
+            assert_eq!(env.apply_batch(vec![hashless]).await, 1);
         }
         "commit onto an absent target refuses an appeared file" => {
             let env = new_env("t6", true, vec![]).await;
@@ -1991,6 +2042,293 @@ async fn run_t6_row(name: &str) {
                 local.version
             );
         }
+        "ancestor swapped for a symlink before a pull commit" => {
+            let mut env = new_env("t6", true, vec![]).await;
+            let _ = env.seed_dir_row("sub", env.peer_version(1), env.peer).await;
+            let _ = env
+                .seed_file(
+                    "sub/a.txt",
+                    b"OLD",
+                    env.peer_version(1),
+                    env.peer,
+                    1_000,
+                    false,
+                )
+                .await;
+            let remote = env.file(
+                "sub/a.txt",
+                Kind::File,
+                fld(3, Some(hash(b"NEW")), false),
+                env.peer_version(2),
+                env.peer,
+            );
+            env.apply_batch(vec![remote]).await;
+            let root = env.root.clone();
+            env.actor.hook = Some(Arc::new(move |point| {
+                if point == "before_commit" {
+                    std::fs::rename(root.join("sub"), root.join("sub.real")).expect("move aside");
+                    std::os::unix::fs::symlink("sub.real", root.join("sub")).expect("swap");
+                }
+            }));
+            let staged = env.root.parent().expect("parent").join("staged-t6.part");
+            std::fs::write(&staged, b"NEW").expect("stage");
+            env.actor
+                .handle_pull_done(RelativePath::try_new("sub/a.txt").expect("path"), staged)
+                .await;
+            assert_eq!(
+                std::fs::read(env.abs("sub.real/a.txt")).expect("kept"),
+                b"OLD".to_vec(),
+                "nothing may be written through the swapped ancestor"
+            );
+        }
+        "tombstone through an ancestor swapped for a symlink" => {
+            let mut env = new_env("t6", true, vec![]).await;
+            let _ = env.seed_dir_row("sub", env.peer_version(1), env.peer).await;
+            let _ = env
+                .seed_file(
+                    "sub/a.txt",
+                    b"KEEP",
+                    env.peer_version(1),
+                    env.peer,
+                    1_000,
+                    false,
+                )
+                .await;
+            let root = env.root.clone();
+            env.actor.hook = Some(Arc::new(move |point| {
+                if point == "before_delete" {
+                    std::fs::rename(root.join("sub"), root.join("sub.real")).expect("move aside");
+                    std::os::unix::fs::symlink("sub.real", root.join("sub")).expect("swap");
+                }
+            }));
+            let tomb = env.file(
+                "sub/a.txt",
+                Kind::File,
+                fld(0, None, true),
+                env.peer_version(2),
+                env.peer,
+            );
+            env.apply_batch(vec![tomb]).await;
+            assert_eq!(
+                std::fs::read(env.abs("sub.real/a.txt")).expect("kept"),
+                b"KEEP".to_vec(),
+                "nothing may be deleted through the swapped ancestor"
+            );
+        }
+        "tombstone commit keeps a file rewritten after the recheck" => {
+            let mut env = new_env("t6", true, vec![]).await;
+            let _ = env
+                .seed_file(
+                    "doc.txt",
+                    b"OLD",
+                    env.peer_version(1),
+                    env.peer,
+                    1_000,
+                    false,
+                )
+                .await;
+            let path = env.abs("doc.txt");
+            env.actor.hook = Some(Arc::new(move |point| {
+                if point == "before_delete" {
+                    std::fs::write(&path, b"REWRITTEN-AFTER-RECHECK").expect("rewrite");
+                }
+            }));
+            let tomb = env.file(
+                "doc.txt",
+                Kind::File,
+                fld(0, None, true),
+                env.peer_version(2),
+                env.peer,
+            );
+            env.apply_batch(vec![tomb]).await;
+            assert!(!env.abs("doc.txt").exists());
+            assert!(
+                survives(&env, b"REWRITTEN-AFTER-RECHECK"),
+                "the rewritten content must be kept as a copy"
+            );
+            assert!(env.stored_file("doc.txt").await.expect("row").deleted);
+        }
+        "directory over a file keeps a file rewritten after the recheck" => {
+            let mut env = new_env("t6", true, vec![]).await;
+            let _ = env
+                .seed_file("node", b"OLD", env.peer_version(1), env.peer, 1_000, false)
+                .await;
+            let path = env.abs("node");
+            env.actor.hook = Some(Arc::new(move |point| {
+                if point == "before_delete" {
+                    std::fs::write(&path, b"REWRITTEN-AFTER-RECHECK").expect("rewrite");
+                }
+            }));
+            let dir = env.file(
+                "node",
+                Kind::Dir,
+                fld(0, None, false),
+                env.peer_version(2),
+                env.peer,
+            );
+            env.apply_batch(vec![dir]).await;
+            assert!(env.abs("node").is_dir());
+            assert!(
+                survives(&env, b"REWRITTEN-AFTER-RECHECK"),
+                "the rewritten content must be kept as a copy"
+            );
+        }
+        "paused folder drops a remote batch" => {
+            let mut env = new_env("t6", true, vec![]).await;
+            let _ = env
+                .seed_file(
+                    "keep.txt",
+                    b"KEEP",
+                    env.peer_version(1),
+                    env.peer,
+                    1_000,
+                    false,
+                )
+                .await;
+            env.actor.pause("root missing").await;
+            let tomb = env.file(
+                "keep.txt",
+                Kind::File,
+                fld(0, None, true),
+                env.peer_version(2),
+                env.peer,
+            );
+            let fresh = env.file(
+                "fresh",
+                Kind::Dir,
+                fld(0, None, false),
+                env.peer_version(1),
+                env.peer,
+            );
+            let mut hostile = env.file(
+                "bad.txt",
+                Kind::File,
+                fld(1, None, false),
+                env.peer_version(1),
+                env.peer,
+            );
+            hostile.seq = 9;
+            assert_eq!(env.apply_batch(vec![tomb, fresh, hostile]).await, 0);
+            assert_eq!(env.disk_bytes("keep.txt"), b"KEEP".to_vec());
+            assert!(!env.abs("fresh").exists());
+            assert!(!env.stored_file("keep.txt").await.expect("row").deleted);
+            assert!(env.stored_file("fresh").await.is_none());
+            assert!(
+                env.store
+                    .progress_for(FOLDER, &env.peer)
+                    .await
+                    .expect("progress")
+                    .is_none(),
+                "a dropped batch records no progress"
+            );
+        }
+        "tmp sweep quarantines displaced content and expires links" => {
+            let env = new_env("t6", true, vec![]).await;
+            let tmp = env.actor.ctx.tmp_dir();
+            let parked = env.actor.ctx.parked_dir();
+            std::fs::create_dir_all(&tmp).expect("tmp");
+            std::fs::write(tmp.join("doc.txt.1-1.del.displaced"), b"PRECIOUS").expect("displaced");
+            let stale_link = commit::part_path(
+                &tmp,
+                &RelativePath::try_new("gone.lnk").expect("path"),
+                &hash(b"GONE"),
+            )
+            .with_extension("part.link");
+            std::os::unix::fs::symlink("target", &stale_link).expect("stale link");
+            commit::sweep_tmp(&tmp, &parked, &env.actor.needs).expect("sweep");
+            assert!(
+                std::fs::symlink_metadata(&stale_link).is_err(),
+                "an unwanted staged link is expired"
+            );
+            let quarantined: Vec<_> = std::fs::read_dir(env.abs(".synche/displaced"))
+                .expect("quarantine")
+                .filter_map(Result::ok)
+                .collect();
+            assert!(
+                quarantined
+                    .iter()
+                    .any(|entry| std::fs::read(entry.path()).is_ok_and(|b| b == b"PRECIOUS")),
+                "displaced content moves to the quarantine instead of being deleted"
+            );
+        }
+        "failed pull of a replaced need records nothing" => {
+            let mut env = new_env("t6", true, vec![]).await;
+            let old = env.file(
+                "doc.txt",
+                Kind::File,
+                fld(1, Some(hash(b"A")), false),
+                env.peer_version(1),
+                env.peer,
+            );
+            let new = env.file(
+                "doc.txt",
+                Kind::File,
+                fld(1, Some(hash(b"B")), false),
+                env.peer_version(2),
+                env.peer,
+            );
+            env.put_pull_need("doc.txt", new.clone());
+            let path = RelativePath::try_new("doc.txt").expect("path");
+            let tracked = env.actor.needs.get(&path).expect("need").row.clone();
+            let mut stale = tracked.clone();
+            stale.target = old;
+            let staged = env.root.parent().expect("parent").join("fail.part");
+            std::fs::write(&staged, b"A").expect("stage");
+            env.actor.fail_pull(&stale, &staged, "mismatch").await;
+            assert_eq!(
+                env.actor.needs.get(&path).expect("need").row.attempts,
+                0,
+                "a replaced need keeps its own backoff"
+            );
+            std::fs::write(&staged, b"B").expect("stage");
+            env.actor.fail_pull(&tracked, &staged, "mismatch").await;
+            assert_eq!(env.actor.needs.get(&path).expect("need").row.attempts, 1);
+        }
+        "tombstone rows never match disk content" => {
+            let env = new_env("t6", true, vec![]).await;
+            let mut row = env.file(
+                "doc.txt",
+                Kind::File,
+                fld(1, Some(hash(b"A")), false),
+                env.peer_version(1),
+                env.peer,
+            );
+            let content = super::author::DiskContent::Regular {
+                hash: hash(b"A"),
+                executable: false,
+            };
+            assert!(super::author::disk_matches_row(&content, &row));
+            row.deleted = true;
+            assert!(!super::author::disk_matches_row(&content, &row));
+        }
+        "symlink conflict copy waits for the holdoff" => {
+            let mut env = new_env("t6", true, vec![]).await;
+            std::os::unix::fs::symlink("local-target", env.abs("ln")).expect("symlink");
+            env.settle().await;
+            env.actor
+                .options
+                .holdoff
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let mut remote = env.file(
+                "ln",
+                Kind::File,
+                fld(3, Some(hash(b"abc")), false),
+                env.peer_version(1),
+                env.peer,
+            );
+            remote.mtime_ns = i64::MAX;
+            env.apply_batch(vec![remote]).await;
+            let copies = std::fs::read_dir(&env.root)
+                .expect("dir")
+                .filter_map(Result::ok)
+                .filter(|entry| entry.file_name().to_string_lossy().contains("_CONFLICT_"))
+                .count();
+            assert_eq!(copies, 0, "no copy is authored while the holdoff is on");
+            assert!(
+                std::fs::read_link(env.abs("ln")).is_ok(),
+                "the local symlink stays"
+            );
+        }
         other => panic!("unknown T6 row: {other}"),
     }
 }
@@ -2023,6 +2361,13 @@ const T7_ROWS: &[&str] = &[
     "non-utf8 and non-normalized names are item errors",
     "hint buffer coalesces and overflows to a rescan",
     "linked worktree exclude goes to the common directory",
+    "unmounted root drops a remote batch",
+    "unmounted root drops a finished pull",
+    "chunked scan stops when the marker vanishes between chunks",
+    "restore chunks never tombstone absent rows",
+    "persisted user pause survives a restart",
+    "readopt resumes the folder",
+    "watch limit error is noted",
 ];
 
 #[tokio::test]
@@ -2821,6 +3166,172 @@ async fn run_t7_row(name: &str) {
                 exclude.lines().any(|line| line.trim() == "/.synche/"),
                 "the linked worktree root pattern must land in the common exclude: {exclude:?}"
             );
+        }
+        "unmounted root drops a remote batch" => {
+            let mut env = new_env("t7", true, vec![]).await;
+            let _ = env
+                .seed_file(
+                    "keep.txt",
+                    b"KEEP",
+                    env.peer_version(1),
+                    env.peer,
+                    1_000,
+                    false,
+                )
+                .await;
+            tokio::fs::remove_dir_all(env.abs(".synche"))
+                .await
+                .expect("unmount");
+            let tomb = env.file(
+                "keep.txt",
+                Kind::File,
+                fld(0, None, true),
+                env.peer_version(2),
+                env.peer,
+            );
+            let fresh = env.file(
+                "fresh.txt",
+                Kind::File,
+                fld(1, Some(hash(b"F")), false),
+                env.peer_version(1),
+                env.peer,
+            );
+            env.apply_batch(vec![tomb, fresh]).await;
+            assert_eq!(env.disk_bytes("keep.txt"), b"KEEP".to_vec());
+            assert!(!env.stored_file("keep.txt").await.expect("row").deleted);
+            assert!(env.stored_file("fresh.txt").await.is_none());
+            assert!(env.need_state("fresh.txt").is_none());
+            assert!(
+                env.store
+                    .progress_for(FOLDER, &env.peer)
+                    .await
+                    .expect("progress")
+                    .is_none()
+            );
+            assert!(matches!(env.actor.state, super::FolderStateKind::Paused(_)));
+        }
+        "unmounted root drops a finished pull" => {
+            let mut env = new_env("t7", true, vec![]).await;
+            let _ = env
+                .seed_file("doc.txt", b"A", env.peer_version(1), env.peer, 1_000, false)
+                .await;
+            let remote = env.file(
+                "doc.txt",
+                Kind::File,
+                fld(1, Some(hash(b"B")), false),
+                env.peer_version(2),
+                env.peer,
+            );
+            env.apply_batch(vec![remote]).await;
+            let staged = env.root.parent().expect("parent").join("unmount.part");
+            std::fs::write(&staged, b"B").expect("stage");
+            tokio::fs::remove_dir_all(env.abs(".synche"))
+                .await
+                .expect("unmount");
+            env.actor
+                .handle_pull_done(RelativePath::try_new("doc.txt").expect("path"), staged)
+                .await;
+            assert_eq!(env.disk_bytes("doc.txt"), b"A".to_vec());
+            assert_eq!(
+                env.stored_file("doc.txt").await.expect("row").hash,
+                Some(hash(b"A"))
+            );
+            assert!(matches!(env.actor.state, super::FolderStateKind::Paused(_)));
+        }
+        "chunked scan stops when the marker vanishes between chunks" => {
+            let mut env = new_env("t7", true, vec![]).await;
+            env.settle().await;
+            for name in ["a.txt", "b.txt", "c.txt"] {
+                let _ = env
+                    .seed_file(name, b"X", env.peer_version(1), env.peer, 1_000, false)
+                    .await;
+            }
+            for name in ["a.txt", "b.txt", "c.txt"] {
+                std::fs::remove_file(env.abs(name)).expect("offline delete");
+            }
+            env.actor.options.chunk_rows = 1;
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let marker_dir = env.abs(".synche");
+            env.actor.hook = Some(Arc::new(move |point| {
+                if point == "scan_chunk"
+                    && calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+                {
+                    std::fs::remove_dir_all(&marker_dir).expect("unmount mid-scan");
+                }
+            }));
+            env.actor.run_scan(None).await;
+            let mut tombstoned = 0;
+            for name in ["a.txt", "b.txt", "c.txt"] {
+                if env.stored_file(name).await.expect("row").deleted {
+                    tombstoned += 1;
+                }
+            }
+            assert_eq!(
+                tombstoned, 1,
+                "only the chunk committed before the marker vanished may tombstone"
+            );
+            assert!(matches!(env.actor.state, super::FolderStateKind::Paused(_)));
+        }
+        "restore chunks never tombstone absent rows" => {
+            let mut env = new_env("t7", true, vec![]).await;
+            for name in ["gone1.txt", "gone2.txt"] {
+                let _ = env
+                    .seed_file(name, b"GONE", env.peer_version(1), env.peer, 1_000, false)
+                    .await;
+                std::fs::remove_file(env.abs(name)).expect("missing from backup");
+            }
+            std::fs::write(env.abs("new1.txt"), b"N1").expect("new1");
+            std::fs::write(env.abs("new2.txt"), b"N2").expect("new2");
+            env.set_flags(true, Some(999_999), Some(1), None).await;
+            env.actor.restore_mode = true;
+            env.actor.options.chunk_rows = 1;
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let marker_dir = env.abs(".synche");
+            env.actor.hook = Some(Arc::new(move |point| {
+                if point == "scan_chunk"
+                    && calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 3
+                {
+                    std::fs::remove_dir_all(&marker_dir).expect("unmount mid-scan");
+                }
+            }));
+            env.actor.run_scan(None).await;
+            for name in ["gone1.txt", "gone2.txt"] {
+                if let Some(row) = env.stored_file(name).await {
+                    assert!(
+                        !row.deleted,
+                        "{name} must never be tombstoned in restore mode"
+                    );
+                }
+            }
+        }
+        "persisted user pause survives a restart" => {
+            let mut env = new_env("t7", true, vec![]).await;
+            env.actor.handle_command(super::ApiCommand::Pause).await;
+            env.actor.state = super::FolderStateKind::Active;
+            std::fs::write(env.abs("fresh.txt"), b"FRESH").expect("fresh");
+            env.actor.initialize().await.expect("initialize");
+            assert!(
+                matches!(&env.actor.state, super::FolderStateKind::Paused(reason) if reason == "paused by user")
+            );
+            assert!(
+                env.stored_file("fresh.txt").await.is_none(),
+                "a user-paused folder must not scan at start"
+            );
+        }
+        "readopt resumes the folder" => {
+            let mut env = new_env("t7", true, vec![]).await;
+            env.actor.pause("marker belongs to another folder").await;
+            env.actor.handle_command(super::ApiCommand::Readopt).await;
+            assert!(matches!(env.actor.state, super::FolderStateKind::Active));
+        }
+        "watch limit error is noted" => {
+            let env = new_env("t7", true, vec![]).await;
+            let other = notify::Error::generic("boom");
+            assert!(!super::watch::note_watch_limit(&env.actor.ctx, &other));
+            assert!(!env.actor.ctx.take_watch_limit());
+            let limit = notify::Error::new(notify::ErrorKind::MaxFilesWatch);
+            assert!(super::watch::note_watch_limit(&env.actor.ctx, &limit));
+            assert!(env.actor.ctx.take_watch_limit());
         }
         other => panic!("unknown T7 row: {other}"),
     }

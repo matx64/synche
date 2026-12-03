@@ -1,8 +1,6 @@
 use crate::folder::apply::{BatchState, Compared, IndexRow, map_compare};
 use crate::folder::author::Recheck;
-use crate::folder::commit::{
-    self, check_ancestors, ensure_parents, materialize_copy, prepare_staged,
-};
+use crate::folder::commit::{self, check_ancestors, materialize_copy, prepare_staged};
 use crate::folder::needs::{
     self, NeedRow, STATE_BLOCKED, STATE_COPY, STATE_FAILED, STATE_PULL, TrackedNeed,
 };
@@ -102,14 +100,18 @@ impl FolderActor {
         match hashed {
             Ok(Ok(hashed)) if hashed.hash == want_hash => {}
             Ok(Ok(_)) => {
-                self.fail_pull(&path, &staged, "staged hash mismatch").await;
+                self.fail_pull(&need, &staged, "staged hash mismatch").await;
                 return;
             }
             _ => {
-                self.fail_pull(&path, &staged, "staged file unreadable")
+                self.fail_pull(&need, &staged, "staged file unreadable")
                     .await;
                 return;
             }
+        }
+        if !self.remote_guard().await {
+            let _ = std::fs::remove_file(&staged);
+            return;
         }
         if need.state == STATE_COPY {
             self.commit_copy(need, staged).await;
@@ -154,7 +156,7 @@ impl FolderActor {
                 return;
             }
         };
-        if let Err(error) = ensure_parents(&self.ctx.root, &path) {
+        if let Err(error) = self.ensure_parents_blocking(&path).await {
             self.demote_to_failed(&need, Some(&staged), &error).await;
             return;
         }
@@ -183,10 +185,9 @@ impl FolderActor {
             .as_ref()
             .map(|row| row.file.version.clone())
             .unwrap_or_default();
-        let wants = |hash: &crate::util::hash::ContentHash| {
-            needs::needs_wanting_hash(&self.pending_needs(&bs), hash)
-        };
-        let result = commit::commit_file(&self.ctx.root, &path, &staged, sig, local_hash, &wants);
+        let result = self
+            .commit_file_blocking(&path, &staged, sig, local_hash, &bs)
+            .await;
         match result {
             Ok(outcome) => {
                 self.settle_commit(merged, &outcome, &staged, &base_version, &mut bs)
@@ -270,9 +271,11 @@ impl FolderActor {
             return;
         };
         let mut bs = BatchState::new();
-        if let Err(error) = check_ancestors(&self.ctx.root, &need.path)
-            .and_then(|()| ensure_parents(&self.ctx.root, &need.path).map(|_| ()))
-        {
+        let parents = match check_ancestors(&self.ctx.root, &need.path) {
+            Ok(()) => self.ensure_parents_blocking(&need.path).await,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = parents {
             self.demote_to_failed(&need, Some(&staged), &error).await;
             return;
         }
@@ -478,13 +481,16 @@ impl FolderActor {
         }
     }
 
-    async fn fail_pull(&mut self, path: &RelativePath, staged: &Path, error: &str) {
+    pub(crate) async fn fail_pull(&mut self, need: &NeedRow, staged: &Path, error: &str) {
         let _ = std::fs::remove_file(staged);
         let now = tokio::time::Instant::now();
         let wall_now = self.wall_now_ms();
-        let Some(tracked) = self.needs.get_mut(path) else {
+        let Some(tracked) = self.needs.get_mut(&need.path) else {
             return;
         };
+        if tracked.row.target != need.target {
+            return;
+        }
         tracked.record_failure(
             needs::PULL_BACKOFF_START_MS,
             needs::PULL_BACKOFF_MAX_MS,

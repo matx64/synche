@@ -240,8 +240,13 @@ impl FolderExchange for LocalFolderExchange {
                         }
                     });
                 }
-                if status_rx.changed().await.is_err() {
-                    break;
+                tokio::select! {
+                    changed = status_rx.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                    }
+                    _ = tx.closed() => break,
                 }
             }
         });
@@ -330,13 +335,18 @@ impl FolderExchange for LocalFolderExchange {
         rx
     }
 
-    async fn forward_batch(&self, peer: &DeviceId, batch: IndexBatch) {
-        if let Some(sender) = self.registry.sender(batch.folder_id) {
-            let _ = sender.send(FolderMsg::RemoteBatch(*peer, batch)).await;
+    async fn forward_batch(&self, peer: &DeviceId, batch: IndexBatch) -> usize {
+        let Some(sender) = self.registry.sender(batch.folder_id) else {
+            return 0;
+        };
+        let (done, applied) = tokio::sync::oneshot::channel();
+        if sender
+            .send(FolderMsg::RemoteBatch(*peer, batch, done))
+            .await
+            .is_err()
+        {
+            return 0;
         }
-    }
-
-    async fn take_violations(&self, peer: &DeviceId) -> usize {
-        self.registry.take_violations(peer)
+        applied.await.unwrap_or(0)
     }
 }

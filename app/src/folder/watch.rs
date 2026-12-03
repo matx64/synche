@@ -1,5 +1,6 @@
 use super::{FolderCtx, FolderMsg};
 use notify_debouncer_full::{DebounceEventResult, Debouncer, RecommendedCache};
+use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -10,11 +11,13 @@ const DEBOUNCE: Duration = Duration::from_secs(1);
 
 type DebouncerGuard = Debouncer<notify::RecommendedWatcher, RecommendedCache>;
 
+#[derive(Clone)]
 pub(crate) struct WatchHandle {
     root: PathBuf,
+    ctx: Arc<FolderCtx>,
     debouncer: Arc<Mutex<DebouncerGuard>>,
     recursive: bool,
-    watched: Arc<Mutex<Vec<PathBuf>>>,
+    watched: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 impl WatchHandle {
@@ -36,18 +39,23 @@ impl WatchHandle {
         wanted.dedup();
         let to_add: Vec<PathBuf> = wanted
             .iter()
-            .filter(|path| !watched.contains(path))
+            .filter(|path| !watched.contains(*path))
             .cloned()
             .collect();
         for path in to_add {
-            if debouncer
-                .watch(&path, notify::RecursiveMode::NonRecursive)
-                .is_ok()
-            {
-                watched.push(path);
+            match debouncer.watch(&path, notify::RecursiveMode::NonRecursive) {
+                Ok(()) => {
+                    watched.insert(path);
+                }
+                Err(error) => {
+                    if note_watch_limit(&self.ctx, &error) {
+                        break;
+                    }
+                }
             }
         }
         if prune {
+            let wanted: HashSet<&PathBuf> = wanted.iter().collect();
             watched.retain(|path| {
                 if wanted.contains(path) {
                     return true;
@@ -81,6 +89,14 @@ fn root_event_needs_guard(kind: &notify::EventKind) -> bool {
     )
 }
 
+pub(crate) fn note_watch_limit(ctx: &FolderCtx, error: &notify::Error) -> bool {
+    let limited = matches!(error.kind, notify::ErrorKind::MaxFilesWatch);
+    if limited {
+        ctx.note_watch_limit();
+    }
+    limited
+}
+
 fn is_ignore_file(rel: &crate::util::paths::RelativePath) -> bool {
     let name = rel.as_str().rsplit('/').next().unwrap_or(rel.as_str());
     name == super::ignore::SYNCHENAME || name == super::ignore::GITNAME
@@ -110,11 +126,11 @@ impl notify_debouncer_full::DebounceEventHandler for HintRelay {
                 }
             }
             Err(errors) => {
-                if errors
-                    .iter()
-                    .any(|error| matches!(error.kind, notify::ErrorKind::MaxFilesWatch))
-                {
-                    self.ctx.note_watch_limit();
+                let mut limited = false;
+                for error in &errors {
+                    limited |= note_watch_limit(&self.ctx, error);
+                }
+                if limited {
                     let _ = self.out.try_send(FolderMsg::Wake);
                 }
                 for error in errors {
@@ -150,11 +166,12 @@ pub(crate) fn start(ctx: Arc<FolderCtx>, msgs: mpsc::Sender<FolderMsg>) -> io::R
         notify::RecursiveMode::NonRecursive
     };
     debouncer.watch(&ctx.root, mode).map_err(notify_error)?;
-    let watched = vec![ctx.root.clone()];
+    let watched = HashSet::from([ctx.root.clone()]);
     let shared = Arc::new(Mutex::new(debouncer));
     let watched = Arc::new(Mutex::new(watched));
     Ok(WatchHandle {
         root: ctx.root.clone(),
+        ctx,
         debouncer: shared,
         recursive,
         watched,
