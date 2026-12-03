@@ -27,6 +27,15 @@ impl IrohLink {
         Self { conn }
     }
 
+    pub fn selected_addr(&self) -> Option<std::net::SocketAddr> {
+        let paths = self.conn.paths();
+        let path = paths.iter().find(|p| p.is_selected())?;
+        match path.remote_addr() {
+            iroh::TransportAddr::Ip(addr) => Some(*addr),
+            _ => None,
+        }
+    }
+
     pub fn remote_id(&self) -> Result<DeviceId, iroh::KeyParsingError> {
         let id = self.conn.remote_id();
         Ok(DeviceId::from_bytes(*id.as_bytes()))

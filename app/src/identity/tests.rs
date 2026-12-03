@@ -169,6 +169,37 @@ async fn test_admission_and_pairing() {
         let whois = Arc::new(FixedWhois {
             local: Some(TailscaleNode {
                 user_id: 7,
+                tags: vec!["tag:local".to_string()],
+            }),
+            remote: TailscaleNode {
+                user_id: 7,
+                tags: Vec::new(),
+            },
+        });
+        let node = test_node_with_parts(Duration::from_secs(5), whois).await;
+        node.trust.set_auto_approve(true);
+        let remote = DeviceId::from_bytes([0xC8; 32]);
+        let admission = node
+            .trust
+            .admit(
+                &remote,
+                "same-user-but-local-tagged",
+                &classify_addr(tailnet_addr(8)),
+                now_unix_ms(),
+            )
+            .await;
+        assert_eq!(
+            admission,
+            Admission::PairingPending,
+            "tagged local node refuses auto-approve"
+        );
+        assert!(!node.trust.is_trusted(&remote));
+    }
+
+    {
+        let whois = Arc::new(FixedWhois {
+            local: Some(TailscaleNode {
+                user_id: 7,
                 tags: Vec::new(),
             }),
             remote: TailscaleNode {
