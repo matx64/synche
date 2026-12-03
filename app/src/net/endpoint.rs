@@ -1,8 +1,11 @@
 use super::link::IrohLink;
+use crate::config::RelayChoice;
 use crate::identity::DeviceKey;
 use crate::model::DeviceId;
 use iroh::endpoint::presets;
 use iroh::endpoint::{IdleTimeout, QuicTransportConfig};
+use iroh::endpoint_info::UserData;
+use iroh_mdns_address_lookup::MdnsAddressLookup;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -30,6 +33,39 @@ pub enum EndpointError {
     Io(#[from] io::Error),
 }
 
+#[derive(Debug, Clone)]
+pub struct EndpointOptions {
+    pub port: u16,
+    pub relays: RelayChoice,
+    pub lan_device_name: Option<String>,
+}
+
+impl EndpointOptions {
+    pub fn new(port: u16) -> Self {
+        Self {
+            port,
+            relays: RelayChoice::Off,
+            lan_device_name: None,
+        }
+    }
+}
+
+fn user_data(name: &str) -> Option<UserData> {
+    let mut end = name.len().min(UserData::MAX_LENGTH);
+    while !name.is_char_boundary(end) {
+        end -= 1;
+    }
+    UserData::try_from(name[..end].to_string()).ok()
+}
+
+fn relay_mode(choice: &RelayChoice) -> iroh::RelayMode {
+    match choice {
+        RelayChoice::Off => iroh::RelayMode::Disabled,
+        RelayChoice::N0 => iroh::RelayMode::Default,
+        RelayChoice::Custom(url) => iroh::RelayMode::custom([url.clone()]),
+    }
+}
+
 pub fn endpoint_id(id: DeviceId) -> Result<iroh::PublicKey, iroh::KeyParsingError> {
     iroh::PublicKey::from_bytes(id.as_bytes())
 }
@@ -42,24 +78,55 @@ pub struct NetEndpoint {
     handshakes: TokioMutex<mpsc::Receiver<Handshake>>,
     handshake_tx: mpsc::Sender<Handshake>,
     handshake_permits: Arc<Semaphore>,
+    lan: Option<MdnsAddressLookup>,
 }
 
 impl NetEndpoint {
     pub async fn bind(key: &DeviceKey, port: u16) -> Result<Self, EndpointError> {
+        Self::bind_with(key, &EndpointOptions::new(port)).await
+    }
+
+    pub async fn bind_with(
+        key: &DeviceKey,
+        options: &EndpointOptions,
+    ) -> Result<Self, EndpointError> {
         let idle = IdleTimeout::try_from(IDLE_TIMEOUT).map_err(|_| EndpointError::IdleTimeout)?;
         let transport = QuicTransportConfig::builder()
             .keep_alive_interval(KEEPALIVE_INTERVAL)
             .max_idle_timeout(Some(idle))
             .build();
-        let inner = iroh::Endpoint::builder(presets::Minimal)
+        let mut builder = iroh::Endpoint::builder(presets::Minimal)
             .secret_key(key.iroh_secret())
             .alpns(vec![ALPN.to_vec()])
-            .relay_mode(iroh::RelayMode::Disabled)
-            .transport_config(transport)
-            .bind_addr(SocketAddr::new(IpAddr::from(Ipv4Addr::UNSPECIFIED), port))
+            .relay_mode(relay_mode(&options.relays))
+            .transport_config(transport);
+        if let Some(data) = options.lan_device_name.as_deref().and_then(user_data) {
+            builder = builder.user_data_for_address_lookup(data);
+        }
+        let inner = builder
+            .bind_addr(SocketAddr::new(
+                IpAddr::from(Ipv4Addr::UNSPECIFIED),
+                options.port,
+            ))
             .map_err(|e| io::Error::other(e.to_string()))?
             .bind()
             .await?;
+        let lan = if options.lan_device_name.is_some() {
+            match MdnsAddressLookup::builder().build(inner.id()) {
+                Ok(lookup) => {
+                    if let Ok(services) = inner.address_lookup() {
+                        services.add(lookup.clone());
+                    }
+                    Some(lookup)
+                }
+                Err(e) => {
+                    tracing::warn!("LAN discovery is unavailable: {e}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let (handshake_tx, handshakes) = mpsc::channel(16);
         Ok(Self {
             inner,
@@ -67,7 +134,22 @@ impl NetEndpoint {
             handshakes: TokioMutex::new(handshakes),
             handshake_tx,
             handshake_permits: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
+            lan,
         })
+    }
+
+    pub fn lan_lookup(&self) -> Option<MdnsAddressLookup> {
+        self.lan.clone()
+    }
+
+    pub fn set_device_name(&self, name: &str) {
+        if self.lan.is_some() {
+            self.inner.set_user_data_for_address_lookup(user_data(name));
+        }
+    }
+
+    pub fn local_port(&self) -> Option<u16> {
+        self.inner.bound_sockets().first().map(SocketAddr::port)
     }
 
     pub fn id(&self) -> DeviceId {

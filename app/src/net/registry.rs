@@ -119,6 +119,13 @@ impl SessionSet {
         }
     }
 
+    pub fn is_live(&self, key: &DeviceId) -> bool {
+        self.live
+            .lock()
+            .expect("session set lock")
+            .contains_key(key)
+    }
+
     pub fn error(&self, key: &DeviceId) -> Option<String> {
         self.errors
             .lock()

@@ -11,18 +11,20 @@ use toml_edit::{DocumentMut, Item, Table, Value, value};
 const CONFIG_FILE: &str = "config.toml";
 const LEGACY_BAK_SUFFIX: &str = ".0.0.x.bak";
 
-const KNOWN_TOP_LEVEL: [&str; 6] = [
+const KNOWN_TOP_LEVEL: [&str; 7] = [
     "home_path",
     "ports",
     "http",
     "device",
     "revoked",
     "tailscale",
+    "network",
 ];
 const KNOWN_PORTS: [&str; 2] = ["sync", "http"];
 const LEGACY_PORTS: [&str; 2] = ["presence", "transport"];
 const KNOWN_HTTP: [&str; 1] = ["bind"];
 const KNOWN_TAILSCALE: [&str; 1] = ["auto_approve_same_user"];
+const KNOWN_NETWORK: [&str; 2] = ["relays", "mdns"];
 
 #[derive(Error, Debug)]
 pub enum ConfigError {
@@ -60,6 +62,27 @@ impl IntroducedBy {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum RelayChoice {
+    #[default]
+    Off,
+    N0,
+    Custom(iroh::RelayUrl),
+}
+
+impl RelayChoice {
+    fn parse(text: &str) -> Result<Self, ConfigError> {
+        match text {
+            "off" => Ok(Self::Off),
+            "n0" => Ok(Self::N0),
+            other => other
+                .parse::<iroh::RelayUrl>()
+                .map(Self::Custom)
+                .map_err(|_| invalid("network.relays", "expected \"off\", \"n0\" or a relay URL")),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TrustedDevice {
     pub id: DeviceId,
@@ -83,6 +106,8 @@ pub struct Config {
     pub devices: Vec<TrustedDevice>,
     pub revoked: Vec<RevokedDevice>,
     pub tailscale_auto_approve: bool,
+    pub relays: RelayChoice,
+    pub lan_discovery: bool,
 }
 
 #[derive(Debug)]
@@ -379,6 +404,7 @@ fn warn_unknown_keys(doc: &DocumentMut, warnings: &mut Vec<String>) {
         ("ports", &KNOWN_PORTS[..]),
         ("http", &KNOWN_HTTP[..]),
         ("tailscale", &KNOWN_TAILSCALE[..]),
+        ("network", &KNOWN_NETWORK[..]),
     ] {
         let Some(item) = doc.get(table).and_then(Item::as_table) else {
             continue;
@@ -441,6 +467,29 @@ fn config_from_doc(doc: &DocumentMut) -> Result<Config, ConfigError> {
         }
     };
 
+    let (relays, lan_discovery) = match doc.get("network") {
+        None => (RelayChoice::Off, true),
+        Some(network_item) => {
+            let Some(network) = network_item.as_table_like() else {
+                return Err(invalid("network", "must be a table"));
+            };
+            let relays = match network.get("relays") {
+                None => RelayChoice::Off,
+                Some(item) => RelayChoice::parse(
+                    item.as_str()
+                        .ok_or_else(|| invalid("network.relays", "not a string"))?,
+                )?,
+            };
+            let lan = match network.get("mdns") {
+                None => true,
+                Some(item) => item
+                    .as_bool()
+                    .ok_or_else(|| invalid("network.mdns", "not a boolean"))?,
+            };
+            (relays, lan)
+        }
+    };
+
     Ok(Config {
         home_path: PathBuf::from(home_path),
         sync_port,
@@ -449,6 +498,8 @@ fn config_from_doc(doc: &DocumentMut) -> Result<Config, ConfigError> {
         devices,
         revoked,
         tailscale_auto_approve,
+        relays,
+        lan_discovery,
     })
 }
 

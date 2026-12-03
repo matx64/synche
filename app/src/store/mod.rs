@@ -339,6 +339,50 @@ impl Store {
         }
     }
 
+    pub async fn note_device_seen(
+        &self,
+        device: &DeviceId,
+        last_seen_ms: i64,
+        last_addr: &str,
+        tailscale_id: Option<&str>,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO device_seen (device, last_seen, last_addr, tailscale_id) VALUES (?, ?, ?, ?)
+             ON CONFLICT(device) DO UPDATE SET
+                last_seen = excluded.last_seen,
+                last_addr = excluded.last_addr,
+                tailscale_id = COALESCE(excluded.tailscale_id, device_seen.tailscale_id)",
+        )
+        .bind(device.as_bytes().as_slice())
+        .bind(last_seen_ms)
+        .bind(last_addr)
+        .bind(tailscale_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn all_device_seen(&self) -> Result<Vec<DeviceSeen>, StoreError> {
+        let rows =
+            sqlx::query("SELECT device, last_seen, last_addr, tailscale_id FROM device_seen")
+                .fetch_all(&self.pool)
+                .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let bytes: Vec<u8> = row.try_get("device")?;
+            let Ok(bytes) = <[u8; 32]>::try_from(bytes.as_slice()) else {
+                continue;
+            };
+            out.push(DeviceSeen {
+                device: DeviceId::from_bytes(bytes),
+                last_seen_ms: row.try_get("last_seen")?,
+                last_addr: row.try_get("last_addr")?,
+                tailscale_id: row.try_get("tailscale_id")?,
+            });
+        }
+        Ok(out)
+    }
+
     pub async fn mark_records_sent(
         &self,
         device: &DeviceId,
@@ -676,6 +720,13 @@ impl Store {
     pub async fn close(&self) {
         self.pool.close().await;
     }
+}
+
+pub struct DeviceSeen {
+    pub device: DeviceId,
+    pub last_seen_ms: Option<i64>,
+    pub last_addr: Option<String>,
+    pub tailscale_id: Option<String>,
 }
 
 pub struct FolderRow {

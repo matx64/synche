@@ -40,6 +40,10 @@ toml = { version = "1", features = ["serde"] }
 dirs = "7"
 clap = { version = "4.6", features = ["derive"] }
 iroh = { version = "1.5", default-features = false, features = ["tls-ring", "fast-apple-datapath"] }
+iroh-mdns-address-lookup = "0.6.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
