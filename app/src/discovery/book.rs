@@ -16,10 +16,16 @@ pub enum Source {
     LastSuccess,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     pub addr: SocketAddr,
     pub source: Source,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StaticReport {
+    pub rejected: Vec<String>,
+    pub over_cap: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,9 +90,10 @@ impl AddressBook {
         }
     }
 
-    pub fn set_static(&mut self, device: DeviceId, addresses: &[String]) -> Vec<String> {
+    pub fn set_static(&mut self, device: DeviceId, addresses: &[String]) -> StaticReport {
         let mut parsed = Vec::new();
         let mut rejected = Vec::new();
+        let mut over_cap = Vec::new();
         for text in addresses {
             match parse_static(text, self.sync_port) {
                 Some(addr) if parsed.len() < MAX_ADDRS_PER_SOURCE => {
@@ -94,7 +101,8 @@ impl AddressBook {
                         parsed.push(addr);
                     }
                 }
-                _ => rejected.push(text.clone()),
+                Some(_) => over_cap.push(text.clone()),
+                None => rejected.push(text.clone()),
             }
         }
         self.static_raw.insert(device, addresses.to_vec());
@@ -104,7 +112,7 @@ impl AddressBook {
         } else {
             self.statics.insert(device, parsed);
         }
-        rejected
+        StaticReport { rejected, over_cap }
     }
 
     pub fn mark_trusted(&mut self, device: DeviceId) {
@@ -202,11 +210,16 @@ impl AddressBook {
         Some(stable)
     }
 
-    pub fn device_for_node(&self, stable_id: &str) -> Option<DeviceId> {
+    pub fn clear_success(&mut self, device: &DeviceId) {
+        self.success.remove(device);
+    }
+
+    pub fn devices_for_node(&self, stable_id: &str) -> Vec<DeviceId> {
         self.mapped
             .iter()
-            .find(|(_, stable)| stable.as_str() == stable_id)
+            .filter(|(_, stable)| stable.as_str() == stable_id)
             .map(|(device, _)| *device)
+            .collect()
     }
 
     pub fn replace_tailnet(&mut self, snapshot: TailnetSnapshot) {
@@ -254,11 +267,12 @@ impl AddressBook {
         out
     }
 
-    pub fn probe_targets(&self) -> Vec<(String, Vec<SocketAddr>)> {
+    pub fn probe_targets(&self, device: &DeviceId) -> Vec<(String, Vec<SocketAddr>)> {
+        let skip = self.mapped.get(device);
         self.tailnet
             .probe_candidates()
             .iter()
-            .filter(|n| !self.mapped.values().any(|s| *s == n.stable_id))
+            .filter(|n| Some(&n.stable_id) != skip)
             .map(|n| {
                 (
                     n.stable_id.clone(),

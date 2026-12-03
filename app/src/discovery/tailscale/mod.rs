@@ -18,6 +18,17 @@ use tokio::sync::watch;
 
 pub const WHOIS_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub fn whois_node(body: &[u8]) -> Option<TailscaleNode> {
+    let node = parse_whois(body).ok()??;
+    if node.stable_id.is_empty() || node.user_id == 0 || node.sharee {
+        return None;
+    }
+    Some(TailscaleNode {
+        user_id: node.user_id,
+        tags: node.tags,
+    })
+}
+
 pub struct LocalWhois {
     pub book: SharedBook,
     pub api: LocalApi,
@@ -34,17 +45,7 @@ impl TailscaleWhois for LocalWhois {
             Ok(Ok(body)) => body,
             _ => return None,
         };
-        let node = match parse_whois(&body) {
-            Ok(Some(node)) => node,
-            _ => return None,
-        };
-        if node.stable_id.is_empty() || node.user_id == 0 || node.sharee || !node.tags.is_empty() {
-            return None;
-        }
-        Some(TailscaleNode {
-            user_id: node.user_id,
-            tags: Vec::new(),
-        })
+        whois_node(&body)
     }
 }
 
@@ -165,6 +166,9 @@ async fn session(
             if !running {
                 return SessionEnd::Ready;
             }
+        }
+        if !running {
+            continue;
         }
         if !confirmed {
             confirmed = true;

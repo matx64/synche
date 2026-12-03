@@ -125,10 +125,11 @@ impl NetEndpoint {
         let (lan, lan_events) = if options.lan_device_name.is_some() {
             match MdnsAddressLookup::builder().build(inner.id()) {
                 Ok(lookup) => {
-                    if let Err(e) = inner.address_lookup() {
-                        tracing::warn!("address lookup services are unavailable: {e}");
-                    } else if let Ok(services) = inner.address_lookup() {
-                        services.add(lookup.clone());
+                    match inner.address_lookup() {
+                        Ok(services) => services.add(lookup.clone()),
+                        Err(e) => {
+                            tracing::warn!("address lookup services are unavailable: {e}");
+                        }
                     }
                     let events: LanEvents = Box::pin(lookup.subscribe().await);
                     (Some(lookup), Some(events))
@@ -241,16 +242,27 @@ impl NetEndpoint {
     }
 }
 
+struct CloseOnDrop(iroh::Endpoint);
+
+impl Drop for CloseOnDrop {
+    fn drop(&mut self) {
+        let endpoint = self.0.clone();
+        tokio::spawn(async move { endpoint.close().await });
+    }
+}
+
 pub async fn probe_connect(remote: DeviceId, addr: SocketAddr) -> Result<(), EndpointError> {
     let key = endpoint_id(remote).map_err(|_| EndpointError::BadRemoteId)?;
     let target = iroh::EndpointAddr::new(key).with_ip_addr(addr);
-    let endpoint = iroh::Endpoint::builder(presets::Minimal)
-        .secret_key(iroh::SecretKey::generate())
-        .alpns(vec![ALPN.to_vec()])
-        .relay_mode(iroh::RelayMode::Disabled)
-        .bind()
-        .await?;
-    let result = match timeout(PROBE_TIMEOUT, endpoint.connect(target, ALPN)).await {
+    let endpoint = CloseOnDrop(
+        iroh::Endpoint::builder(presets::Minimal)
+            .secret_key(iroh::SecretKey::generate())
+            .alpns(vec![ALPN.to_vec()])
+            .relay_mode(iroh::RelayMode::Disabled)
+            .bind()
+            .await?,
+    );
+    match timeout(PROBE_TIMEOUT, endpoint.0.connect(target, ALPN)).await {
         Ok(Ok(conn)) => {
             conn.close(0u32.into(), b"");
             Ok(())
@@ -260,7 +272,5 @@ pub async fn probe_connect(remote: DeviceId, addr: SocketAddr) -> Result<(), End
             io::ErrorKind::TimedOut,
             "probe dial timed out",
         ))),
-    };
-    endpoint.close().await;
-    result
+    }
 }

@@ -1,7 +1,7 @@
 use super::SharedBook;
 use crate::identity::now_unix_ms;
 use crate::model::DeviceId;
-use crate::net::endpoint::{NetEndpoint, PROBE_TIMEOUT, probe_connect};
+use crate::net::endpoint::{NetEndpoint, probe_connect};
 use crate::net::link::IrohLink;
 use crate::net::registry::SessionSet;
 use crate::store::Store;
@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::AbortHandle;
 use tokio::time::{Instant, sleep_until, timeout};
 
@@ -20,6 +20,8 @@ pub const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
 pub const HEALTHY_SESSION: Duration = Duration::from_secs(60);
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 pub const CONNECTED_GRACE: Duration = SWEEP_INTERVAL;
+pub const PROBE_CONCURRENCY: usize = 4;
+pub const PROBE_SWEEP_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug, Clone, Copy)]
 pub struct Backoff {
@@ -113,6 +115,23 @@ pub struct DialerDeps {
     pub out: mpsc::Sender<DialedLink>,
 }
 
+enum SeenNote {
+    Note {
+        device: DeviceId,
+        at_ms: i64,
+        addr: String,
+        stable: Option<String>,
+    },
+    ClearAddr {
+        device: DeviceId,
+    },
+}
+
+struct Ctx {
+    deps: DialerDeps,
+    seen_tx: mpsc::Sender<SeenNote>,
+}
+
 enum Phase {
     Waiting(Instant),
     Dialing { abort: AbortHandle, rewake: bool },
@@ -135,10 +154,33 @@ impl Slot {
 
 type DialResult = (DeviceId, Result<IrohLink, String>);
 
-pub async fn run(mut deps: DialerDeps, mut commands: mpsc::UnboundedReceiver<DialCommand>) {
+pub async fn run(deps: DialerDeps, mut commands: mpsc::UnboundedReceiver<DialCommand>) {
+    let (seen_tx, mut seen_rx) = mpsc::channel::<SeenNote>(128);
+    let store = deps.store.clone();
+    let writer = tokio::spawn(async move {
+        while let Some(note) = seen_rx.recv().await {
+            let result = match note {
+                SeenNote::Note {
+                    device,
+                    at_ms,
+                    addr,
+                    stable,
+                } => {
+                    store
+                        .note_device_seen(&device, at_ms, &addr, stable.as_deref())
+                        .await
+                }
+                SeenNote::ClearAddr { device } => store.clear_device_addr(&device).await,
+            };
+            if let Err(e) = result {
+                tracing::warn!("could not record device_seen: {e}");
+            }
+        }
+    });
+    let mut ctx = Ctx { deps, seen_tx };
     let (result_tx, mut results) = mpsc::unbounded_channel::<DialResult>();
     let mut slots: HashMap<DeviceId, Slot> = HashMap::new();
-    sync_wanted(&mut slots, &deps.wanted.borrow());
+    sync_wanted(&mut slots, &ctx.deps.wanted.borrow());
     let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
     loop {
         let deadline = slots
@@ -151,17 +193,17 @@ pub async fn run(mut deps: DialerDeps, mut commands: mpsc::UnboundedReceiver<Dia
         tokio::select! {
             command = commands.recv() => {
                 let Some(command) = command else { break };
-                handle_command(&mut slots, &deps, command);
+                handle_command(&mut slots, &ctx, command);
             }
-            changed = deps.wanted.changed() => {
+            changed = ctx.deps.wanted.changed() => {
                 if changed.is_err() {
                     break;
                 }
-                sync_wanted(&mut slots, &deps.wanted.borrow_and_update());
+                sync_wanted(&mut slots, &ctx.deps.wanted.borrow_and_update());
             }
             result = results.recv() => {
                 let Some((device, result)) = result else { break };
-                if !handle_result(&mut slots, &deps, device, result) {
+                if !handle_result(&mut slots, &ctx, device, result) {
                     break;
                 }
             }
@@ -171,10 +213,10 @@ pub async fn run(mut deps: DialerDeps, mut commands: mpsc::UnboundedReceiver<Dia
                     None => std::future::pending().await,
                 }
             } => {
-                dial_due(&mut slots, &deps, &result_tx);
+                dial_due(&mut slots, &ctx, &result_tx);
             }
             _ = sweep.tick() => {
-                recover_stale(&mut slots, &deps);
+                recover_stale(&mut slots, &ctx);
             }
         }
     }
@@ -183,6 +225,8 @@ pub async fn run(mut deps: DialerDeps, mut commands: mpsc::UnboundedReceiver<Dia
             abort.abort();
         }
     }
+    drop(ctx);
+    let _ = writer.await;
 }
 
 fn sync_wanted(slots: &mut HashMap<DeviceId, Slot>, wanted: &HashSet<DeviceId>) {
@@ -198,11 +242,11 @@ fn sync_wanted(slots: &mut HashMap<DeviceId, Slot>, wanted: &HashSet<DeviceId>) 
     }
 }
 
-fn recover_stale(slots: &mut HashMap<DeviceId, Slot>, deps: &DialerDeps) {
+fn recover_stale(slots: &mut HashMap<DeviceId, Slot>, ctx: &Ctx) {
     for (device, slot) in slots.iter_mut() {
         if let Phase::Connected(since) = slot.phase
             && since.elapsed() >= CONNECTED_GRACE
-            && !deps.sessions.is_live(device)
+            && !ctx.deps.sessions.is_live(device)
         {
             let delay = slot.backoff.take(random_unit());
             slot.phase = Phase::Waiting(Instant::now() + delay);
@@ -210,51 +254,54 @@ fn recover_stale(slots: &mut HashMap<DeviceId, Slot>, deps: &DialerDeps) {
     }
 }
 
-fn handle_command(slots: &mut HashMap<DeviceId, Slot>, deps: &DialerDeps, command: DialCommand) {
+fn handle_command(slots: &mut HashMap<DeviceId, Slot>, ctx: &Ctx, command: DialCommand) {
     match command {
-        DialCommand::Wake(device) => wake(slots, deps, &device),
+        DialCommand::Wake(device) => wake(slots, ctx, &device),
         DialCommand::WakeAll => {
             let devices: Vec<DeviceId> = slots.keys().copied().collect();
             for device in devices {
-                wake(slots, deps, &device);
+                wake(slots, ctx, &device);
             }
         }
         DialCommand::TailnetOnline(stable) => {
-            let mapped = deps
+            let devices = ctx
+                .deps
                 .book
                 .lock()
                 .expect("address book lock")
-                .device_for_node(&stable);
-            match mapped {
-                Some(device) => wake(slots, deps, &device),
-                None => {
-                    let probe_worthy = deps
-                        .book
-                        .lock()
-                        .expect("address book lock")
-                        .is_probe_candidate(&stable);
-                    if !probe_worthy {
-                        return;
-                    }
-                    let probe_eligible: Vec<DeviceId> = {
-                        let book = deps.book.lock().expect("address book lock");
-                        slots
-                            .keys()
-                            .filter(|d| !book.mapped_node_online(d))
-                            .copied()
-                            .collect()
-                    };
-                    for device in probe_eligible {
-                        wake(slots, deps, &device);
-                    }
+                .devices_for_node(&stable);
+            if !devices.is_empty() {
+                for device in devices {
+                    wake(slots, ctx, &device);
                 }
+                return;
+            }
+            let probe_worthy = ctx
+                .deps
+                .book
+                .lock()
+                .expect("address book lock")
+                .is_probe_candidate(&stable);
+            if !probe_worthy {
+                return;
+            }
+            let probe_eligible: Vec<DeviceId> = {
+                let book = ctx.deps.book.lock().expect("address book lock");
+                slots
+                    .keys()
+                    .filter(|d| !book.mapped_node_online(d))
+                    .copied()
+                    .collect()
+            };
+            for device in probe_eligible {
+                wake(slots, ctx, &device);
             }
         }
         DialCommand::Inbound { device, addr } => {
-            if let Some(addr) = addr {
-                record_seen(deps, device, addr);
-            }
             if let Some(slot) = slots.get_mut(&device) {
+                if let Some(addr) = addr {
+                    record_seen(ctx, device, addr);
+                }
                 if let Phase::Dialing { abort, .. } = &slot.phase {
                     abort.abort();
                 }
@@ -275,7 +322,7 @@ fn handle_command(slots: &mut HashMap<DeviceId, Slot>, deps: &DialerDeps, comman
     }
 }
 
-fn wake(slots: &mut HashMap<DeviceId, Slot>, deps: &DialerDeps, device: &DeviceId) {
+fn wake(slots: &mut HashMap<DeviceId, Slot>, ctx: &Ctx, device: &DeviceId) {
     let Some(slot) = slots.get_mut(device) else {
         return;
     };
@@ -286,7 +333,7 @@ fn wake(slots: &mut HashMap<DeviceId, Slot>, deps: &DialerDeps, device: &DeviceI
         }
         Phase::Dialing { rewake, .. } => *rewake = true,
         Phase::Connected(since) => {
-            if since.elapsed() >= CONNECTED_GRACE && !deps.sessions.is_live(device) {
+            if since.elapsed() >= CONNECTED_GRACE && !ctx.deps.sessions.is_live(device) {
                 slot.backoff.reset();
                 slot.phase = Phase::Waiting(Instant::now());
             }
@@ -294,27 +341,27 @@ fn wake(slots: &mut HashMap<DeviceId, Slot>, deps: &DialerDeps, device: &DeviceI
     }
 }
 
-fn record_seen(deps: &DialerDeps, device: DeviceId, addr: SocketAddr) {
+fn record_seen(ctx: &Ctx, device: DeviceId, addr: SocketAddr) {
     let now = now_unix_ms();
-    let stable = deps
+    let stable = ctx
+        .deps
         .book
         .lock()
         .expect("address book lock")
         .record_success(device, addr, now);
-    let store = deps.store.clone();
-    tokio::spawn(async move {
-        if let Err(e) = store
-            .note_device_seen(&device, now, &addr.to_string(), stable.as_deref())
-            .await
-        {
-            tracing::warn!("could not record device_seen: {e}");
-        }
-    });
+    if let Err(e) = ctx.seen_tx.try_send(SeenNote::Note {
+        device,
+        at_ms: now,
+        addr: addr.to_string(),
+        stable,
+    }) {
+        tracing::warn!("device_seen queue dropped a note: {e}");
+    }
 }
 
 fn dial_due(
     slots: &mut HashMap<DeviceId, Slot>,
-    deps: &DialerDeps,
+    ctx: &Ctx,
     results: &mpsc::UnboundedSender<DialResult>,
 ) {
     let now = Instant::now();
@@ -325,11 +372,12 @@ fn dial_due(
         if at > now {
             continue;
         }
-        if deps.sessions.is_live(device) {
+        if ctx.deps.sessions.is_live(device) {
             slot.phase = Phase::Connected(now);
             continue;
         }
-        let addrs: Vec<SocketAddr> = deps
+        let addrs: Vec<SocketAddr> = ctx
+            .deps
             .book
             .lock()
             .expect("address book lock")
@@ -337,12 +385,13 @@ fn dial_due(
             .into_iter()
             .map(|c| c.addr)
             .collect();
-        let endpoint = deps.endpoint.clone();
-        let book = deps.book.clone();
+        let endpoint = ctx.deps.endpoint.clone();
+        let book = ctx.deps.book.clone();
+        let seen_tx = ctx.seen_tx.clone();
         let tx = results.clone();
         let device = *device;
         let task = tokio::spawn(async move {
-            let result = dial_device(&endpoint, &book, device, addrs).await;
+            let result = dial_device(&endpoint, &book, &seen_tx, device, addrs).await;
             let _ = tx.send((device, result));
         });
         slot.phase = Phase::Dialing {
@@ -352,42 +401,107 @@ fn dial_due(
     }
 }
 
+fn is_wrong_key(reason: &str) -> bool {
+    reason.contains("invalid peer certificate") || reason.contains("UnknownIssuer")
+}
+
 async fn dial_device(
     endpoint: &Arc<NetEndpoint>,
     book: &SharedBook,
+    seen_tx: &mpsc::Sender<SeenNote>,
     device: DeviceId,
     addrs: Vec<SocketAddr>,
 ) -> Result<IrohLink, String> {
-    if !addrs.is_empty() {
-        return main_dial(endpoint, device, &addrs).await;
+    if addrs.is_empty() {
+        let Some(winner) = probe_sweep(book, device).await else {
+            return Err("no addresses and no probe candidates".to_string());
+        };
+        return adopt_probe(endpoint, book, seen_tx, device, winner).await;
     }
-    let targets = book.lock().expect("address book lock").probe_targets();
+    let error = match main_dial(endpoint, device, &addrs).await {
+        Ok(link) => return Ok(link),
+        Err(reason) => reason,
+    };
+    tracing::debug!("dial failed, falling back to probing: {error}");
+    if is_wrong_key(&error) {
+        book.lock()
+            .expect("address book lock")
+            .clear_success(&device);
+        let _ = seen_tx.send(SeenNote::ClearAddr { device }).await;
+    }
+    if let Some(winner) = probe_sweep(book, device).await {
+        return adopt_probe(endpoint, book, seen_tx, device, winner).await;
+    }
+    Err(error)
+}
+
+async fn probe_sweep(book: &SharedBook, device: DeviceId) -> Option<(String, SocketAddr)> {
+    let targets = book
+        .lock()
+        .expect("address book lock")
+        .probe_targets(&device);
     if targets.is_empty() {
-        return Err("no addresses and no probe candidates".to_string());
+        return None;
     }
+    let permits = Arc::new(Semaphore::new(PROBE_CONCURRENCY));
+    let (tx, mut rx) = mpsc::channel::<(String, SocketAddr)>(targets.len());
+    let mut tasks = Vec::new();
     for (stable, node_addrs) in targets {
-        for addr in node_addrs {
-            match timeout(PROBE_TIMEOUT, probe_connect(device, addr)).await {
-                Ok(Ok(())) => {
-                    tracing::debug!("device {device} probed to node {stable} via {addr}");
-                    book.lock()
-                        .expect("address book lock")
-                        .record_mapping(device, &stable);
-                    let mapped: Vec<SocketAddr> = book
-                        .lock()
-                        .expect("address book lock")
-                        .candidates(&device, now_unix_ms())
-                        .into_iter()
-                        .map(|c| c.addr)
-                        .collect();
-                    return main_dial(endpoint, device, &mapped).await;
+        let permits = permits.clone();
+        let tx = tx.clone();
+        tasks.push(tokio::spawn(async move {
+            let _permit = permits.acquire_owned().await;
+            for addr in node_addrs {
+                match probe_connect(device, addr).await {
+                    Ok(()) => {
+                        let _ = tx.send((stable.clone(), addr)).await;
+                        return;
+                    }
+                    Err(e) => tracing::debug!("probe to {addr} failed: {e}"),
                 }
-                Ok(Err(e)) => tracing::debug!("probe to {addr} failed: {e}"),
-                Err(_) => tracing::debug!("probe to {addr} timed out"),
             }
-        }
+        }));
     }
-    Err("no probe candidate answered".to_string())
+    drop(tx);
+    let winner = timeout(PROBE_SWEEP_TIMEOUT, rx.recv()).await.ok().flatten();
+    for task in tasks {
+        task.abort();
+    }
+    winner
+}
+
+async fn adopt_probe(
+    endpoint: &Arc<NetEndpoint>,
+    book: &SharedBook,
+    seen_tx: &mpsc::Sender<SeenNote>,
+    device: DeviceId,
+    winner: (String, SocketAddr),
+) -> Result<IrohLink, String> {
+    let (stable, addr) = winner;
+    tracing::debug!("device {device} probed to node {stable} via {addr}");
+    let now = now_unix_ms();
+    book.lock()
+        .expect("address book lock")
+        .record_success(device, addr, now);
+    let _ = seen_tx
+        .send(SeenNote::Note {
+            device,
+            at_ms: now,
+            addr: addr.to_string(),
+            stable: Some(stable),
+        })
+        .await;
+    let mapped: Vec<SocketAddr> = book
+        .lock()
+        .expect("address book lock")
+        .candidates(&device, now_unix_ms())
+        .into_iter()
+        .map(|c| c.addr)
+        .collect();
+    if mapped.is_empty() {
+        return Err("probe succeeded but no candidate addresses".to_string());
+    }
+    main_dial(endpoint, device, &mapped).await
 }
 
 async fn main_dial(
@@ -404,7 +518,7 @@ async fn main_dial(
 
 fn handle_result(
     slots: &mut HashMap<DeviceId, Slot>,
-    deps: &DialerDeps,
+    ctx: &Ctx,
     device: DeviceId,
     result: Result<IrohLink, String>,
 ) -> bool {
@@ -418,10 +532,10 @@ fn handle_result(
     match result {
         Ok(link) => {
             let addr = link.selected_addr();
-            match deps.out.try_send(DialedLink { device, link, addr }) {
+            match ctx.deps.out.try_send(DialedLink { device, link, addr }) {
                 Ok(()) => {
                     if let Some(addr) = addr {
-                        record_seen(deps, device, addr);
+                        record_seen(ctx, device, addr);
                     }
                     slot.phase = Phase::Connected(Instant::now());
                     true

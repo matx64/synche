@@ -1,7 +1,8 @@
 use super::tailscale::{
     Notification, TailnetView, WhoisNode, parse_notification, parse_status, parse_whois,
-    probe_candidates,
+    probe_candidates, whois_node,
 };
+use crate::identity::TailscaleNode;
 
 const STATUS: &str = r#"{
   "Version": "1.82.0-t0123456789",
@@ -216,39 +217,39 @@ fn tailscale_localapi_parsers() {
         assert!(!dump.contains(pii), "{pii} must not survive parsing");
     }
 
-    let whois = parse_whois(WHOIS.as_bytes()).unwrap().unwrap();
+    let whois = whois_node(WHOIS.as_bytes());
     assert_eq!(
         whois,
+        Some(TailscaleNode {
+            user_id: 1001,
+            tags: Vec::new(),
+        }),
+        "whois: node user falls back to the profile id, zero sharer is not a sharee"
+    );
+    assert_eq!(
+        parse_whois(WHOIS.as_bytes()).unwrap().unwrap(),
         WhoisNode {
             stable_id: "nPHONE1CNTRL".to_string(),
             user_id: 1001,
             sharee: false,
             tags: Vec::new(),
         },
-        "whois: node user falls back to the profile id, zero sharer is not a sharee"
+        "whois parse keeps the node shape"
     );
     dump.push_str(&format!("{whois:?}"));
-    let tagged = parse_whois(WHOIS_TAGGED.as_bytes()).unwrap().unwrap();
+    let tagged = whois_node(WHOIS_TAGGED.as_bytes());
     assert_eq!(
         tagged,
-        WhoisNode {
-            stable_id: "nTAGGED1CNTRL".to_string(),
+        Some(TailscaleNode {
             user_id: 1001,
-            sharee: false,
             tags: vec!["tag:mine".to_string()],
-        },
+        }),
         "whois: tags survive parsing so the auto-approve gate can reject them"
     );
     dump.push_str(&format!("{tagged:?}"));
-    let sharee = parse_whois(WHOIS_SHAREE.as_bytes()).unwrap().unwrap();
+    let sharee = whois_node(WHOIS_SHAREE.as_bytes());
     assert_eq!(
-        sharee,
-        WhoisNode {
-            stable_id: "nSHAREE1CNTRL".to_string(),
-            user_id: 1001,
-            sharee: true,
-            tags: Vec::new(),
-        },
+        sharee, None,
         "whois: a non-zero sharer distinct from the owner marks a sharee node"
     );
     dump.push_str(&format!("{sharee:?}"));

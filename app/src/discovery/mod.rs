@@ -18,15 +18,25 @@ pub fn shared_book(sync_port: u16) -> SharedBook {
     Arc::new(Mutex::new(AddressBook::new(sync_port)))
 }
 
-pub fn feed_static(book: &SharedBook, devices: &[crate::config::TrustedDevice]) -> Vec<String> {
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct StaticFeed {
+    pub rejected: Vec<String>,
+    pub over_cap: Vec<String>,
+}
+
+pub fn feed_static(book: &SharedBook, devices: &[crate::config::TrustedDevice]) -> StaticFeed {
     let mut book = book.lock().expect("address book lock");
-    let mut rejected = Vec::new();
+    let mut feed = StaticFeed::default();
     for device in devices {
-        for text in book.set_static(device.id, &device.addresses) {
-            rejected.push(format!("{}: {text}", device.name));
+        let report = book.set_static(device.id, &device.addresses);
+        for text in report.rejected {
+            feed.rejected.push(format!("{}: {text}", device.name));
+        }
+        for text in report.over_cap {
+            feed.over_cap.push(format!("{}: {text}", device.name));
         }
     }
-    rejected
+    feed
 }
 
 pub async fn load_seen(
