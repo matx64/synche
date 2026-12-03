@@ -8,7 +8,7 @@ mod tests;
 
 pub use book::{AddressBook, Candidate, LanPeer, Source};
 pub use dialer::{DialCommand, DialedLink, DialerDeps, DialerHandle};
-pub use tailscale::BookWhois;
+pub use tailscale::LocalWhois;
 
 use std::sync::{Arc, Mutex};
 

@@ -1,6 +1,5 @@
 use super::SharedBook;
 use super::dialer::DialerHandle;
-use crate::identity::now_unix_ms;
 use crate::model::DeviceId;
 use futures::StreamExt;
 use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
@@ -22,12 +21,10 @@ pub async fn run(
                 }
                 let addrs: Vec<SocketAddr> = endpoint_info.data.ip_addrs().copied().collect();
                 let name = endpoint_info.data.user_data().map(|data| data.to_string());
-                let fresh = book.lock().expect("address book lock").observe_lan(
-                    device,
-                    &addrs,
-                    name,
-                    now_unix_ms(),
-                );
+                let fresh = book
+                    .lock()
+                    .expect("address book lock")
+                    .observe_lan(device, &addrs, name);
                 if fresh {
                     dialer.wake(device);
                 }

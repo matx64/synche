@@ -4,6 +4,7 @@ use thiserror::Error;
 pub const DEFAULT_SOCKET: &str = "/var/run/tailscale/tailscaled.sock";
 pub const WATCH_MASK: u32 = 53250;
 pub const MAX_STATUS_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_WHOIS_BYTES: usize = 1024 * 1024;
 pub const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 const HOST: &str = "local-tailscaled.sock";
 
@@ -36,10 +37,19 @@ impl LocalApi {
     }
 
     pub async fn status(&self) -> Result<Vec<u8>, ApiError> {
-        let mut body = self.get("/localapi/v0/status").await?;
+        self.read_all("/localapi/v0/status", MAX_STATUS_BYTES).await
+    }
+
+    pub async fn whois(&self, addr: std::net::SocketAddr) -> Result<Vec<u8>, ApiError> {
+        self.read_all(&format!("/localapi/v0/whois?addr={addr}"), MAX_WHOIS_BYTES)
+            .await
+    }
+
+    async fn read_all(&self, path: &str, cap: usize) -> Result<Vec<u8>, ApiError> {
+        let mut body = self.get(path).await?;
         let mut out = Vec::new();
         while let Some(chunk) = body.next_chunk().await? {
-            if out.len() + chunk.len() > MAX_STATUS_BYTES {
+            if out.len() + chunk.len() > cap {
                 return Err(ApiError::Oversized);
             }
             out.extend_from_slice(&chunk);
@@ -54,6 +64,7 @@ impl LocalApi {
         Ok(LineStream {
             body,
             buf: Vec::new(),
+            scan: 0,
             done: false,
         })
     }
@@ -76,20 +87,24 @@ impl Body {
 pub struct LineStream {
     body: Body,
     buf: Vec<u8>,
+    scan: usize,
     done: bool,
 }
 
 impl LineStream {
     pub async fn next_line(&mut self) -> Result<Option<Vec<u8>>, ApiError> {
         loop {
-            if let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+            if let Some(pos) = self.buf[self.scan..].iter().position(|b| *b == b'\n') {
+                let pos = self.scan + pos;
                 let mut line: Vec<u8> = self.buf.drain(..=pos).collect();
                 line.pop();
+                self.scan = 0;
                 if line.iter().all(u8::is_ascii_whitespace) {
                     continue;
                 }
                 return Ok(Some(line));
             }
+            self.scan = self.buf.len();
             if self.buf.len() > MAX_LINE_BYTES {
                 return Err(ApiError::Oversized);
             }

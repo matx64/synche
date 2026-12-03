@@ -4,8 +4,8 @@ mod view;
 
 pub use localapi::{ApiError, DEFAULT_SOCKET, LocalApi, WATCH_MASK};
 pub use parse::{
-    Notification, ParseError, PeerPatch, TailnetNode, TailnetSnapshot, parse_notification,
-    parse_status,
+    Notification, ParseError, PeerPatch, TAILSCALE_STATE_RUNNING, TailnetNode, TailnetSnapshot,
+    WhoisNode, parse_notification, parse_status, parse_whois,
 };
 pub use view::{TailnetView, probe_candidates};
 
@@ -16,19 +16,35 @@ use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::sync::watch;
 
-pub struct BookWhois(pub SharedBook);
+pub const WHOIS_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub struct LocalWhois {
+    pub book: SharedBook,
+    pub api: LocalApi,
+}
 
 #[async_trait::async_trait]
-impl TailscaleWhois for BookWhois {
+impl TailscaleWhois for LocalWhois {
     async fn local_node(&self) -> Option<TailscaleNode> {
-        self.0.lock().expect("address book lock").local_node()
+        self.book.lock().expect("address book lock").local_node()
     }
 
     async fn whois(&self, addr: SocketAddr) -> Option<TailscaleNode> {
-        self.0
-            .lock()
-            .expect("address book lock")
-            .node_for_ip(addr.ip())
+        let body = match tokio::time::timeout(WHOIS_TIMEOUT, self.api.whois(addr)).await {
+            Ok(Ok(body)) => body,
+            _ => return None,
+        };
+        let node = match parse_whois(&body) {
+            Ok(Some(node)) => node,
+            _ => return None,
+        };
+        if node.stable_id.is_empty() || node.user_id == 0 {
+            return None;
+        }
+        Some(TailscaleNode {
+            user_id: node.user_id,
+            tags: node.tags,
+        })
     }
 }
 
@@ -112,9 +128,7 @@ async fn session(
         Err(ApiError::Unavailable(reason)) => return SessionEnd::Absent(reason),
         Err(e) => return SessionEnd::Retry(e.to_string()),
     };
-    *backoff = BACKOFF_START;
-    status.send_replace(TailscaleStatus::Available);
-    dialer.wake_all();
+    let mut confirmed = false;
     loop {
         let line = match stream.next_line().await {
             Ok(Some(line)) => line,
@@ -125,8 +139,19 @@ async fn session(
             Ok(update) => update,
             Err(e) => return SessionEnd::Retry(e.to_string()),
         };
+        if !confirmed {
+            confirmed = true;
+            *backoff = BACKOFF_START;
+            status.send_replace(TailscaleStatus::Available);
+            dialer.wake_all();
+        }
         if update.suspended {
             return SessionEnd::Retry("event stream suspended".to_string());
+        }
+        if let Some(state) = update.state
+            && state != TAILSCALE_STATE_RUNNING
+        {
+            return SessionEnd::Absent("tailscale backend state is not Running".to_string());
         }
         let online = book
             .lock()

@@ -1,5 +1,6 @@
 use super::tailscale::{
-    Notification, TailnetView, parse_notification, parse_status, probe_candidates,
+    Notification, TailnetView, WhoisNode, parse_notification, parse_status, parse_whois,
+    probe_candidates,
 };
 
 const STATUS: &str = r#"{
@@ -34,12 +35,33 @@ const STATUS: &str = r#"{
     "nodekey:6666": {
       "ID": "nOTHER1CNTRL", "NodeID": 106, "HostName": "other-user-pc", "OS": "macOS",
       "UserID": 3003, "TailscaleIPs": ["100.64.0.6"], "Online": true
+    },
+    "nodekey:7777": {
+      "ID": "nSHAREE1CNTRL", "NodeID": 107, "HostName": "shared-to-me", "OS": "linux",
+      "UserID": 1001, "TailscaleIPs": ["100.64.0.7"], "Online": true, "ShareeNode": true
+    },
+    "nodekey:8888": {
+      "ID": "nTAGGED1CNTRL", "NodeID": 108, "HostName": "own-tagged", "OS": "linux",
+      "UserID": 1001, "TailscaleIPs": ["100.64.0.8"], "Online": true,
+      "Tags": ["tag:mine"]
     }
   },
   "User": {
     "1001": {"ID": 1001, "LoginName": "alice@example.com", "DisplayName": "Alice Example", "ProfilePicURL": "https://example.com/alice.png"},
     "2002": {"ID": 2002, "LoginName": "bob@example.org", "DisplayName": "Bob Friend", "ProfilePicURL": ""}
   }
+}"#;
+
+const WHOIS: &str = r#"{
+  "Node": {
+    "ID": 102, "StableID": "nPHONE1CNTRL", "Name": "phone.tail1234.ts.net.",
+    "User": 0, "Addresses": ["100.64.0.2/32"], "Tags": null, "Online": true
+  },
+  "UserProfile": {
+    "ID": 1001, "LoginName": "alice@example.com", "DisplayName": "Alice Example",
+    "ProfilePicURL": "https://example.com/alice.png"
+  },
+  "CapMap": {}
 }"#;
 
 const PII: [&str; 5] = [
@@ -63,16 +85,23 @@ fn tailscale_localapi_parsers() {
     let local = snapshot.local.clone().unwrap();
     assert_eq!(local.user_id, 1001);
     assert_eq!(local.ips.len(), 2);
-    assert_eq!(snapshot.peers.len(), 5, "status: every peer is listed");
+    assert_eq!(snapshot.peers.len(), 7, "status: every peer is listed");
     let phone = snapshot
         .peers
         .iter()
         .find(|n| n.stable_id == "nPHONE1CNTRL")
         .unwrap();
     assert_eq!(
-        (phone.node_id, phone.user_id, phone.online, phone.ips.len()),
-        (102, 1001, true, 1),
-        "status: ids, user, online flag and ips"
+        (
+            phone.node_id,
+            phone.user_id,
+            phone.online,
+            phone.ips.len(),
+            phone.sharee,
+            phone.tags.is_empty()
+        ),
+        (102, 1001, Some(true), 1, false, true),
+        "status: ids, user, online flag, ips, sharer and tags"
     );
     let server = snapshot
         .peers
@@ -86,12 +115,21 @@ fn tailscale_localapi_parsers() {
         .find(|n| n.stable_id == "nFRIEND1CNTRL")
         .unwrap();
     assert!(friend.sharee, "status: shared-in node is flagged");
+    let sharee = snapshot
+        .peers
+        .iter()
+        .find(|n| n.stable_id == "nSHAREE1CNTRL")
+        .unwrap();
+    assert!(
+        sharee.sharee && sharee.user_id == 1001,
+        "status: a sharee node can carry the local UserID"
+    );
     let tablet = snapshot
         .peers
         .iter()
         .find(|n| n.stable_id == "nTABLET1CNTRL")
         .unwrap();
-    assert!(!tablet.online);
+    assert_eq!(tablet.online, Some(false));
 
     let rows = [
         Row {
@@ -112,13 +150,25 @@ fn tailscale_localapi_parsers() {
             check: |n| n.suspended,
         },
         Row {
+            name: "backend state rides on the bus",
+            line: r#"{"Version":"1.82.0","State":4}"#,
+            check: |n| n.state == Some(4),
+        },
+        Row {
+            name: "running state notification",
+            line: r#"{"Version":"1.82.0","State":6}"#,
+            check: |n| n.state == Some(6),
+        },
+        Row {
             name: "peers changed use the node shape",
-            line: r#"{"PeersChanged":[{"ID":107,"StableID":"nNEW1CNTRL","User":1001,"Addresses":["100.64.0.7/32","fd7a:115c:a1e0::7/128"],"Tags":null,"Online":true,"Name":"new.tail1234.ts.net."}],"PeersRemoved":[104]}"#,
+            line: r#"{"PeersChanged":[{"ID":109,"StableID":"nNEW1CNTRL","User":1001,"Addresses":["100.64.0.9/32","fd7a:115c:a1e0::9/128"],"Tags":null,"Online":true,"Name":"new.tail1234.ts.net."},{"ID":103,"StableID":"nTABLET1CNTRL","User":1001,"Addresses":["100.64.0.3/32"],"Tags":null,"Online":null,"Name":"tablet.tail1234.ts.net."}],"PeersRemoved":[104]}"#,
             check: |n| {
-                n.changed.len() == 1
+                n.changed.len() == 2
                     && n.changed[0].stable_id == "nNEW1CNTRL"
                     && n.changed[0].ips.len() == 2
-                    && n.changed[0].online
+                    && n.changed[0].online == Some(true)
+                    && n.changed[1].stable_id == "nTABLET1CNTRL"
+                    && n.changed[1].online.is_none()
                     && n.removed == vec![104]
             },
         },
@@ -141,6 +191,23 @@ fn tailscale_localapi_parsers() {
     for pii in PII {
         assert!(!dump.contains(pii), "{pii} must not survive parsing");
     }
+
+    let whois = parse_whois(WHOIS.as_bytes()).unwrap().unwrap();
+    assert_eq!(
+        whois,
+        WhoisNode {
+            stable_id: "nPHONE1CNTRL".to_string(),
+            user_id: 1001,
+            tags: Vec::new(),
+        },
+        "whois: node user falls back to the profile id, tags stay"
+    );
+    dump.push_str(&format!("{whois:?}"));
+    for pii in PII {
+        assert!(!dump.contains(pii), "{pii} must not survive parsing");
+    }
+    assert!(parse_whois(b"{}").unwrap().is_none());
+    assert!(parse_whois(b"not json").is_err());
 
     let err = parse_notification(br#"{"Suspended":"alice@example.com"}"#).unwrap_err();
     assert!(
@@ -172,6 +239,23 @@ fn tailscale_localapi_parsers() {
         ids(&view),
         vec!["nTABLET1CNTRL"],
         "patch applied to the node by NodeID"
+    );
+
+    let online = view.apply(parse_notification(rows[4].line.as_bytes()).unwrap());
+    assert_eq!(
+        online,
+        vec!["nNEW1CNTRL"],
+        "peers changed reports the node that came online"
+    );
+    assert_eq!(
+        ids(&view),
+        vec!["nNEW1CNTRL", "nTABLET1CNTRL"],
+        "probe follows the changed peer set"
+    );
+    assert_eq!(
+        view.node("nTABLET1CNTRL").unwrap().online,
+        Some(true),
+        "an Online:null full-node update keeps the previous online value"
     );
 
     let tagged_local = {

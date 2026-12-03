@@ -3,11 +3,11 @@ use crate::config::RelayChoice;
 use crate::identity::DeviceKey;
 use crate::model::DeviceId;
 use iroh::endpoint::presets;
-use iroh::endpoint::{IdleTimeout, QuicTransportConfig};
+use iroh::endpoint::{BindOpts, IdleTimeout, QuicTransportConfig};
 use iroh::endpoint_info::UserData;
 use iroh_mdns_address_lookup::MdnsAddressLookup;
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -108,6 +108,11 @@ impl NetEndpoint {
                 IpAddr::from(Ipv4Addr::UNSPECIFIED),
                 options.port,
             ))
+            .map_err(|e| io::Error::other(e.to_string()))?
+            .bind_addr_with_opts(
+                SocketAddr::new(IpAddr::from(Ipv6Addr::UNSPECIFIED), options.port),
+                BindOpts::default().set_is_required(false),
+            )
             .map_err(|e| io::Error::other(e.to_string()))?
             .bind()
             .await?;

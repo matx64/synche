@@ -21,15 +21,24 @@ impl From<serde_json::Error> for ParseError {
     }
 }
 
+pub const TAILSCALE_STATE_RUNNING: i64 = 6;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TailnetNode {
     pub stable_id: String,
     pub node_id: u64,
     pub user_id: u64,
     pub ips: Vec<IpAddr>,
-    pub online: bool,
+    pub online: Option<bool>,
     pub tags: Vec<String>,
     pub sharee: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WhoisNode {
+    pub stable_id: String,
+    pub user_id: u64,
+    pub tags: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,6 +58,7 @@ pub struct PeerPatch {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Notification {
     pub suspended: bool,
+    pub state: Option<i64>,
     pub snapshot: Option<TailnetSnapshot>,
     pub self_change: Option<TailnetNode>,
     pub changed: Vec<TailnetNode>,
@@ -118,6 +128,8 @@ struct RawPatch {
 struct RawNotify {
     #[serde(rename = "Suspended", default)]
     suspended: bool,
+    #[serde(rename = "State")]
+    state: Option<i64>,
     #[serde(rename = "InitialStatus")]
     initial_status: Option<RawStatus>,
     #[serde(rename = "SelfChange")]
@@ -130,6 +142,30 @@ struct RawNotify {
     patches: Option<Vec<RawPatch>>,
 }
 
+#[derive(Deserialize)]
+struct RawWhois {
+    #[serde(rename = "Node")]
+    node: Option<RawWhoisNode>,
+    #[serde(rename = "UserProfile")]
+    profile: Option<RawWhoisProfile>,
+}
+
+#[derive(Deserialize)]
+struct RawWhoisNode {
+    #[serde(rename = "StableID", default)]
+    stable_id: String,
+    #[serde(rename = "User", default)]
+    user_id: u64,
+    #[serde(rename = "Tags")]
+    tags: Option<Vec<String>>,
+}
+
+#[derive(Deserialize)]
+struct RawWhoisProfile {
+    #[serde(rename = "ID", default)]
+    user_id: u64,
+}
+
 impl From<RawPeer> for TailnetNode {
     fn from(p: RawPeer) -> Self {
         Self {
@@ -137,7 +173,7 @@ impl From<RawPeer> for TailnetNode {
             node_id: p.node_id,
             user_id: p.user_id,
             ips: p.ips.unwrap_or_default(),
-            online: p.online,
+            online: Some(p.online),
             tags: p.tags.unwrap_or_default(),
             sharee: p.sharee || p.alt_sharer != 0,
         }
@@ -157,7 +193,7 @@ impl From<RawNode> for TailnetNode {
             node_id: n.node_id,
             user_id: n.user_id,
             ips,
-            online: n.online.unwrap_or(false),
+            online: n.online,
             tags: n.tags.unwrap_or_default(),
             sharee: n.sharer != 0 && n.sharer != n.user_id,
         }
@@ -190,6 +226,7 @@ pub fn parse_notification(line: &[u8]) -> Result<Notification, ParseError> {
     let raw: RawNotify = serde_json::from_slice(line)?;
     Ok(Notification {
         suspended: raw.suspended,
+        state: raw.state,
         snapshot: raw.initial_status.map(TailnetSnapshot::from),
         self_change: raw.self_change.map(TailnetNode::from),
         changed: raw
@@ -210,4 +247,21 @@ pub fn parse_notification(line: &[u8]) -> Result<Notification, ParseError> {
             })
             .collect(),
     })
+}
+
+pub fn parse_whois(body: &[u8]) -> Result<Option<WhoisNode>, ParseError> {
+    let raw: RawWhois = serde_json::from_slice(body)?;
+    let Some(node) = raw.node else {
+        return Ok(None);
+    };
+    let user_id = if node.user_id != 0 {
+        node.user_id
+    } else {
+        raw.profile.map(|p| p.user_id).unwrap_or(0)
+    };
+    Ok(Some(WhoisNode {
+        stable_id: node.stable_id,
+        user_id,
+        tags: node.tags.unwrap_or_default(),
+    }))
 }

@@ -4,7 +4,6 @@ use crate::model::DeviceId;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 
-pub const LAN_TTL_MS: i64 = 2 * 60 * 1000;
 pub const LAST_SUCCESS_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const MAX_LAN_DEVICES: usize = 512;
 const MAX_ADDRS_PER_SOURCE: usize = 16;
@@ -34,7 +33,6 @@ pub struct LanPeer {
 struct LanEntry {
     addrs: Vec<SocketAddr>,
     name: Option<String>,
-    seen_ms: i64,
 }
 
 #[derive(Debug)]
@@ -48,6 +46,7 @@ pub struct AddressBook {
     sync_port: u16,
     statics: HashMap<DeviceId, Vec<SocketAddr>>,
     lan: HashMap<DeviceId, LanEntry>,
+    lan_order: Vec<DeviceId>,
     success: HashMap<DeviceId, Success>,
     mapped: HashMap<DeviceId, String>,
     tailnet: TailnetView,
@@ -59,6 +58,7 @@ impl AddressBook {
             sync_port,
             statics: HashMap::new(),
             lan: HashMap::new(),
+            lan_order: Vec::new(),
             success: HashMap::new(),
             mapped: HashMap::new(),
             tailnet: TailnetView::default(),
@@ -95,45 +95,39 @@ impl AddressBook {
         device: DeviceId,
         addrs: &[SocketAddr],
         name: Option<String>,
-        now_ms: i64,
     ) -> bool {
-        if !self.lan.contains_key(&device) && self.lan.len() >= MAX_LAN_DEVICES {
-            self.lan.retain(|_, e| now_ms - e.seen_ms < LAN_TTL_MS);
-            if self.lan.len() >= MAX_LAN_DEVICES {
-                return false;
-            }
-        }
         let mut fresh: Vec<SocketAddr> = Vec::new();
         for addr in addrs.iter().take(MAX_ADDRS_PER_SOURCE) {
             if !fresh.contains(addr) {
                 fresh.push(*addr);
             }
         }
-        let known_fresh = |entry: &LanEntry| now_ms - entry.seen_ms < LAN_TTL_MS;
         let new_address = match self.lan.get(&device) {
-            Some(prev) if known_fresh(prev) => fresh.iter().any(|a| !prev.addrs.contains(a)),
-            _ => !fresh.is_empty(),
+            Some(prev) => fresh.iter().any(|a| !prev.addrs.contains(a)),
+            None => {
+                if self.lan.len() >= MAX_LAN_DEVICES {
+                    let oldest = self.lan_order.remove(0);
+                    self.lan.remove(&oldest);
+                }
+                self.lan_order.push(device);
+                true
+            }
         };
-        self.lan.insert(
-            device,
-            LanEntry {
-                addrs: fresh,
-                name,
-                seen_ms: now_ms,
-            },
-        );
+        self.lan.insert(device, LanEntry { addrs: fresh, name });
         new_address
     }
 
     pub fn expire_lan(&mut self, device: &DeviceId) {
-        self.lan.remove(device);
+        if self.lan.remove(device).is_some() {
+            self.lan_order.retain(|d| d != device);
+        }
     }
 
-    pub fn lan_peers(&self, now_ms: i64) -> Vec<LanPeer> {
+    pub fn lan_peers(&self) -> Vec<LanPeer> {
         let mut out: Vec<LanPeer> = self
             .lan
             .iter()
-            .filter(|(_, e)| now_ms - e.seen_ms < LAN_TTL_MS && !e.addrs.is_empty())
+            .filter(|(_, e)| !e.addrs.is_empty())
             .map(|(id, e)| LanPeer {
                 id: *id,
                 name: e.name.clone(),
@@ -215,19 +209,20 @@ impl AddressBook {
         {
             push(success.addr, Source::LastSuccess);
         }
-        if let Some(entry) = self.lan.get(device)
-            && now_ms - entry.seen_ms < LAN_TTL_MS
-        {
+        if let Some(entry) = self.lan.get(device) {
             for addr in &entry.addrs {
                 push(*addr, Source::LanMdns);
             }
         }
-        match self.mapped.get(device) {
-            Some(stable) => {
-                if let Some(node) = self.tailnet.node(stable).filter(|n| n.online) {
-                    for ip in &node.ips {
-                        push(SocketAddr::new(*ip, self.sync_port), Source::Tailscale);
-                    }
+        let mapped_node = self
+            .mapped
+            .get(device)
+            .and_then(|stable| self.tailnet.node(stable))
+            .filter(|n| n.online == Some(true));
+        match mapped_node {
+            Some(node) => {
+                for ip in &node.ips {
+                    push(SocketAddr::new(*ip, self.sync_port), Source::Tailscale);
                 }
             }
             None => {
@@ -242,6 +237,13 @@ impl AddressBook {
             }
         }
         out
+    }
+
+    pub fn is_probe_candidate(&self, stable_id: &str) -> bool {
+        self.tailnet
+            .probe_candidates()
+            .iter()
+            .any(|n| n.stable_id == stable_id)
     }
 
     pub fn local_node(&self) -> Option<TailscaleNode> {

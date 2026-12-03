@@ -39,14 +39,14 @@ impl TailnetView {
             let previously: Vec<String> = self
                 .peers
                 .values()
-                .filter(|n| n.online)
+                .filter(|n| n.online == Some(true))
                 .map(|n| n.stable_id.clone())
                 .collect();
             self.replace(snapshot);
             now_online.extend(
                 self.peers
                     .values()
-                    .filter(|n| n.online && !previously.contains(&n.stable_id))
+                    .filter(|n| n.online == Some(true) && !previously.contains(&n.stable_id))
                     .map(|n| n.stable_id.clone()),
             );
         }
@@ -54,8 +54,20 @@ impl TailnetView {
             self.local = Some(local);
         }
         for node in update.changed {
-            let was_online = self.peers.get(&node.stable_id).is_some_and(|n| n.online);
-            if node.online && !was_online {
+            let was_online = self
+                .peers
+                .get(&node.stable_id)
+                .and_then(|n| n.online)
+                .unwrap_or(false);
+            let node = match node.online {
+                Some(_) => node,
+                None => {
+                    let mut node = node;
+                    node.online = self.peers.get(&node.stable_id).and_then(|n| n.online);
+                    node
+                }
+            };
+            if node.online == Some(true) && !was_online {
                 now_online.push(node.stable_id.clone());
             }
             self.insert(node);
@@ -79,10 +91,10 @@ impl TailnetView {
                 continue;
             };
             if let Some(online) = patch.online {
-                if online && !node.online {
+                if online && node.online != Some(true) {
                     now_online.push(node.stable_id.clone());
                 }
-                node.online = online;
+                node.online = Some(online);
             }
         }
         now_online
@@ -118,7 +130,7 @@ pub fn probe_candidates<'a>(
     let mut out: Vec<&TailnetNode> = peers
         .into_iter()
         .filter(|n| {
-            n.online
+            n.online == Some(true)
                 && !n.sharee
                 && n.tags.is_empty()
                 && n.user_id == local.user_id

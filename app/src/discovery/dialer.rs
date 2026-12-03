@@ -18,6 +18,7 @@ pub const BACKOFF_MAX: Duration = Duration::from_secs(60);
 pub const JITTER: f64 = 0.2;
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(20);
 pub const HEALTHY_SESSION: Duration = Duration::from_secs(60);
+pub const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy)]
 pub struct Backoff {
@@ -57,7 +58,10 @@ pub enum DialCommand {
     Wake(DeviceId),
     WakeAll,
     TailnetOnline(String),
-    Inbound(DeviceId),
+    Inbound {
+        device: DeviceId,
+        addr: Option<SocketAddr>,
+    },
     SessionEnded(DeviceId),
 }
 
@@ -79,8 +83,8 @@ impl DialerHandle {
         let _ = self.tx.send(DialCommand::TailnetOnline(stable_id));
     }
 
-    pub fn inbound(&self, device: DeviceId) {
-        let _ = self.tx.send(DialCommand::Inbound(device));
+    pub fn inbound(&self, device: DeviceId, addr: Option<SocketAddr>) {
+        let _ = self.tx.send(DialCommand::Inbound { device, addr });
     }
 
     pub fn session_ended(&self, device: DeviceId) {
@@ -134,6 +138,7 @@ pub async fn run(mut deps: DialerDeps, mut commands: mpsc::UnboundedReceiver<Dia
     let (result_tx, mut results) = mpsc::unbounded_channel::<DialResult>();
     let mut slots: HashMap<DeviceId, Slot> = HashMap::new();
     sync_wanted(&mut slots, &deps.wanted.borrow());
+    let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
     loop {
         let deadline = slots
             .values()
@@ -155,7 +160,7 @@ pub async fn run(mut deps: DialerDeps, mut commands: mpsc::UnboundedReceiver<Dia
             }
             result = results.recv() => {
                 let Some((device, result)) = result else { return };
-                if !handle_result(&mut slots, &deps, device, result).await {
+                if !handle_result(&mut slots, &deps, device, result) {
                     return;
                 }
             }
@@ -166,6 +171,9 @@ pub async fn run(mut deps: DialerDeps, mut commands: mpsc::UnboundedReceiver<Dia
                 }
             } => {
                 dial_due(&mut slots, &deps, &result_tx);
+            }
+            _ = sweep.tick() => {
+                recover_stale(&mut slots, &deps);
             }
         }
     }
@@ -184,13 +192,25 @@ fn sync_wanted(slots: &mut HashMap<DeviceId, Slot>, wanted: &HashSet<DeviceId>) 
     }
 }
 
+fn recover_stale(slots: &mut HashMap<DeviceId, Slot>, deps: &DialerDeps) {
+    for (device, slot) in slots.iter_mut() {
+        if let Phase::Connected(since) = slot.phase
+            && since.elapsed() >= SWEEP_INTERVAL
+            && !deps.sessions.is_live(device)
+        {
+            let delay = slot.backoff.take(random_unit());
+            slot.phase = Phase::Waiting(Instant::now() + delay);
+        }
+    }
+}
+
 fn handle_command(slots: &mut HashMap<DeviceId, Slot>, deps: &DialerDeps, command: DialCommand) {
     match command {
-        DialCommand::Wake(device) => wake(slots, &device),
+        DialCommand::Wake(device) => wake(slots, deps, &device),
         DialCommand::WakeAll => {
             let devices: Vec<DeviceId> = slots.keys().copied().collect();
             for device in devices {
-                wake(slots, &device);
+                wake(slots, deps, &device);
             }
         }
         DialCommand::TailnetOnline(stable) => {
@@ -200,8 +220,16 @@ fn handle_command(slots: &mut HashMap<DeviceId, Slot>, deps: &DialerDeps, comman
                 .expect("address book lock")
                 .device_for_node(&stable);
             match mapped {
-                Some(device) => wake(slots, &device),
+                Some(device) => wake(slots, deps, &device),
                 None => {
+                    let probe_worthy = deps
+                        .book
+                        .lock()
+                        .expect("address book lock")
+                        .is_probe_candidate(&stable);
+                    if !probe_worthy {
+                        return;
+                    }
                     let unmapped: Vec<DeviceId> = {
                         let book = deps.book.lock().expect("address book lock");
                         slots
@@ -211,12 +239,15 @@ fn handle_command(slots: &mut HashMap<DeviceId, Slot>, deps: &DialerDeps, comman
                             .collect()
                     };
                     for device in unmapped {
-                        wake(slots, &device);
+                        wake(slots, deps, &device);
                     }
                 }
             }
         }
-        DialCommand::Inbound(device) => {
+        DialCommand::Inbound { device, addr } => {
+            if let Some(addr) = addr {
+                record_seen(deps, device, addr);
+            }
             if let Some(slot) = slots.get_mut(&device) {
                 if let Phase::Dialing { abort, .. } = &slot.phase {
                     abort.abort();
@@ -225,10 +256,10 @@ fn handle_command(slots: &mut HashMap<DeviceId, Slot>, deps: &DialerDeps, comman
             }
         }
         DialCommand::SessionEnded(device) => {
-            if let Some(slot) = slots.get_mut(&device) {
-                if let Phase::Connected(since) = slot.phase
-                    && since.elapsed() >= HEALTHY_SESSION
-                {
+            if let Some(slot) = slots.get_mut(&device)
+                && let Phase::Connected(since) = slot.phase
+            {
+                if since.elapsed() >= HEALTHY_SESSION {
                     slot.backoff.reset();
                 }
                 let delay = slot.backoff.take(random_unit());
@@ -238,7 +269,7 @@ fn handle_command(slots: &mut HashMap<DeviceId, Slot>, deps: &DialerDeps, comman
     }
 }
 
-fn wake(slots: &mut HashMap<DeviceId, Slot>, device: &DeviceId) {
+fn wake(slots: &mut HashMap<DeviceId, Slot>, deps: &DialerDeps, device: &DeviceId) {
     let Some(slot) = slots.get_mut(device) else {
         return;
     };
@@ -248,8 +279,31 @@ fn wake(slots: &mut HashMap<DeviceId, Slot>, device: &DeviceId) {
             *at = Instant::now();
         }
         Phase::Dialing { rewake, .. } => *rewake = true,
-        Phase::Connected(_) => {}
+        Phase::Connected(_) => {
+            if !deps.sessions.is_live(device) {
+                slot.backoff.reset();
+                slot.phase = Phase::Waiting(Instant::now());
+            }
+        }
     }
+}
+
+fn record_seen(deps: &DialerDeps, device: DeviceId, addr: SocketAddr) {
+    let now = now_unix_ms();
+    let stable = deps
+        .book
+        .lock()
+        .expect("address book lock")
+        .record_success(device, addr, now);
+    let store = deps.store.clone();
+    tokio::spawn(async move {
+        if let Err(e) = store
+            .note_device_seen(&device, now, &addr.to_string(), stable.as_deref())
+            .await
+        {
+            tracing::warn!("could not record device_seen: {e}");
+        }
+    });
 }
 
 fn dial_due(
@@ -295,7 +349,7 @@ fn dial_due(
     }
 }
 
-async fn handle_result(
+fn handle_result(
     slots: &mut HashMap<DeviceId, Slot>,
     deps: &DialerDeps,
     device: DeviceId,
@@ -312,25 +366,21 @@ async fn handle_result(
         Ok(link) => {
             let addr = link.selected_addr();
             if let Some(addr) = addr {
-                let now = now_unix_ms();
-                let stable = deps
-                    .book
-                    .lock()
-                    .expect("address book lock")
-                    .record_success(device, addr, now);
-                if let Err(e) = deps
-                    .store
-                    .note_device_seen(&device, now, &addr.to_string(), stable.as_deref())
-                    .await
-                {
-                    tracing::warn!("could not record device_seen: {e}");
-                }
+                record_seen(deps, device, addr);
             }
-            slot.phase = Phase::Connected(Instant::now());
-            deps.out
-                .send(DialedLink { device, link, addr })
-                .await
-                .is_ok()
+            match deps.out.try_send(DialedLink { device, link, addr }) {
+                Ok(()) => {
+                    slot.phase = Phase::Connected(Instant::now());
+                    true
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => {
+                    tracing::warn!("session handoff is full; redialing later");
+                    let delay = slot.backoff.take(random_unit());
+                    slot.phase = Phase::Waiting(Instant::now() + delay);
+                    true
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => false,
+            }
         }
         Err(reason) => {
             tracing::debug!("dial failed: {reason}");
