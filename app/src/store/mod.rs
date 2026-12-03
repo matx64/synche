@@ -370,6 +370,14 @@ impl Store {
         Ok(())
     }
 
+    pub async fn clear_device_tailscale(&self, device: &DeviceId) -> Result<(), StoreError> {
+        sqlx::query("UPDATE device_seen SET tailscale_id = NULL WHERE device = ?")
+            .bind(device.as_bytes().as_slice())
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn all_device_seen(&self) -> Result<Vec<DeviceSeen>, StoreError> {
         let rows =
             sqlx::query("SELECT device, last_seen, last_addr, tailscale_id FROM device_seen")

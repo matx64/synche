@@ -181,6 +181,14 @@ impl NetEndpoint {
         ports
     }
 
+    pub fn local_socket(&self) -> Option<SocketAddr> {
+        self.inner
+            .bound_sockets()
+            .iter()
+            .find(|s| s.is_ipv4())
+            .copied()
+    }
+
     pub fn id(&self) -> DeviceId {
         self.id
     }
@@ -246,8 +254,10 @@ struct CloseOnDrop(iroh::Endpoint);
 
 impl Drop for CloseOnDrop {
     fn drop(&mut self) {
-        let endpoint = self.0.clone();
-        tokio::spawn(async move { endpoint.close().await });
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let endpoint = self.0.clone();
+            handle.spawn(async move { endpoint.close().await });
+        }
     }
 }
 

@@ -1,8 +1,18 @@
+use super::dialer::is_wrong_key;
 use super::tailscale::{
     Notification, TailnetView, WhoisNode, parse_notification, parse_status, parse_whois,
     probe_candidates, whois_node,
 };
-use crate::identity::TailscaleNode;
+use crate::identity::{DeviceKey, TailscaleNode};
+use crate::net::endpoint::{EndpointOptions, NetEndpoint};
+use std::time::Duration;
+use tokio::time::timeout;
+
+async fn serve_incoming(ep: std::sync::Arc<NetEndpoint>) {
+    while let Some(handshake) = ep.next_connection().await {
+        drop(handshake);
+    }
+}
 
 const STATUS: &str = r#"{
   "Version": "1.82.0-t0123456789",
@@ -103,8 +113,8 @@ struct Row {
     check: fn(&Notification) -> bool,
 }
 
-#[test]
-fn tailscale_localapi_parsers() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tailscale_localapi_parsers() {
     let snapshot = parse_status(STATUS.as_bytes()).unwrap();
     assert!(snapshot.running);
     let local = snapshot.local.clone().unwrap();
@@ -323,4 +333,55 @@ fn tailscale_localapi_parsers() {
         "a tagged local node probes nothing"
     );
     assert!(probe_candidates(None, peers.iter()).is_empty());
+
+    let prober = std::sync::Arc::new(
+        NetEndpoint::bind_with(&DeviceKey::generate(), &EndpointOptions::new(0))
+            .await
+            .unwrap(),
+    );
+    let owner = std::sync::Arc::new(
+        NetEndpoint::bind_with(&DeviceKey::generate(), &EndpointOptions::new(0))
+            .await
+            .unwrap(),
+    );
+    let impostor = std::sync::Arc::new(
+        NetEndpoint::bind_with(&DeviceKey::generate(), &EndpointOptions::new(0))
+            .await
+            .unwrap(),
+    );
+    let owner_addr = owner.local_socket().unwrap();
+    let impostor_addr = impostor.local_socket().unwrap();
+    let owner_id = owner.id();
+    tokio::spawn(serve_incoming(owner.clone()));
+    tokio::spawn(serve_incoming(impostor.clone()));
+    let wrong = match timeout(
+        Duration::from_secs(5),
+        prober.connect(owner_id, &[impostor_addr]),
+    )
+    .await
+    .expect("the wrong-key dial completes")
+    {
+        Err(e) => e,
+        Ok(_) => panic!("the impostor must not answer the owner's id"),
+    };
+    assert!(
+        is_wrong_key(&wrong.to_string()),
+        "a dial to an address owned by another key classifies as wrong-key: {wrong}"
+    );
+    let clean_dialer = std::sync::Arc::new(
+        NetEndpoint::bind_with(&DeviceKey::generate(), &EndpointOptions::new(0))
+            .await
+            .unwrap(),
+    );
+    timeout(
+        Duration::from_secs(5),
+        clean_dialer.connect(owner_id, &[owner_addr]),
+    )
+    .await
+    .expect("the right-key dial completes")
+    .expect("the owner endpoint answers its own id");
+    owner.close().await;
+    impostor.close().await;
+    prober.close().await;
+    clean_dialer.close().await;
 }

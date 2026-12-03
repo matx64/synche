@@ -57,6 +57,7 @@ pub struct AddressBook {
     lan_order: Vec<DeviceId>,
     success: HashMap<DeviceId, Success>,
     mapped: BTreeMap<DeviceId, String>,
+    static_bad: HashSet<(DeviceId, SocketAddr)>,
     tailnet: TailnetView,
 }
 
@@ -71,6 +72,7 @@ impl AddressBook {
             lan_order: Vec::new(),
             success: HashMap::new(),
             mapped: BTreeMap::new(),
+            static_bad: HashSet::new(),
             tailnet: TailnetView::default(),
         }
     }
@@ -112,7 +114,38 @@ impl AddressBook {
         } else {
             self.statics.insert(device, parsed);
         }
+        self.static_bad.retain(|(d, _)| *d != device);
         StaticReport { rejected, over_cap }
+    }
+
+    pub fn flag_static_bad(&mut self, device: DeviceId, addr: SocketAddr) {
+        if self.static_bad.insert((device, addr)) {
+            tracing::warn!(
+                "static address {addr} answers with the wrong key; skipping it until the config changes"
+            );
+        }
+    }
+
+    pub fn drop_lan_addr(&mut self, device: &DeviceId, addr: SocketAddr) {
+        if let Some(entry) = self.lan.get_mut(device) {
+            entry.addrs.retain(|a| *a != addr);
+        }
+    }
+
+    pub fn unmap_device(&mut self, device: &DeviceId) {
+        self.mapped.remove(device);
+    }
+
+    pub fn node_addrs(&self, stable_id: &str) -> Vec<SocketAddr> {
+        self.tailnet
+            .node(stable_id)
+            .map(|n| {
+                n.ips
+                    .iter()
+                    .map(|ip| SocketAddr::new(*ip, self.sync_port))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub fn mark_trusted(&mut self, device: DeviceId) {
@@ -242,7 +275,9 @@ impl AddressBook {
             }
         };
         for addr in self.statics.get(device).into_iter().flatten() {
-            push(*addr, Source::Static);
+            if !self.static_bad.contains(&(*device, *addr)) {
+                push(*addr, Source::Static);
+            }
         }
         if let Some(success) = self.success.get(device)
             && now_ms - success.at_ms < LAST_SUCCESS_TTL_MS

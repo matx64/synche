@@ -1,4 +1,5 @@
 use super::SharedBook;
+use super::book::{Candidate, Source};
 use crate::identity::now_unix_ms;
 use crate::model::DeviceId;
 use crate::net::endpoint::{NetEndpoint, probe_connect};
@@ -11,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::AbortHandle;
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 pub const BACKOFF_START: Duration = Duration::from_secs(1);
 pub const BACKOFF_MAX: Duration = Duration::from_secs(60);
@@ -22,6 +23,7 @@ pub const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 pub const CONNECTED_GRACE: Duration = SWEEP_INTERVAL;
 pub const PROBE_CONCURRENCY: usize = 4;
 pub const PROBE_SWEEP_TIMEOUT: Duration = Duration::from_secs(20);
+pub const WRONG_KEY_COOLDOWN: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy)]
 pub struct Backoff {
@@ -125,6 +127,9 @@ enum SeenNote {
     ClearAddr {
         device: DeviceId,
     },
+    ClearMapping {
+        device: DeviceId,
+    },
 }
 
 struct Ctx {
@@ -152,7 +157,12 @@ impl Slot {
     }
 }
 
-type DialResult = (DeviceId, Result<IrohLink, String>);
+type DialResult = (DeviceId, Result<IrohLink, DialFailure>);
+
+struct DialFailure {
+    reason: String,
+    min_wait: Option<Duration>,
+}
 
 pub async fn run(deps: DialerDeps, mut commands: mpsc::UnboundedReceiver<DialCommand>) {
     let (seen_tx, mut seen_rx) = mpsc::channel::<SeenNote>(128);
@@ -171,6 +181,7 @@ pub async fn run(deps: DialerDeps, mut commands: mpsc::UnboundedReceiver<DialCom
                         .await
                 }
                 SeenNote::ClearAddr { device } => store.clear_device_addr(&device).await,
+                SeenNote::ClearMapping { device } => store.clear_device_tailscale(&device).await,
             };
             if let Err(e) = result {
                 tracing::warn!("could not record device_seen: {e}");
@@ -260,7 +271,7 @@ fn handle_command(slots: &mut HashMap<DeviceId, Slot>, ctx: &Ctx, command: DialC
         DialCommand::WakeAll => {
             let devices: Vec<DeviceId> = slots.keys().copied().collect();
             for device in devices {
-                wake(slots, ctx, &device);
+                poke(slots, &device);
             }
         }
         DialCommand::TailnetOnline(stable) => {
@@ -294,7 +305,7 @@ fn handle_command(slots: &mut HashMap<DeviceId, Slot>, ctx: &Ctx, command: DialC
                     .collect()
             };
             for device in probe_eligible {
-                wake(slots, ctx, &device);
+                poke(slots, &device);
             }
         }
         DialCommand::Inbound { device, addr } => {
@@ -341,6 +352,14 @@ fn wake(slots: &mut HashMap<DeviceId, Slot>, ctx: &Ctx, device: &DeviceId) {
     }
 }
 
+fn poke(slots: &mut HashMap<DeviceId, Slot>, device: &DeviceId) {
+    if let Some(slot) = slots.get_mut(device)
+        && let Phase::Waiting(at) = &mut slot.phase
+    {
+        *at = Instant::now();
+    }
+}
+
 fn record_seen(ctx: &Ctx, device: DeviceId, addr: SocketAddr) {
     let now = now_unix_ms();
     let stable = ctx
@@ -376,22 +395,19 @@ fn dial_due(
             slot.phase = Phase::Connected(now);
             continue;
         }
-        let addrs: Vec<SocketAddr> = ctx
+        let candidates: Vec<Candidate> = ctx
             .deps
             .book
             .lock()
             .expect("address book lock")
-            .candidates(device, now_unix_ms())
-            .into_iter()
-            .map(|c| c.addr)
-            .collect();
+            .candidates(device, now_unix_ms());
         let endpoint = ctx.deps.endpoint.clone();
         let book = ctx.deps.book.clone();
         let seen_tx = ctx.seen_tx.clone();
         let tx = results.clone();
         let device = *device;
         let task = tokio::spawn(async move {
-            let result = dial_device(&endpoint, &book, &seen_tx, device, addrs).await;
+            let result = dial_device(&endpoint, &book, &seen_tx, device, candidates).await;
             let _ = tx.send((device, result));
         });
         slot.phase = Phase::Dialing {
@@ -401,8 +417,18 @@ fn dial_due(
     }
 }
 
-fn is_wrong_key(reason: &str) -> bool {
+pub(crate) fn is_wrong_key(reason: &str) -> bool {
     reason.contains("invalid peer certificate") || reason.contains("UnknownIssuer")
+}
+
+struct AbortAll(Vec<tokio::task::JoinHandle<()>>);
+
+impl Drop for AbortAll {
+    fn drop(&mut self) {
+        for handle in &self.0 {
+            handle.abort();
+        }
+    }
 }
 
 async fn dial_device(
@@ -410,29 +436,117 @@ async fn dial_device(
     book: &SharedBook,
     seen_tx: &mpsc::Sender<SeenNote>,
     device: DeviceId,
-    addrs: Vec<SocketAddr>,
-) -> Result<IrohLink, String> {
-    if addrs.is_empty() {
-        let Some(winner) = probe_sweep(book, device).await else {
-            return Err("no addresses and no probe candidates".to_string());
-        };
-        return adopt_probe(endpoint, book, seen_tx, device, winner).await;
-    }
-    let error = match main_dial(endpoint, device, &addrs).await {
-        Ok(link) => return Ok(link),
-        Err(reason) => reason,
+    candidates: Vec<Candidate>,
+) -> Result<IrohLink, DialFailure> {
+    let mut clean: Option<Vec<SocketAddr>> = None;
+    let failure = if candidates.is_empty() {
+        DialFailure {
+            reason: "no addresses and no probe candidates".to_string(),
+            min_wait: None,
+        }
+    } else {
+        let addrs: Vec<SocketAddr> = candidates.iter().map(|c| c.addr).collect();
+        match main_dial(endpoint, device, &addrs).await {
+            Ok(link) => return Ok(link),
+            Err(reason) => {
+                tracing::debug!("dial failed: {reason}");
+                if is_wrong_key(&reason) {
+                    book.lock()
+                        .expect("address book lock")
+                        .clear_success(&device);
+                    let _ = seen_tx.send(SeenNote::ClearAddr { device }).await;
+                    let (set, emptied) =
+                        verify_candidates(book, seen_tx, device, &candidates).await;
+                    clean = Some(set);
+                    DialFailure {
+                        reason,
+                        min_wait: emptied.then_some(WRONG_KEY_COOLDOWN),
+                    }
+                } else {
+                    DialFailure {
+                        reason,
+                        min_wait: None,
+                    }
+                }
+            }
+        }
     };
-    tracing::debug!("dial failed, falling back to probing: {error}");
-    if is_wrong_key(&error) {
-        book.lock()
-            .expect("address book lock")
-            .clear_success(&device);
-        let _ = seen_tx.send(SeenNote::ClearAddr { device }).await;
-    }
     if let Some(winner) = probe_sweep(book, device).await {
         return adopt_probe(endpoint, book, seen_tx, device, winner).await;
     }
-    Err(error)
+    match clean {
+        Some(set) if !set.is_empty() => {
+            main_dial(endpoint, device, &set)
+                .await
+                .map_err(|reason| DialFailure {
+                    reason,
+                    min_wait: None,
+                })
+        }
+        _ => Err(failure),
+    }
+}
+
+async fn verify_candidates(
+    book: &SharedBook,
+    seen_tx: &mpsc::Sender<SeenNote>,
+    device: DeviceId,
+    candidates: &[Candidate],
+) -> (Vec<SocketAddr>, bool) {
+    let permits = Arc::new(Semaphore::new(PROBE_CONCURRENCY));
+    let (tx, mut rx) = mpsc::channel::<(Candidate, bool)>(candidates.len());
+    let mut tasks = Vec::new();
+    for candidate in candidates.iter().cloned() {
+        let permits = permits.clone();
+        let tx = tx.clone();
+        let addr = candidate.addr;
+        tasks.push(tokio::spawn(async move {
+            let _permit = permits.acquire_owned().await;
+            let wrong = match probe_connect(device, addr).await {
+                Ok(()) => false,
+                Err(e) => is_wrong_key(&e.to_string()),
+            };
+            let _ = tx.send((candidate, wrong)).await;
+        }));
+    }
+    drop(tx);
+    let _abort = AbortAll(tasks);
+    let deadline = Instant::now() + PROBE_SWEEP_TIMEOUT;
+    let mut clean = Vec::new();
+    let mut stale_mapping = false;
+    loop {
+        let item = timeout_at(deadline, rx.recv()).await.unwrap_or_default();
+        let Some((candidate, wrong)) = item else {
+            break;
+        };
+        if !wrong {
+            clean.push(candidate.addr);
+            continue;
+        }
+        tracing::debug!("candidate {} answered with the wrong key", candidate.addr);
+        match candidate.source {
+            Source::LastSuccess => {}
+            Source::Static => {
+                book.lock()
+                    .expect("address book lock")
+                    .flag_static_bad(device, candidate.addr);
+            }
+            Source::LanMdns => {
+                book.lock()
+                    .expect("address book lock")
+                    .drop_lan_addr(&device, candidate.addr);
+            }
+            Source::Tailscale => stale_mapping = true,
+        }
+    }
+    if stale_mapping {
+        book.lock()
+            .expect("address book lock")
+            .unmap_device(&device);
+        let _ = seen_tx.send(SeenNote::ClearMapping { device }).await;
+    }
+    let emptied = clean.is_empty();
+    (clean, emptied)
 }
 
 async fn probe_sweep(book: &SharedBook, device: DeviceId) -> Option<(String, SocketAddr)> {
@@ -463,11 +577,8 @@ async fn probe_sweep(book: &SharedBook, device: DeviceId) -> Option<(String, Soc
         }));
     }
     drop(tx);
-    let winner = timeout(PROBE_SWEEP_TIMEOUT, rx.recv()).await.ok().flatten();
-    for task in tasks {
-        task.abort();
-    }
-    winner
+    let _abort = AbortAll(tasks);
+    timeout(PROBE_SWEEP_TIMEOUT, rx.recv()).await.ok().flatten()
 }
 
 async fn adopt_probe(
@@ -476,32 +587,35 @@ async fn adopt_probe(
     seen_tx: &mpsc::Sender<SeenNote>,
     device: DeviceId,
     winner: (String, SocketAddr),
-) -> Result<IrohLink, String> {
+) -> Result<IrohLink, DialFailure> {
     let (stable, addr) = winner;
     tracing::debug!("device {device} probed to node {stable} via {addr}");
     let now = now_unix_ms();
-    book.lock()
-        .expect("address book lock")
-        .record_success(device, addr, now);
     let _ = seen_tx
         .send(SeenNote::Note {
             device,
             at_ms: now,
             addr: addr.to_string(),
-            stable: Some(stable),
+            stable: Some(stable.clone()),
         })
         .await;
-    let mapped: Vec<SocketAddr> = book
-        .lock()
-        .expect("address book lock")
-        .candidates(&device, now_unix_ms())
-        .into_iter()
-        .map(|c| c.addr)
-        .collect();
-    if mapped.is_empty() {
-        return Err("probe succeeded but no candidate addresses".to_string());
+    let node_addrs: Vec<SocketAddr> = {
+        let mut book = book.lock().expect("address book lock");
+        book.record_success(device, addr, now);
+        book.node_addrs(&stable)
+    };
+    if node_addrs.is_empty() {
+        return Err(DialFailure {
+            reason: "probe succeeded but the node left the view".to_string(),
+            min_wait: None,
+        });
     }
-    main_dial(endpoint, device, &mapped).await
+    main_dial(endpoint, device, &node_addrs)
+        .await
+        .map_err(|reason| DialFailure {
+            reason,
+            min_wait: None,
+        })
 }
 
 async fn main_dial(
@@ -520,7 +634,7 @@ fn handle_result(
     slots: &mut HashMap<DeviceId, Slot>,
     ctx: &Ctx,
     device: DeviceId,
-    result: Result<IrohLink, String>,
+    result: Result<IrohLink, DialFailure>,
 ) -> bool {
     let Some(slot) = slots.get_mut(&device) else {
         return true;
@@ -549,15 +663,18 @@ fn handle_result(
                 Err(mpsc::error::TrySendError::Closed(_)) => false,
             }
         }
-        Err(reason) => {
-            tracing::debug!("dial failed: {reason}");
-            if rewake {
+        Err(failure) => {
+            tracing::debug!("dial failed: {}", failure.reason);
+            let mut delay = if rewake {
                 slot.backoff.reset();
-                slot.phase = Phase::Waiting(Instant::now());
+                Duration::ZERO
             } else {
-                let delay = slot.backoff.take(random_unit());
-                slot.phase = Phase::Waiting(Instant::now() + delay);
+                slot.backoff.take(random_unit())
+            };
+            if let Some(min_wait) = failure.min_wait {
+                delay = delay.max(min_wait);
             }
+            slot.phase = Phase::Waiting(Instant::now() + delay);
             true
         }
     }
