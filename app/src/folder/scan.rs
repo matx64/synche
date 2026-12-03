@@ -19,13 +19,47 @@ pub(crate) enum DirKey {
     Dir(RelativePath),
 }
 
-impl DirKey {
-    fn join(&self, name: &std::ffi::OsStr) -> Option<RelativePath> {
+pub(crate) enum NameProblem {
+    NotUtf8(String),
+    NotNfc(RelativePath),
+    Invalid(String),
+}
+
+impl NameProblem {
+    fn describe(&self) -> (Option<RelativePath>, String) {
         match self {
-            DirKey::Root => RelativePath::try_from(name.to_string_lossy().to_string()).ok(),
-            DirKey::Dir(dir) => {
-                RelativePath::try_from(format!("{}/{}", dir.as_str(), name.to_string_lossy())).ok()
-            }
+            NameProblem::NotUtf8(name) => (
+                RelativePath::try_new(name).ok(),
+                format!("{SCAN_ERROR_PREFIX}name {name:?} is not valid UTF-8; skipped"),
+            ),
+            NameProblem::NotNfc(path) => (
+                Some(path.clone()),
+                format!("{SCAN_ERROR_PREFIX}name is not NFC-normalized on disk; skipped"),
+            ),
+            NameProblem::Invalid(name) => (
+                None,
+                format!("{SCAN_ERROR_PREFIX}name {name:?} is not a valid sync path; skipped"),
+            ),
+        }
+    }
+}
+
+pub(crate) const SCAN_ERROR_PREFIX: &str = "scan: ";
+
+impl DirKey {
+    fn join(&self, name: &std::ffi::OsStr) -> Result<RelativePath, NameProblem> {
+        let lossy = name.to_string_lossy();
+        let joined = match self {
+            DirKey::Root => lossy.to_string(),
+            DirKey::Dir(dir) => format!("{}/{}", dir.as_str(), lossy),
+        };
+        if name.to_str().is_none() {
+            return Err(NameProblem::NotUtf8(joined));
+        }
+        match RelativePath::try_new(&joined) {
+            Ok(path) if path.as_str() == joined => Ok(path),
+            Ok(path) => Err(NameProblem::NotNfc(path)),
+            Err(_) => Err(NameProblem::Invalid(joined)),
         }
     }
 }
@@ -54,6 +88,39 @@ impl Scope {
             Scope::File(root) => path == root,
         }
     }
+
+    fn path(&self) -> Option<&RelativePath> {
+        match self {
+            Scope::All => None,
+            Scope::Under(path) | Scope::File(path) => Some(path),
+        }
+    }
+}
+
+const MAX_HINT_SCOPES: usize = 256;
+
+fn coalesce_scopes(mut scopes: Vec<Scope>) -> Vec<Scope> {
+    scopes.sort_by(|a, b| {
+        let (a, b) = (a.path(), b.path());
+        a.map(|p| p.as_str().len())
+            .cmp(&b.map(|p| p.as_str().len()))
+            .then_with(|| a.map(|p| p.as_str()).cmp(&b.map(|p| p.as_str())))
+    });
+    let mut kept: Vec<Scope> = Vec::new();
+    for scope in scopes {
+        let Some(path) = scope.path() else {
+            return vec![Scope::All];
+        };
+        let covered = kept.iter().any(|existing| match existing {
+            Scope::Under(dir) => path.starts_with_dir(dir),
+            Scope::File(file) => path == file,
+            Scope::All => true,
+        });
+        if !covered {
+            kept.push(scope);
+        }
+    }
+    kept
 }
 
 #[derive(Debug)]
@@ -71,7 +138,11 @@ pub(crate) enum StatContent {
     },
     Directory,
     Symlink(String),
-    Other,
+}
+
+pub(crate) enum ContentProblem {
+    Unsupported,
+    Io(String),
 }
 
 impl StatContent {
@@ -79,7 +150,7 @@ impl StatContent {
         match self {
             StatContent::Directory => Kind::Dir,
             StatContent::Symlink(_) => Kind::Symlink,
-            _ => Kind::File,
+            StatContent::Regular { .. } => Kind::File,
         }
     }
 
@@ -97,7 +168,6 @@ impl StatContent {
             StatContent::Symlink(target) => {
                 row.kind == Kind::Symlink && row.symlink_target.as_deref() == Some(target.as_str())
             }
-            StatContent::Other => false,
         }
     }
 }
@@ -121,14 +191,21 @@ pub(crate) struct WalkOutput {
     pub(crate) to_flag: Vec<RelativePath>,
     pub(crate) ignored_skipped: usize,
     pub(crate) warnings: Vec<String>,
+    pub(crate) item_errors: Vec<(RelativePath, String)>,
 }
 
 pub(crate) struct WalkInput {
     pub(crate) root: PathBuf,
     pub(crate) ignore_rules: IgnoreRules,
     pub(crate) live: HashMap<RelativePath, (FileInfo, Option<FileSignature>)>,
-    pub(crate) scope: Scope,
+    pub(crate) scopes: Vec<Scope>,
     pub(crate) root_dev: u64,
+}
+
+impl WalkInput {
+    fn covers(&self, path: &RelativePath) -> bool {
+        self.scopes.iter().any(|scope| scope.covers(path))
+    }
 }
 
 impl FolderActor {
@@ -268,18 +345,11 @@ impl FolderActor {
         GuardResult::Proceed
     }
 
-    pub(crate) async fn run_scan(&mut self, hint: Option<RelativePath>) {
+    pub(crate) async fn run_scan(&mut self, hints: Option<Vec<RelativePath>>) {
         let root = match DirHandle::open_root(&self.ctx.root) {
             Ok(root) => root,
             Err(_) => {
                 self.pause("root missing").await;
-                return;
-            }
-        };
-        let snapshot = match marker::read_through(&root) {
-            Ok(state) => state,
-            Err(_) => {
-                self.pause("marker unreadable").await;
                 return;
             }
         };
@@ -296,6 +366,13 @@ impl FolderActor {
                 return;
             }
         }
+        let snapshot = match marker::read_through(&root) {
+            Ok(state) => state,
+            Err(_) => {
+                self.pause("marker unreadable").await;
+                return;
+            }
+        };
         let root_dev = match root.stat() {
             Ok(stat) => stat.dev,
             Err(_) => {
@@ -303,7 +380,12 @@ impl FolderActor {
                 return;
             }
         };
-        let rows = match self.store.files_for_folder(self.folder_id()).await {
+        let scopes = match hints {
+            None => vec![Scope::All],
+            Some(paths) => self.scopes_for_hints(paths).await,
+        };
+        let scope_list = scopes.clone();
+        let rows = match self.load_scope_rows(&scopes).await {
             Ok(rows) => rows,
             Err(e) => {
                 tracing::warn!("scan could not read the index: {e}");
@@ -335,30 +417,14 @@ impl FolderActor {
             }
             live.insert(stored.file.path.clone(), (stored.file, stored.local_sig));
         }
-        let scope = match &hint {
-            None => Scope::All,
-            Some(path) => match lstat(&self.ctx.abs(path)) {
-                Ok(stat) if stat.is_dir() => Scope::Under(path.clone()),
-                Ok(_) => Scope::File(path.clone()),
-                Err(_)
-                    if live
-                        .get(path)
-                        .is_some_and(|(file, _)| file.kind == Kind::Dir) =>
-                {
-                    Scope::Under(path.clone())
-                }
-                Err(_) => Scope::File(path.clone()),
-            },
-        };
         let root_path = self.ctx.root.clone();
         let ignore_rules = self.ignore_rules.clone();
-        let full = hint.is_none();
         let walk = tokio::task::spawn_blocking(move || {
             run_walk(WalkInput {
                 root: root_path,
                 ignore_rules,
                 live,
-                scope,
+                scopes,
                 root_dev,
             })
         })
@@ -373,8 +439,73 @@ impl FolderActor {
         for warning in &walk.warnings {
             tracing::warn!("folder {}: {warning}", self.ctx.spec.name);
         }
-        self.finish_scan(&root, &snapshot, walk, full, flagged_unignore)
+        self.finish_scan(&root, &snapshot, walk, &scope_list, flagged_unignore)
             .await;
+    }
+
+    async fn scopes_for_hints(&self, paths: Vec<RelativePath>) -> Vec<Scope> {
+        let mut scopes = Vec::with_capacity(paths.len());
+        for path in paths {
+            let scope = match lstat(&self.ctx.abs(&path)) {
+                Ok(stat) if stat.is_dir() => Scope::Under(path),
+                Ok(_) => Scope::File(path),
+                Err(_) => {
+                    let was_dir = matches!(
+                        self.store.get_file(self.folder_id(), &path).await,
+                        Ok(Some(row)) if row.file.kind == Kind::Dir
+                    );
+                    if was_dir {
+                        Scope::Under(path)
+                    } else {
+                        Scope::File(path)
+                    }
+                }
+            };
+            scopes.push(scope);
+        }
+        let scopes = coalesce_scopes(scopes);
+        if scopes.len() > MAX_HINT_SCOPES {
+            return vec![Scope::All];
+        }
+        scopes
+    }
+
+    async fn load_scope_rows(
+        &self,
+        scopes: &[Scope],
+    ) -> Result<Vec<crate::store::FileRow>, StoreError> {
+        if matches!(scopes, [Scope::All]) {
+            return self.store.files_for_folder(self.folder_id()).await;
+        }
+        let mut by_path: HashMap<RelativePath, crate::store::FileRow> = HashMap::new();
+        for scope in scopes {
+            let Some(path) = scope.path() else {
+                continue;
+            };
+            let mut wanted = vec![path.clone()];
+            let mut current = path.as_str();
+            while let Some(i) = current.rfind('/') {
+                current = &current[..i];
+                if let Ok(ancestor) = RelativePath::try_from(current) {
+                    wanted.push(ancestor);
+                }
+            }
+            for wanted_path in wanted {
+                if let Some(row) = self.store.get_file(self.folder_id(), &wanted_path).await? {
+                    by_path.insert(row.file.path.clone(), row);
+                }
+            }
+            if matches!(scope, Scope::Under(_)) {
+                for row in self
+                    .store
+                    .files_under_prefix(self.folder_id(), path)
+                    .await?
+                {
+                    by_path.insert(row.file.path.clone(), row);
+                }
+            }
+        }
+        Ok(by_path.into_values().collect())
     }
 
     async fn finish_scan(
@@ -382,9 +513,11 @@ impl FolderActor {
         root: &DirHandle,
         snapshot: &MarkerState,
         walk: WalkOutput,
-        full: bool,
+        scopes: &[Scope],
         flagged_unignore: Vec<(RelativePath, FileInfo, Option<FileSignature>)>,
     ) {
+        let full = matches!(scopes, [Scope::All]);
+        self.sync_scan_errors(&walk.item_errors, scopes).await;
         let completed = !walk
             .warnings
             .iter()
@@ -527,18 +660,84 @@ impl FolderActor {
             );
             return;
         }
+        self.reapply_needs_for(&authored_paths).await;
         if completed && full {
             super::commit::sweep_parked_after_rescan(&self.ctx.parked_dir(), &self.needs).ok();
             self.sync_watcher(&walk.found_dirs, true);
-            self.try_generation_bump().await;
         } else if completed {
             self.sync_watcher(&walk.found_dirs, false);
+        }
+        if completed && (!authored_paths.is_empty() || full) {
+            self.try_generation_bump().await;
         }
         if matches!(self.state, super::FolderStateKind::Scanning) {
             self.mark_active();
             self.ctx.bump_epoch();
         }
         self.publish_max_seq();
+    }
+
+    async fn sync_scan_errors(&mut self, found: &[(RelativePath, String)], scopes: &[Scope]) {
+        let reported: HashSet<&RelativePath> = found.iter().map(|(path, _)| path).collect();
+        let stale: Vec<RelativePath> = self
+            .item_errors
+            .iter()
+            .filter(|(path, text)| {
+                text.starts_with(SCAN_ERROR_PREFIX)
+                    && !reported.contains(path)
+                    && scopes.iter().any(|scope| scope.covers(path))
+            })
+            .map(|(path, _)| path.clone())
+            .collect();
+        let fresh: Vec<&(RelativePath, String)> = found
+            .iter()
+            .filter(|(path, text)| self.item_errors.get(path) != Some(text))
+            .collect();
+        if stale.is_empty() && fresh.is_empty() {
+            return;
+        }
+        let now_ms = self.wall_now_ms();
+        let Ok(mut tx) = self.store.begin_folder_tx(self.folder_id()).await else {
+            return;
+        };
+        for path in &stale {
+            if tx.delete_item_error(path).await.is_err() {
+                return;
+            }
+        }
+        for (path, text) in &fresh {
+            if tx.put_item_error(path, text, now_ms).await.is_err() {
+                return;
+            }
+        }
+        if tx.commit().await.is_err() {
+            return;
+        }
+        for path in stale {
+            self.item_errors.remove(&path);
+        }
+        for (path, text) in fresh {
+            self.item_errors.insert(path.clone(), text.clone());
+        }
+    }
+
+    async fn reapply_needs_for(&mut self, paths: &HashSet<RelativePath>) {
+        let targets: Vec<FileInfo> = paths
+            .iter()
+            .filter_map(|path| self.needs.get(path))
+            .filter(|tracked| {
+                matches!(
+                    tracked.row.state.as_str(),
+                    super::needs::STATE_PULL
+                        | super::needs::STATE_BLOCKED
+                        | super::needs::STATE_FAILED
+                )
+            })
+            .map(|tracked| tracked.row.target.clone())
+            .collect();
+        for target in targets {
+            self.reapply(target).await;
+        }
     }
 
     async fn commit_scan_chunk(
@@ -548,20 +747,10 @@ impl FolderActor {
         final_full_chunk: bool,
         root: &DirHandle,
     ) -> Result<(), StoreError> {
-        let mut seqs = Vec::with_capacity(chunk.len());
-        for _ in 0..chunk.len() {
-            seqs.push(self.alloc_seq());
-        }
+        let seqs = self.alloc_seqs(chunk.len());
         let now_ms = self.wall_now_ms();
         let mut tx = self.store.begin_folder_tx(self.folder_id()).await?;
-        let writes: Vec<crate::store::FileWrite> = chunk
-            .iter()
-            .map(|row| crate::store::FileWrite {
-                file: row.file.clone(),
-                local_sig: row.local_sig,
-                ignored: Some(row.ignored),
-            })
-            .collect();
+        let writes: Vec<crate::store::FileWrite> = chunk.iter().map(IndexRow::as_write).collect();
         tx.put_files(&writes, &seqs, now_ms).await?;
         if final_full_chunk && !drops.is_empty() {
             tx.drop_rows(drops).await?;
@@ -609,7 +798,6 @@ impl FolderActor {
             StatContent::Regular { hash, executable } => (Some(*hash), None, *executable),
             StatContent::Directory => (None, None, false),
             StatContent::Symlink(target) => (None, Some(target.clone()), false),
-            StatContent::Other => (None, None, false),
         };
         Ok(FileInfo {
             path: rel.clone(),
@@ -661,45 +849,54 @@ pub(crate) fn run_walk(input: WalkInput) -> WalkOutput {
         to_flag: Vec::new(),
         ignored_skipped: 0,
         warnings: Vec::new(),
+        item_errors: Vec::new(),
     };
-    if let Scope::Under(path) | Scope::File(path) = &input.scope {
-        let is_dir = matches!(input.scope, Scope::Under(_));
+    for scope in &input.scopes {
+        walk_scope(&input, scope, &mut output);
+    }
+    collect_unseen(&input, &mut output);
+    output
+}
+
+fn walk_scope(input: &WalkInput, scope: &Scope, output: &mut WalkOutput) {
+    if let Scope::Under(path) | Scope::File(path) = scope {
+        let is_dir = matches!(scope, Scope::Under(_));
         if input
             .ignore_rules
             .decide(&input.root, path, is_dir, &mut ChainCache::new())
             .is_ignored()
         {
-            return output;
+            return;
         }
     }
-    match &input.scope {
+    match scope {
         Scope::All => {
             let root_handle = match DirHandle::open_root(&input.root) {
                 Ok(handle) => handle,
                 Err(e) => {
                     output.warnings.push(format!("walk error at root: {e}"));
-                    return output;
+                    return;
                 }
             };
-            walk_dir(&input, &root_handle, &DirKey::Root, &mut output, 0);
+            walk_dir(input, &root_handle, &DirKey::Root, output, 0);
         }
         Scope::Under(path) => match open_dir_at(&input.root, path) {
             Ok(handle) => {
-                output.listed_ok.insert(DirKey::Dir(path.clone()));
-                walk_dir(&input, &handle, &DirKey::Dir(path.clone()), &mut output, 0);
+                output.found_dirs.push(input.root.join(path.as_str()));
+                walk_dir(input, &handle, &DirKey::Dir(path.clone()), output, 0);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                probe_entry(&input, path, &mut output);
+                probe_entry(input, path, output);
             }
             Err(e) => {
                 output.warnings.push(format!("walk error at {path}: {e}"));
-                return output;
+                output
+                    .item_errors
+                    .push((path.clone(), format!("{SCAN_ERROR_PREFIX}{e}")));
             }
         },
-        Scope::File(path) => probe_entry(&input, path, &mut output),
+        Scope::File(path) => probe_entry(input, path, output),
     }
-    collect_unseen(&input, &mut output);
-    output
 }
 
 fn probe_entry(input: &WalkInput, path: &RelativePath, output: &mut WalkOutput) {
@@ -748,7 +945,7 @@ fn collect_unseen(input: &WalkInput, output: &mut WalkOutput) {
     let mut missing_dirs: HashSet<RelativePath> = HashSet::new();
     let mut unseen: Vec<(&RelativePath, &FileInfo)> = Vec::new();
     for (path, (file, _)) in &input.live {
-        if file.deleted || output.seen.contains(path) || !input.scope.covers(path) {
+        if file.deleted || output.seen.contains(path) || !input.covers(path) {
             continue;
         }
         if input
@@ -831,14 +1028,27 @@ fn walk_dir(
                 DirKey::Dir(path) => path.as_str().to_string(),
             };
             output.warnings.push(format!("walk error at {where_}: {e}"));
+            if let DirKey::Dir(path) = key {
+                output
+                    .item_errors
+                    .push((path.clone(), format!("{SCAN_ERROR_PREFIX}{e}")));
+            }
             return;
         }
     };
     output.listed_ok.insert(key.clone());
     let mut cache = ChainCache::new();
     for (name, stat) in entries {
-        let Some(child_rel) = key.join(&name) else {
-            continue;
+        let child_rel = match key.join(&name) {
+            Ok(child_rel) => child_rel,
+            Err(problem) => {
+                let (path, message) = problem.describe();
+                output.warnings.push(format!("warning: {message}"));
+                if let Some(path) = path {
+                    output.item_errors.push((path, message));
+                }
+                continue;
+            }
         };
         let is_dir = stat.as_ref().is_some_and(StatInfo::is_dir);
         if super::is_permanently_excluded(&child_rel)
@@ -888,6 +1098,9 @@ fn walk_child_dir(
             output
                 .warnings
                 .push(format!("walk error at {child_rel}: {e}"));
+            output
+                .item_errors
+                .push((child_rel, format!("{SCAN_ERROR_PREFIX}{e}")));
             return;
         }
     };
@@ -957,14 +1170,28 @@ fn diff_entry(input: &WalkInput, rel: RelativePath, stat: &StatInfo, output: &mu
     {
         return;
     }
-    let content = stat_content(&input.root, &rel, stat);
+    let content = match stat_content(&input.root, &rel, stat) {
+        Ok(content) => content,
+        Err(ContentProblem::Unsupported) => {
+            if base.as_ref().is_some_and(|row| !row.deleted) {
+                output.item_errors.push((
+                    rel,
+                    format!("{SCAN_ERROR_PREFIX}unsupported file type; the row is unchanged"),
+                ));
+            }
+            return;
+        }
+        Err(ContentProblem::Io(e)) => {
+            output
+                .item_errors
+                .push((rel, format!("{SCAN_ERROR_PREFIX}{e}")));
+            return;
+        }
+    };
     if let Some(base) = &base
         && content.matches_row(base)
     {
         output.refresh.push((rel, stat.sig()));
-        return;
-    }
-    if matches!(content, StatContent::Other) && base.is_none() {
         return;
     }
     output.pending.push(PendingChange {
@@ -977,24 +1204,27 @@ fn diff_entry(input: &WalkInput, rel: RelativePath, stat: &StatInfo, output: &mu
     });
 }
 
-fn stat_content(root: &std::path::Path, rel: &RelativePath, stat: &StatInfo) -> StatContent {
+fn stat_content(
+    root: &std::path::Path,
+    rel: &RelativePath,
+    stat: &StatInfo,
+) -> Result<StatContent, ContentProblem> {
     if stat.is_dir() {
-        return StatContent::Directory;
+        return Ok(StatContent::Directory);
     }
+    let abs = root.join(rel.as_str());
     if stat.is_symlink() {
-        return match std::fs::read_link(root.join(rel.as_str())) {
-            Ok(target) => StatContent::Symlink(target.to_string_lossy().to_string()),
-            Err(_) => StatContent::Other,
-        };
+        return std::fs::read_link(&abs)
+            .map(|target| StatContent::Symlink(target.to_string_lossy().to_string()))
+            .map_err(|e| ContentProblem::Io(e.to_string()));
     }
     if stat.is_regular() {
-        return match compute_hash_blocking(&root.join(rel.as_str())) {
-            Ok(hashed) => StatContent::Regular {
+        return compute_hash_blocking(&abs)
+            .map(|hashed| StatContent::Regular {
                 hash: hashed.hash,
                 executable: stat.executable(),
-            },
-            Err(_) => StatContent::Other,
-        };
+            })
+            .map_err(|e| ContentProblem::Io(e.to_string()));
     }
-    StatContent::Other
+    Err(ContentProblem::Unsupported)
 }

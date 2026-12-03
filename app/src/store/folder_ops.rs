@@ -114,21 +114,50 @@ impl Store {
     }
 
     pub async fn files_for_folder(&self, folder_id: FolderId) -> Result<Vec<FileRow>, StoreError> {
-        self.files_above_seq(folder_id, 0).await
+        self.files_above_seq(folder_id, 0, i64::MAX).await
     }
 
     pub async fn files_above_seq(
         &self,
         folder_id: FolderId,
         seq: u64,
+        limit: i64,
     ) -> Result<Vec<FileRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT path, kind, size, mtime_ns, executable, hash, symlink_target, deleted,
                     version, modified_by, seq, local_sig, ignored, tombstoned_at
-             FROM files WHERE folder_id = ? AND seq > ? ORDER BY seq",
+             FROM files WHERE folder_id = ? AND seq > ? ORDER BY seq LIMIT ?",
         )
         .bind(folder_to_blob(folder_id).as_slice())
         .bind(seq as i64)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in &rows {
+            out.push(file_row_from_row(row)?);
+        }
+        Ok(out)
+    }
+
+    pub async fn files_under_prefix(
+        &self,
+        folder_id: FolderId,
+        prefix: &RelativePath,
+    ) -> Result<Vec<FileRow>, StoreError> {
+        let pattern = format!("{}/", prefix.as_str());
+        let rows = sqlx::query(
+            "SELECT path, kind, size, mtime_ns, executable, hash, symlink_target, deleted,
+                    version, modified_by, seq, local_sig, ignored, tombstoned_at
+             FROM files WHERE folder_id = ? AND path >= ? AND path < ?
+               AND length(path) > ? AND substr(path, 1, ?) = ?",
+        )
+        .bind(folder_to_blob(folder_id).as_slice())
+        .bind(&pattern)
+        .bind(format!("{}0", prefix.as_str()))
+        .bind(pattern.len() as i64)
+        .bind(pattern.len() as i64)
+        .bind(&pattern)
         .fetch_all(&self.pool)
         .await?;
         let mut out = Vec::with_capacity(rows.len());

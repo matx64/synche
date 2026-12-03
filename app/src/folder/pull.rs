@@ -1,7 +1,7 @@
-use crate::folder::apply::{BatchState, IndexRow};
+use crate::folder::apply::{BatchState, Compared, IndexRow, map_compare};
 use crate::folder::author::Recheck;
 use crate::folder::commit::{
-    self, Displaced, check_ancestors, ensure_parents, materialize_copy, prepare_staged,
+    self, check_ancestors, ensure_parents, materialize_copy, prepare_staged,
 };
 use crate::folder::needs::{
     self, NeedRow, STATE_BLOCKED, STATE_COPY, STATE_FAILED, STATE_PULL, TrackedNeed,
@@ -75,6 +75,10 @@ impl FolderActor {
 
     pub(crate) async fn handle_pull_done(&mut self, path: RelativePath, staged: PathBuf) {
         self.in_flight.remove(&path);
+        if self.state.paused() {
+            let _ = std::fs::remove_file(&staged);
+            return;
+        }
         let need = match self.needs.get(&path) {
             Some(tracked)
                 if matches!(tracked.row.state.as_str(), STATE_PULL | STATE_COPY)
@@ -116,10 +120,15 @@ impl FolderActor {
 
     async fn commit_pull(&mut self, need: NeedRow, staged: PathBuf) {
         let path = need.path.clone();
+        if let Err(error) = check_ancestors(&self.ctx.root, &path) {
+            self.demote_to_failed(&need, Some(&staged), &error).await;
+            return;
+        }
         let mut bs = BatchState::new();
         let local = self.read_row(&path, &mut bs).await;
-        match self.recheck_disk(&path, local.clone(), &mut bs).await {
-            Ok(Recheck::Fresh | Recheck::InSync) => {}
+        let sig = match self.recheck_disk(&path, local.clone(), &mut bs).await {
+            Ok(Recheck::Fresh) => None,
+            Ok(Recheck::InSync(sig)) => sig,
             Ok(Recheck::Authored(_)) => {
                 let _ = std::fs::remove_file(&staged);
                 self.flush(&mut bs).await;
@@ -135,11 +144,16 @@ impl FolderActor {
                 self.demote_to_failed(&need, Some(&staged), &error).await;
                 return;
             }
-        }
-        if let Err(error) = check_ancestors(&self.ctx.root, &path) {
-            self.demote_to_failed(&need, Some(&staged), &error).await;
-            return;
-        }
+        };
+        let merged = match map_compare(local.clone(), need.target.clone()) {
+            Compared::Dominates { merged, .. } => merged,
+            _ => {
+                let _ = std::fs::remove_file(&staged);
+                self.flush(&mut bs).await;
+                self.reapply(need.target).await;
+                return;
+            }
+        };
         if let Err(error) = ensure_parents(&self.ctx.root, &path) {
             self.demote_to_failed(&need, Some(&staged), &error).await;
             return;
@@ -149,9 +163,10 @@ impl FolderActor {
             return;
         }
         let abs = self.ctx.abs(&path);
+        let mut sig = sig;
         if lstat(&abs).is_ok_and(|stat| stat.is_dir()) {
             match self.clear_directory(&need, &staged, &mut bs).await {
-                DirOutcome::Cleared => {}
+                DirOutcome::Cleared => sig = None,
                 DirOutcome::Handled => return,
             }
         }
@@ -163,7 +178,6 @@ impl FolderActor {
         let live_file = local
             .as_ref()
             .filter(|row| !row.file.deleted && row.file.kind == Kind::File);
-        let expected_sig = lstat(&abs).ok().map(|stat| stat.sig());
         let local_hash = live_file.and_then(|row| row.file.hash);
         let base_version = local
             .as_ref()
@@ -172,28 +186,29 @@ impl FolderActor {
         let wants = |hash: &crate::util::hash::ContentHash| {
             needs::needs_wanting_hash(&self.pending_needs(&bs), hash)
         };
-        let result = commit::commit_file(
-            &self.ctx.root,
-            &path,
-            &staged,
-            expected_sig,
-            local_hash,
-            &wants,
-        );
+        let result = commit::commit_file(&self.ctx.root, &path, &staged, sig, local_hash, &wants);
         match result {
             Ok(outcome) => {
-                if matches!(outcome.displaced, Displaced::Changed(_)) {
-                    self.keep_displaced(&staged, &path, &base_version, &mut bs)
-                        .await;
-                }
-                self.write_row_after_commit(need.target.clone(), &outcome, &mut bs);
+                self.settle_commit(merged, &outcome, &staged, &base_version, &mut bs)
+                    .await;
                 bs.need_deletes.push(path);
                 self.flush(&mut bs).await;
+            }
+            Err(error) if commit::is_target_moved(&error) => {
+                let _ = std::fs::remove_file(&staged);
+                self.flush(&mut bs).await;
+                self.rearm(&path);
             }
             Err(error) => {
                 self.demote_to_failed(&need, Some(&staged), &format!("commit failed: {error}"))
                     .await;
             }
+        }
+    }
+
+    pub(crate) fn rearm(&mut self, path: &RelativePath) {
+        if let Some(tracked) = self.needs.get_mut(path) {
+            tracked.due = None;
         }
     }
 
@@ -220,9 +235,11 @@ impl FolderActor {
                     }
                 };
                 let sig = lstat(&self.ctx.abs(path)).ok().map(|s| s.sig());
-                let seq = self.alloc_seq();
-                bs.write_row(IndexRow::from_parts(authored.clone(), sig, false), seq);
-                self.record_copy_need(&need.target, &authored, bs);
+                bs.write_row(IndexRow::from_parts(authored.clone(), sig, false));
+                if let Err(error) = self.record_copy_need(&need.target, &authored, bs) {
+                    self.demote_to_failed(need, Some(staged), &error).await;
+                    return DirOutcome::Handled;
+                }
                 bs.need_deletes.push(path.clone());
                 let Some(copy_need) = bs
                     .need_writes
@@ -280,8 +297,7 @@ impl FolderActor {
         let mut row = need.target.clone();
         row.path = copy_path.clone();
         let sig = lstat(&self.ctx.abs(&copy_path)).ok().map(|s| s.sig());
-        let seq = self.alloc_seq();
-        bs.write_row(IndexRow::from_parts(row, sig, false), seq);
+        bs.write_row(IndexRow::from_parts(row, sig, false));
         bs.need_deletes.push(need.path.clone());
         bs.item_error_clears.push(need.path);
         self.flush(&mut bs).await;
@@ -295,54 +311,111 @@ impl FolderActor {
         base: &Version,
         bs: &mut BatchState,
     ) {
-        let Some(stat) = lstat(displaced).ok().filter(|stat| stat.is_regular()) else {
+        if self.copy_displaced(displaced, origin, base, bs).await {
             return;
+        }
+        match commit::quarantine_displaced(&self.ctx.root, displaced, origin) {
+            Some(kept) => {
+                tracing::warn!("displaced content of {origin} kept at {}", kept.display())
+            }
+            None => tracing::warn!(
+                "displaced content of {origin} could not be kept; it stays at {}",
+                displaced.display()
+            ),
+        }
+    }
+
+    async fn copy_displaced(
+        &mut self,
+        displaced: &Path,
+        origin: &RelativePath,
+        base: &Version,
+        bs: &mut BatchState,
+    ) -> bool {
+        let Some(stat) = lstat(displaced).ok() else {
+            return false;
         };
-        let hashed = tokio::task::spawn_blocking({
-            let displaced = displaced.to_path_buf();
-            move || compute_hash_blocking(&displaced)
-        })
-        .await;
-        let Ok(Ok(hashed)) = hashed else {
-            tracing::warn!("displaced file for {origin} stays in tmp");
-            return;
+        let loser = if stat.is_regular() {
+            let hashed = tokio::task::spawn_blocking({
+                let displaced = displaced.to_path_buf();
+                move || compute_hash_blocking(&displaced)
+            })
+            .await;
+            let Ok(Ok(hashed)) = hashed else {
+                return false;
+            };
+            FileInfo {
+                path: origin.clone(),
+                kind: Kind::File,
+                size: stat.size,
+                mtime_ns: stat.mtime_ns,
+                executable: stat.executable(),
+                hash: Some(hashed.hash),
+                symlink_target: None,
+                deleted: false,
+                version: base.clone(),
+                modified_by: self.device,
+                seq: 0,
+            }
+        } else if stat.is_symlink() {
+            let Ok(target) = std::fs::read_link(displaced) else {
+                return false;
+            };
+            FileInfo {
+                path: origin.clone(),
+                kind: Kind::Symlink,
+                size: 0,
+                mtime_ns: stat.mtime_ns,
+                executable: false,
+                hash: None,
+                symlink_target: Some(target.to_string_lossy().to_string()),
+                deleted: false,
+                version: base.clone(),
+                modified_by: self.device,
+                seq: 0,
+            }
+        } else {
+            return false;
         };
-        let loser = FileInfo {
-            path: origin.clone(),
-            kind: Kind::File,
-            size: stat.size,
-            mtime_ns: stat.mtime_ns,
-            executable: stat.executable(),
-            hash: Some(hashed.hash),
-            symlink_target: None,
-            deleted: false,
-            version: base.clone(),
-            modified_by: self.device,
-            seq: 0,
+        let copy_path = if loser.kind == Kind::Symlink {
+            commit::materialize_symlink_copy(&self.ctx.root, &loser).ok()
+        } else {
+            match materialize_copy(
+                self.ctx.root.clone(),
+                loser.clone(),
+                Some(displaced.to_path_buf()),
+            )
+            .await
+            {
+                Ok(Some(path)) => Some(path),
+                _ => None,
+            }
         };
-        let placed = materialize_copy(
-            self.ctx.root.clone(),
-            loser.clone(),
-            Some(displaced.to_path_buf()),
-        )
-        .await;
-        let Ok(Some(copy_path)) = placed else {
-            tracing::warn!("displaced file for {origin} stays in tmp");
-            return;
+        let Some(copy_path) = copy_path else {
+            return false;
         };
         let _ = std::fs::remove_file(displaced);
         let Ok((replica, counter)) = self.take_draw_or_error().await else {
-            return;
+            return true;
         };
         let mut row = loser;
         row.path = copy_path.clone();
         row.version = base.author(replica, counter);
         let sig = lstat(&self.ctx.abs(&copy_path)).ok().map(|s| s.sig());
-        let seq = self.alloc_seq();
-        bs.write_row(IndexRow::from_parts(row, sig, false), seq);
+        bs.write_row(IndexRow::from_parts(row, sig, false));
+        true
     }
 
     pub(crate) async fn flush(&mut self, bs: &mut BatchState) -> bool {
+        if bs.row_writes.is_empty()
+            && bs.row_drops.is_empty()
+            && bs.need_writes.is_empty()
+            && bs.need_deletes.is_empty()
+            && bs.item_errors.is_empty()
+            && bs.item_error_clears.is_empty()
+        {
+            return true;
+        }
         match self.commit_batch(None, bs).await {
             Ok(()) => {
                 self.apply_pending_needs(bs);
@@ -381,7 +454,11 @@ impl FolderActor {
         }
     }
 
-    pub(crate) async fn retry_failed(&mut self, only: Option<&RelativePath>, force: bool) {
+    pub(crate) async fn retry_failed(
+        &mut self,
+        only: Option<&std::collections::HashSet<RelativePath>>,
+        force: bool,
+    ) {
         if self.state.paused() {
             return;
         }
@@ -392,7 +469,7 @@ impl FolderActor {
             .filter(|tracked| {
                 tracked.row.state == STATE_FAILED
                     && (force || tracked.is_due(now))
-                    && only.is_none_or(|path| path == &tracked.row.path)
+                    && only.is_none_or(|paths| paths.contains(&tracked.row.path))
             })
             .map(|tracked| tracked.row.target.clone())
             .collect();

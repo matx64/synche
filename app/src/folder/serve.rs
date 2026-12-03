@@ -8,7 +8,7 @@ use crate::model::{DeviceId, FileInfo, FolderId};
 use crate::net::messages::{FolderState, IndexBatch};
 use crate::net::session::FolderExchange;
 use crate::net::transfer::FileServer;
-use crate::store::{FileRow, Store};
+use crate::store::Store;
 use crate::util::hash::{ContentHash, FileSignature};
 use crate::util::paths::RelativePath;
 use std::io;
@@ -143,6 +143,34 @@ pub struct LocalFolderExchange {
     pub trust: Arc<TrustStore>,
 }
 
+async fn build_state(
+    store: &Store,
+    trust: &Arc<TrustStore>,
+    ctx: &FolderCtx,
+    peer: &DeviceId,
+) -> Option<FolderState> {
+    let folder = ctx.spec.folder_id;
+    let row = store.folder_row(folder).await.ok().flatten()?;
+    let status = ctx.status();
+    let progress = store.progress_for(folder, peer).await.ok().flatten();
+    let vouches = trust
+        .folder_vouches_for_peer(folder, peer)
+        .await
+        .unwrap_or_default();
+    Some(FolderState {
+        folder_id: folder,
+        shared: true,
+        name_hint: ctx.spec.name.clone(),
+        index_id: row.index_id,
+        max_seq: status.max_seq.max(row.max_seq),
+        progress,
+        vouches,
+        epoch: status.epoch,
+        restart: false,
+        paused: status.paused(),
+    })
+}
+
 impl LocalFolderExchange {
     fn initial_state(&self, ctx: &FolderCtx, folder: FolderId) -> FolderState {
         let status = ctx.status();
@@ -150,7 +178,7 @@ impl LocalFolderExchange {
             folder_id: folder,
             shared: true,
             name_hint: ctx.spec.name.clone(),
-            index_id: 0,
+            index_id: status.index_id,
             max_seq: status.max_seq,
             progress: None,
             vouches: Vec::<Vouch>::new(),
@@ -169,29 +197,9 @@ impl FolderExchange for LocalFolderExchange {
             if !ctx.shared(peer) {
                 continue;
             }
-            let row = match self.store.folder_row(ctx.spec.folder_id).await {
-                Ok(Some(row)) => row,
-                _ => continue,
-            };
-            let status = ctx.status();
-            let progress = self
-                .store
-                .progress_for(ctx.spec.folder_id, peer)
-                .await
-                .ok()
-                .flatten();
-            out.push(FolderState {
-                folder_id: ctx.spec.folder_id,
-                shared: true,
-                name_hint: ctx.spec.name.clone(),
-                index_id: row.index_id,
-                max_seq: row.max_seq,
-                progress,
-                vouches: Vec::<Vouch>::new(),
-                epoch: status.epoch,
-                restart: false,
-                paused: status.paused(),
-            });
+            if let Some(state) = build_state(&self.store, &self.trust, &ctx, peer).await {
+                out.push(state);
+            }
         }
         out
     }
@@ -212,40 +220,27 @@ impl FolderExchange for LocalFolderExchange {
         if !ctx.shared(peer) {
             return None;
         }
-        let _ = peer;
-        let name_hint_value = ctx.spec.name.clone();
         let (tx, rx) = tokio::sync::watch::channel(self.initial_state(&ctx, folder));
         let mut status_rx = ctx.status_tx.subscribe();
         let store = self.store.clone();
+        let trust = self.trust.clone();
         let peer = *peer;
         tokio::spawn(async move {
             loop {
                 if tx.is_closed() {
                     break;
                 }
-                if status_rx.changed().await.is_err() {
-                    break;
+                if let Some(state) = build_state(&store, &trust, &ctx, &peer).await {
+                    tx.send_if_modified(|current| {
+                        if *current == state {
+                            false
+                        } else {
+                            *current = state;
+                            true
+                        }
+                    });
                 }
-                let state = {
-                    let status = status_rx.borrow().clone();
-                    let row = store.folder_row(folder).await.ok().flatten();
-                    let progress = store.progress_for(folder, &peer).await.ok().flatten();
-                    FolderState {
-                        folder_id: folder,
-                        shared: true,
-                        name_hint: name_hint_value.clone(),
-                        index_id: row.as_ref().map(|r| r.index_id).unwrap_or(0),
-                        max_seq: status
-                            .max_seq
-                            .max(row.as_ref().map(|r| r.max_seq).unwrap_or(0)),
-                        progress,
-                        vouches: Vec::<Vouch>::new(),
-                        epoch: status.epoch,
-                        restart: false,
-                        paused: status.paused(),
-                    }
-                };
-                if tx.send(state).is_err() {
+                if status_rx.changed().await.is_err() {
                     break;
                 }
             }
@@ -268,7 +263,6 @@ impl FolderExchange for LocalFolderExchange {
             Ok(Some(row)) => row,
             _ => return rx,
         };
-        let status = ctx.status();
         let resume = incremental
             && peer_entry
                 .progress
@@ -281,46 +275,68 @@ impl FolderExchange for LocalFolderExchange {
         } else {
             0
         };
-        let rows = match self.store.files_above_seq(folder, from_seq).await {
-            Ok(rows) => rows,
-            Err(_) => return rx,
-        };
-        let live: Vec<&FileRow> = rows.iter().filter(|row| !row.ignored).collect();
-        let epoch = status.epoch;
-        for chunk in live.chunks(OUTBOUND_BATCH_ROWS) {
-            let files: Vec<FileInfo> = chunk.iter().map(|row| row.file.clone()).collect();
-            let last_seq = files
-                .iter()
-                .map(|file| file.seq)
-                .max()
-                .unwrap_or(row.max_seq);
-            let batch = IndexBatch {
-                folder_id: folder,
-                index_id: row.index_id,
-                files,
-                last_seq,
-                epoch,
-            };
-            if tx.send(batch).await.is_err() {
-                return rx;
+        let epoch = ctx.status().epoch;
+        let store = self.store.clone();
+        tokio::spawn(async move {
+            let mut cursor = from_seq;
+            let mut sent_any = false;
+            loop {
+                let page = match store
+                    .files_above_seq(folder, cursor, OUTBOUND_BATCH_ROWS as i64)
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(_) => return,
+                };
+                let Some(last) = page.last().map(|row| row.file.seq) else {
+                    break;
+                };
+                let full = page.len() == OUTBOUND_BATCH_ROWS;
+                cursor = last;
+                let files: Vec<FileInfo> = page
+                    .into_iter()
+                    .filter(|row| !row.ignored)
+                    .map(|row| row.file)
+                    .collect();
+                if !files.is_empty() {
+                    let last_seq = files.iter().map(|file| file.seq).max().unwrap_or(last);
+                    let batch = IndexBatch {
+                        folder_id: folder,
+                        index_id: row.index_id,
+                        files,
+                        last_seq,
+                        epoch,
+                    };
+                    if tx.send(batch).await.is_err() {
+                        return;
+                    }
+                    sent_any = true;
+                }
+                if !full {
+                    break;
+                }
             }
-        }
-        if live.is_empty() {
-            let batch = IndexBatch {
-                folder_id: folder,
-                index_id: row.index_id,
-                files: Vec::new(),
-                last_seq: row.max_seq,
-                epoch,
-            };
-            let _ = tx.send(batch).await;
-        }
+            if !sent_any {
+                let batch = IndexBatch {
+                    folder_id: folder,
+                    index_id: row.index_id,
+                    files: Vec::new(),
+                    last_seq: row.max_seq,
+                    epoch,
+                };
+                let _ = tx.send(batch).await;
+            }
+        });
         rx
     }
 
     async fn forward_batch(&self, peer: &DeviceId, batch: IndexBatch) {
         if let Some(sender) = self.registry.sender(batch.folder_id) {
-            let _ = sender.try_send(FolderMsg::RemoteBatch(*peer, batch));
+            let _ = sender.send(FolderMsg::RemoteBatch(*peer, batch)).await;
         }
+    }
+
+    async fn take_violations(&self, peer: &DeviceId) -> usize {
+        self.registry.take_violations(peer)
     }
 }

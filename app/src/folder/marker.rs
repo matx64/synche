@@ -267,16 +267,16 @@ fn random_u64() -> Option<u64> {
 }
 
 pub fn write_exclude_line(root: &Path) {
-    let Some(repo_dir) = git_common_dir(root) else {
+    let Some((work_tree, common_dir)) = git_layout(root) else {
         return;
     };
     if !git_version_at_least(GIT_MIN_VERSION) {
         return;
     }
-    let Some(repo) = repo_dir.parent() else {
+    let Ok(canonical_root) = root.canonicalize() else {
         return;
     };
-    let Ok(suffix) = root.strip_prefix(repo) else {
+    let Ok(suffix) = canonical_root.strip_prefix(&work_tree) else {
         return;
     };
     let relative = suffix.to_string_lossy().replace('\\', "/");
@@ -285,36 +285,52 @@ pub fn write_exclude_line(root: &Path) {
     } else {
         format!("/{relative}/.synche/")
     };
-    let exclude = repo_dir.join("info/exclude");
+    let exclude = common_dir.join("info/exclude");
     let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
     if existing.lines().any(|line| line.trim() == pattern) {
         return;
     }
-    let mut body = existing;
-    if !body.is_empty() && !body.ends_with('\n') {
-        body.push('\n');
+    let mut line = String::new();
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        line.push('\n');
     }
-    body.push_str(&pattern);
-    body.push('\n');
-    let _ = std::fs::create_dir_all(exclude.parent().unwrap_or(repo_dir.as_path()));
-    let _ = std::fs::write(&exclude, body);
+    line.push_str(&pattern);
+    line.push('\n');
+    let _ = std::fs::create_dir_all(exclude.parent().unwrap_or(common_dir.as_path()));
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&exclude)
+    {
+        let _ = std::io::Write::write_all(&mut file, line.as_bytes());
+    }
 }
 
-fn git_common_dir(root: &Path) -> Option<PathBuf> {
+fn git_layout(root: &Path) -> Option<(PathBuf, PathBuf)> {
     let output = std::process::Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+        .args([
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-common-dir",
+        ])
         .current_dir(root)
         .output()
         .ok()?;
     if !output.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if text.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(text))
+    let text = String::from_utf8_lossy(&output.stdout).into_owned();
+    let mut lines = text.lines();
+    let work_tree = lines.next()?.trim();
+    let common_dir = lines.next()?.trim();
+    if work_tree.is_empty() || common_dir.is_empty() {
+        return None;
     }
+    Some((
+        PathBuf::from(work_tree).canonicalize().ok()?,
+        PathBuf::from(common_dir),
+    ))
 }
 
 fn git_version_at_least(want: (u32, u32)) -> bool {

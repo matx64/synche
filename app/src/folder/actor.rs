@@ -11,12 +11,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::apply::{BatchState, IndexRow};
+use super::author::Recheck;
 use super::commit;
 use super::ignore::IgnoreRules;
 use super::marker;
 use super::watch::{self, WatchHandle};
 use super::{
-    ApiCommand, FolderCtx, FolderMsg, FolderOptions, FolderStateKind, FolderStatus, ResolveAction,
+    ApiCommand, FolderCtx, FolderMsg, FolderOptions, FolderRegistry, FolderStateKind, FolderStatus,
+    ResolveAction,
 };
 
 const PULL_TICK_MS: u64 = 500;
@@ -42,10 +44,15 @@ pub(crate) struct FolderActor {
     pub(crate) in_flight: HashSet<RelativePath>,
     pub(crate) watcher_limit_60s: bool,
     pub(crate) msgs: tokio::sync::mpsc::Sender<FolderMsg>,
+    pub(crate) registry: Arc<FolderRegistry>,
 }
 
 impl FolderActor {
-    pub(crate) fn new(ctx: Arc<FolderCtx>, args: super::SpawnArgs) -> Self {
+    pub(crate) fn new(
+        ctx: Arc<FolderCtx>,
+        args: super::SpawnArgs,
+        msgs: tokio::sync::mpsc::Sender<FolderMsg>,
+    ) -> Self {
         Self {
             ignore_rules: IgnoreRules::new(ctx.spec.ignore_patterns.clone()),
             state: FolderStateKind::Scanning,
@@ -61,7 +68,8 @@ impl FolderActor {
             max_seq: 0,
             in_flight: HashSet::new(),
             watcher_limit_60s: false,
-            msgs: args.msgs,
+            msgs,
+            registry: args.registry,
             ctx,
             store: args.store,
             trust: args.trust,
@@ -99,6 +107,7 @@ impl FolderActor {
                     other => other,
                 },
                 _ = pull_tick.tick() => {
+                    self.drain_hints().await;
                     self.dispatch_due_pulls();
                     self.retry_failed(None, false).await;
                     continue;
@@ -119,28 +128,12 @@ impl FolderActor {
                 }
             };
             match msg {
-                Some(FolderMsg::Hint(paths)) => {
-                    if !self.state.paused() {
-                        for path in paths {
-                            self.run_scan(Some(path.clone())).await;
-                            self.retry_failed(Some(&path), true).await;
-                        }
-                    }
-                }
+                Some(FolderMsg::Wake) => self.drain_hints().await,
                 Some(FolderMsg::Rescan) => {
                     if !self.state.paused() {
                         self.run_scan(None).await;
                         self.retry_failed(None, true).await;
                     }
-                }
-                Some(FolderMsg::WatchLimit) => {
-                    tracing::warn!(
-                        "folder {}: watch limit reached; rescanning every 60s (raise fs.inotify.max_user_watches)",
-                        self.ctx.spec.name
-                    );
-                    self.ctx
-                        .publish(|status| status.warning = Some("watch limit reached".to_string()));
-                    self.watcher_limit_60s = true;
                 }
                 Some(FolderMsg::RemoteBatch(peer, batch)) => {
                     self.apply_batch(peer, batch).await;
@@ -161,6 +154,31 @@ impl FolderActor {
         self.publish_status();
     }
 
+    async fn drain_hints(&mut self) {
+        if self.ctx.take_watch_limit() {
+            tracing::warn!(
+                "folder {}: watch limit reached; rescanning every 60s (raise fs.inotify.max_user_watches)",
+                self.ctx.spec.name
+            );
+            self.ctx
+                .publish(|status| status.warning = Some("watch limit reached".to_string()));
+            self.watcher_limit_60s = true;
+        }
+        let hints = self.ctx.take_hints();
+        if hints.is_empty() || self.state.paused() {
+            return;
+        }
+        if hints.rescan {
+            self.run_scan(None).await;
+            self.retry_failed(None, true).await;
+            return;
+        }
+        let paths: Vec<RelativePath> = hints.paths.into_iter().collect();
+        let set: HashSet<RelativePath> = paths.iter().cloned().collect();
+        self.run_scan(Some(paths)).await;
+        self.retry_failed(Some(&set), true).await;
+    }
+
     pub(crate) async fn initialize(&mut self) -> Result<(), String> {
         let row = self
             .store
@@ -173,6 +191,7 @@ impl FolderActor {
                 self.next_seq = row.max_seq.saturating_add(1);
                 self.cached_row_adoption = Some(row.adoption_id);
                 self.restore_mode = row.restore_pending;
+                self.ctx.publish(|status| status.index_id = row.index_id);
             }
             None => {
                 let marker_state =
@@ -221,7 +240,7 @@ impl FolderActor {
         if matches!(self.state, super::FolderStateKind::Paused(_)) {
             return Ok(());
         }
-        marker::write_exclude_line(&self.ctx.root);
+        self.write_exclude_line().await;
         let parked = self.ctx.parked_dir();
         let tmp = self.ctx.tmp_dir();
         let needs = self.needs.clone();
@@ -308,10 +327,14 @@ impl FolderActor {
     }
 
     async fn resolve_conflict(&mut self, copy_path: RelativePath, action: ResolveAction) {
-        let copy_row = match self.store.get_file(self.folder_id(), &copy_path).await {
-            Ok(Some(row)) if !row.file.deleted => row.file,
+        if self.state.paused() {
+            return;
+        }
+        let copy_stored = match self.store.get_file(self.folder_id(), &copy_path).await {
+            Ok(Some(row)) if !row.file.deleted => row,
             _ => return,
         };
+        let copy_row = copy_stored.file.clone();
         let Some(origin) = self.resolve_origin(&copy_path).await else {
             self.item_errors
                 .insert(copy_path, "ambiguous origin".to_string());
@@ -321,11 +344,43 @@ impl FolderActor {
             return;
         }
         let mut bs = BatchState::new();
+        let copy_index =
+            IndexRow::from_parts(copy_stored.file, copy_stored.local_sig, copy_stored.ignored);
+        if !self
+            .rechecked_in_sync(&copy_path, Some(copy_index), &mut bs)
+            .await
+        {
+            self.flush(&mut bs).await;
+            self.item_errors.insert(
+                copy_path,
+                "the copy changed on disk; resolve again".to_string(),
+            );
+            return;
+        }
         match action {
             ResolveAction::KeepMine => {}
             ResolveAction::KeepTheirs => {
+                let origin_stored = self
+                    .store
+                    .get_file(self.folder_id(), &origin)
+                    .await
+                    .ok()
+                    .flatten();
+                let origin_index = origin_stored
+                    .map(|row| IndexRow::from_parts(row.file, row.local_sig, row.ignored));
+                let Some(origin_sig) = self
+                    .origin_sig_if_in_sync(&origin, origin_index.clone(), &mut bs)
+                    .await
+                else {
+                    self.flush(&mut bs).await;
+                    self.item_errors.insert(
+                        copy_path,
+                        "the original changed on disk; resolve again".to_string(),
+                    );
+                    return;
+                };
                 if self
-                    .install_copy_over_origin(&copy_row, &origin, &mut bs)
+                    .install_copy_over_origin(&copy_row, &origin, origin_index, origin_sig, &mut bs)
                     .await
                     .is_none()
                 {
@@ -339,6 +394,31 @@ impl FolderActor {
         self.flush(&mut bs).await;
     }
 
+    async fn rechecked_in_sync(
+        &mut self,
+        path: &RelativePath,
+        row: Option<IndexRow>,
+        bs: &mut BatchState,
+    ) -> bool {
+        matches!(
+            self.recheck_disk(path, row, bs).await,
+            Ok(Recheck::InSync(_)) | Ok(Recheck::Fresh)
+        )
+    }
+
+    async fn origin_sig_if_in_sync(
+        &mut self,
+        path: &RelativePath,
+        row: Option<IndexRow>,
+        bs: &mut BatchState,
+    ) -> Option<Option<crate::util::hash::FileSignature>> {
+        match self.recheck_disk(path, row, bs).await {
+            Ok(Recheck::Fresh) => Some(None),
+            Ok(Recheck::InSync(sig)) => Some(sig),
+            _ => None,
+        }
+    }
+
     async fn delete_copy(&mut self, copy_row: &FileInfo, bs: &mut BatchState) -> Option<()> {
         let needs_map = self.pending_needs(bs);
         let wants = |hash: &ContentHash| needs::needs_wanting_hash(&needs_map, hash);
@@ -347,8 +427,7 @@ impl FolderActor {
             .author_tombstone_of(&copy_row.path, copy_row.kind, &copy_row.version)
             .await
             .ok()?;
-        let seq = self.alloc_seq();
-        bs.write_row(IndexRow::from_parts(tombstone, None, false), seq);
+        bs.write_row(IndexRow::from_parts(tombstone, None, false));
         Some(())
     }
 
@@ -356,26 +435,32 @@ impl FolderActor {
         &mut self,
         copy_row: &FileInfo,
         origin: &RelativePath,
+        origin_row: Option<IndexRow>,
+        origin_sig: Option<crate::util::hash::FileSignature>,
         bs: &mut BatchState,
     ) -> Option<()> {
         let hash = copy_row.hash?;
         let tmp = self.ctx.tmp_dir();
         std::fs::create_dir_all(&tmp).ok()?;
         let staged = tmp.join(format!("{}.resolve", commit::path_key(&copy_row.path)));
-        let prepared = std::fs::copy(self.ctx.abs(&copy_row.path), &staged)
-            .ok()
-            .and_then(|_| compute_hash_blocking(&staged).ok())
-            .is_some_and(|hashed| hashed.hash == hash);
+        let prepared = tokio::task::spawn_blocking({
+            let source = self.ctx.abs(&copy_row.path);
+            let staged = staged.clone();
+            move || {
+                std::fs::copy(&source, &staged).ok()?;
+                compute_hash_blocking(&staged)
+                    .ok()
+                    .map(|hashed| hashed.hash)
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+            == Some(hash);
         if !prepared {
             let _ = std::fs::remove_file(&staged);
             return None;
         }
-        let origin_row = self
-            .store
-            .get_file(self.folder_id(), origin)
-            .await
-            .ok()
-            .flatten();
         let base = origin_row
             .as_ref()
             .map(|row| row.file.version.clone())
@@ -386,17 +471,17 @@ impl FolderActor {
         new_row.version = base.author(replica, counter);
         new_row.modified_by = self.device;
         commit::prepare_staged(&staged, &new_row).ok()?;
-        let expected_sig = crate::folder::sys::lstat(&self.ctx.abs(origin))
-            .ok()
-            .map(|stat| stat.sig());
         let needs_map = self.pending_needs(bs);
         let wants = |h: &ContentHash| needs::needs_wanting_hash(&needs_map, h);
-        let local_hash = origin_row.as_ref().and_then(|row| row.file.hash);
+        let local_hash = origin_row
+            .as_ref()
+            .filter(|row| !row.file.deleted)
+            .and_then(|row| row.file.hash);
         let outcome = match commit::commit_file(
             &self.ctx.root,
             origin,
             &staged,
-            expected_sig,
+            origin_sig,
             local_hash,
             &wants,
         ) {
@@ -406,10 +491,8 @@ impl FolderActor {
                 return None;
             }
         };
-        if matches!(outcome.displaced, commit::Displaced::Changed(_)) {
-            self.keep_displaced(&staged, origin, &base, bs).await;
-        }
-        self.write_row_after_commit(new_row, &outcome, bs);
+        self.settle_commit(new_row, &outcome, &staged, &base, bs)
+            .await;
         Some(())
     }
 
@@ -515,6 +598,11 @@ impl FolderActor {
         self.last_generation_bump_ms = now;
     }
 
+    async fn write_exclude_line(&self) {
+        let root = self.ctx.root.clone();
+        let _ = tokio::task::spawn_blocking(move || marker::write_exclude_line(&root)).await;
+    }
+
     pub(crate) async fn adopt_folder(&mut self, generation: u64) -> Result<(), String> {
         let adoption = new_random_u128();
         let index_id = new_random_u64();
@@ -541,8 +629,9 @@ impl FolderActor {
         self.needs.clear();
         self.item_errors.clear();
         self.last_generation_bump_ms = self.wall_now_ms();
+        self.ctx.publish(|status| status.index_id = index_id);
         self.ctx.bump_epoch();
-        marker::write_exclude_line(&self.ctx.root);
+        self.write_exclude_line().await;
         Ok(())
     }
 }

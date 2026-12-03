@@ -240,6 +240,34 @@ pub fn rename_over(staged: &Path, target: &Path) -> io::Result<()> {
     std::fs::rename(staged, target)
 }
 
+pub fn rename_noreplace(staged: &Path, target: &Path) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        let staged_c = cstr(staged)?;
+        let target_c = cstr(target)?;
+        let rc = renameat2_call(
+            libc::AT_FDCWD,
+            staged_c.as_ptr(),
+            libc::AT_FDCWD,
+            target_c.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        );
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        let unsupported = matches!(
+            err.raw_os_error(),
+            Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
+        );
+        if !unsupported {
+            return Err(err);
+        }
+    }
+    std::fs::hard_link(staged, target)?;
+    std::fs::remove_file(staged)
+}
+
 #[cfg(target_os = "linux")]
 fn renameat2_call(
     old_dir: libc::c_int,
@@ -424,16 +452,34 @@ impl DirHandle {
     }
 
     pub fn entries(&self) -> io::Result<Vec<(OsString, Option<StatInfo>)>> {
+        self.entries_with(|dir| unsafe { libc::readdir(dir) })
+    }
+
+    pub fn entries_with(
+        &self,
+        readdir: impl Fn(*mut libc::DIR) -> *mut libc::dirent,
+    ) -> io::Result<Vec<(OsString, Option<StatInfo>)>> {
         let dup_fd = unsafe { libc::dup(self.fd) };
-        let dir = unsafe { libc::fdopendir(dup_fd) };
-        if dir.is_null() {
-            unsafe { libc::close(dup_fd) };
+        if dup_fd < 0 {
             return Err(io::Error::last_os_error());
         }
+        let dir = unsafe { libc::fdopendir(dup_fd) };
+        if dir.is_null() {
+            let err = io::Error::last_os_error();
+            unsafe { libc::close(dup_fd) };
+            return Err(err);
+        }
+        unsafe { libc::rewinddir(dir) };
         let mut names: Vec<OsString> = Vec::new();
         loop {
-            let entry = unsafe { libc::readdir(dir) };
+            clear_errno();
+            let entry = readdir(dir);
             if entry.is_null() {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error().is_some_and(|code| code != 0) {
+                    unsafe { libc::closedir(dir) };
+                    return Err(err);
+                }
                 break;
             }
             let entry = unsafe { &*entry };
@@ -472,6 +518,25 @@ impl Drop for DirHandle {
 
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn clear_errno() {
+    unsafe { *libc::__errno_location() = 0 };
+}
+
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+fn clear_errno() {
+    unsafe { *libc::__error() = 0 };
+}
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd"
+)))]
+fn clear_errno() {}
 
 #[cfg(unix)]
 fn child_cstr(name: &OsStr) -> io::Result<std::ffi::CString> {

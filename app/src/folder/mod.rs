@@ -19,7 +19,7 @@ use crate::util::paths::RelativePath;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock as StdRwLock};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio::sync::watch as tokio_watch;
@@ -79,6 +79,7 @@ pub struct FolderStatus {
     pub epoch: u64,
     pub state: FolderStateKind,
     pub max_seq: u64,
+    pub index_id: u64,
     pub warning: Option<String>,
 }
 
@@ -90,9 +91,8 @@ impl FolderStatus {
 
 #[derive(Debug)]
 pub enum FolderMsg {
-    Hint(Vec<RelativePath>),
     Rescan,
-    WatchLimit,
+    Wake,
     RemoteBatch(DeviceId, crate::net::messages::IndexBatch),
     PullDone { path: RelativePath, staged: PathBuf },
     PullFailed { path: RelativePath, error: String },
@@ -131,6 +131,22 @@ pub struct FolderCtx {
     pub status_tx: tokio_watch::Sender<FolderStatus>,
     _status_rx: tokio_watch::Receiver<FolderStatus>,
     pub shared_with: StdRwLock<HashSet<DeviceId>>,
+    hints: StdMutex<HintBuffer>,
+    watch_limit: AtomicBool,
+}
+
+const HINT_PATH_CAP: usize = 4096;
+
+#[derive(Default)]
+pub struct HintBuffer {
+    pub rescan: bool,
+    pub paths: HashSet<RelativePath>,
+}
+
+impl HintBuffer {
+    pub fn is_empty(&self) -> bool {
+        !self.rescan && self.paths.is_empty()
+    }
 }
 
 impl FolderCtx {
@@ -140,6 +156,7 @@ impl FolderCtx {
             epoch,
             state: FolderStateKind::Scanning,
             max_seq: 0,
+            index_id: 0,
             warning: None,
         });
         Arc::new(FolderCtx {
@@ -148,7 +165,50 @@ impl FolderCtx {
             status_tx,
             _status_rx: status_rx,
             shared_with: StdRwLock::new(HashSet::new()),
+            hints: StdMutex::new(HintBuffer::default()),
+            watch_limit: AtomicBool::new(false),
         })
+    }
+
+    pub fn push_hints(&self, rescan: bool, paths: impl IntoIterator<Item = RelativePath>) {
+        let Ok(mut buffer) = self.hints.lock() else {
+            return;
+        };
+        buffer.rescan |= rescan;
+        for path in paths {
+            if buffer.rescan {
+                break;
+            }
+            buffer.paths.insert(path);
+            if buffer.paths.len() > HINT_PATH_CAP {
+                buffer.rescan = true;
+            }
+        }
+        if buffer.rescan {
+            buffer.paths.clear();
+        }
+    }
+
+    pub fn take_hints(&self) -> HintBuffer {
+        self.hints
+            .lock()
+            .map(|mut buffer| std::mem::take(&mut *buffer))
+            .unwrap_or_default()
+    }
+
+    pub fn note_watch_limit(&self) {
+        self.watch_limit.store(true, Ordering::SeqCst);
+    }
+
+    pub fn take_watch_limit(&self) -> bool {
+        self.watch_limit.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn has_hints(&self) -> bool {
+        self.hints
+            .lock()
+            .map(|buffer| !buffer.is_empty())
+            .unwrap_or(false)
     }
 
     pub fn shared(&self, peer: &DeviceId) -> bool {
@@ -194,13 +254,13 @@ impl FolderCtx {
         self.root.join(rel.as_str())
     }
 
-    pub fn strip_root(&self, path: &std::path::Path) -> Option<RelativePath> {
+    pub fn strip_root(&self, path: &std::path::Path) -> Option<Option<RelativePath>> {
         let stripped = path.strip_prefix(&self.root).ok()?;
         let text = stripped.to_str()?;
         if text.is_empty() {
-            return None;
+            return Some(None);
         }
-        RelativePath::try_from(text.to_string()).ok()
+        RelativePath::try_from(text.to_string()).ok().map(Some)
     }
 }
 
@@ -232,26 +292,33 @@ pub trait Puller: Send + Sync {
     fn request(&self, folder: FolderId, need: &crate::folder::needs::NeedRow);
 }
 
+#[derive(Default)]
 pub struct FolderRegistry {
     folders: StdRwLock<HashMap<FolderId, Arc<FolderCtx>>>,
     senders: StdRwLock<HashMap<FolderId, mpsc::Sender<FolderMsg>>>,
-}
-
-impl Default for FolderRegistry {
-    fn default() -> Self {
-        Self {
-            folders: StdRwLock::new(HashMap::new()),
-            senders: StdRwLock::new(HashMap::new()),
-        }
-    }
+    violations: StdMutex<HashMap<DeviceId, usize>>,
 }
 
 impl FolderRegistry {
     pub fn new() -> Arc<FolderRegistry> {
-        Arc::new(FolderRegistry {
-            folders: StdRwLock::new(HashMap::new()),
-            senders: StdRwLock::new(HashMap::new()),
-        })
+        Arc::new(FolderRegistry::default())
+    }
+
+    pub fn note_violations(&self, peer: DeviceId, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if let Ok(mut map) = self.violations.lock() {
+            *map.entry(peer).or_insert(0) += count;
+        }
+    }
+
+    pub fn take_violations(&self, peer: &DeviceId) -> usize {
+        self.violations
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(peer))
+            .unwrap_or(0)
     }
 
     pub fn register(&self, ctx: Arc<FolderCtx>) {
@@ -324,7 +391,6 @@ pub struct SpawnArgs {
     pub registry: Arc<FolderRegistry>,
     pub options: FolderOptions,
     pub mailbox: usize,
-    pub msgs: mpsc::Sender<FolderMsg>,
 }
 
 pub fn spawn(args: SpawnArgs) -> FolderHandle {
@@ -333,9 +399,8 @@ pub fn spawn(args: SpawnArgs) -> FolderHandle {
     let (msgs, rx) = mpsc::channel(args.mailbox);
     args.registry
         .register_sender(ctx.spec.folder_id, msgs.clone());
-    let args = spawn_args_with_msgs(args, msgs.clone());
     let status = ctx.status_tx.subscribe();
-    let actor = actor::FolderActor::new(ctx.clone(), args);
+    let actor = actor::FolderActor::new(ctx.clone(), args, msgs.clone());
     let join = tokio::spawn(actor.run(rx));
     FolderHandle {
         ctx,
@@ -343,11 +408,6 @@ pub fn spawn(args: SpawnArgs) -> FolderHandle {
         status,
         join,
     }
-}
-
-pub fn spawn_args_with_msgs(mut args: SpawnArgs, msgs: mpsc::Sender<FolderMsg>) -> SpawnArgs {
-    args.msgs = msgs;
-    args
 }
 
 pub fn is_permanently_excluded(rel: &RelativePath) -> bool {

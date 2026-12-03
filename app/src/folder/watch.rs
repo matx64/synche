@@ -7,7 +7,6 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 
 const DEBOUNCE: Duration = Duration::from_secs(1);
-const RELAY_CHANNEL: usize = 64;
 
 type DebouncerGuard = Debouncer<notify::RecommendedWatcher, RecommendedCache>;
 
@@ -73,25 +72,41 @@ struct HintRelay {
     out: mpsc::Sender<FolderMsg>,
 }
 
+fn root_event_needs_guard(kind: &notify::EventKind) -> bool {
+    matches!(
+        kind,
+        notify::EventKind::Remove(_)
+            | notify::EventKind::Other
+            | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+    )
+}
+
+fn is_ignore_file(rel: &crate::util::paths::RelativePath) -> bool {
+    let name = rel.as_str().rsplit('/').next().unwrap_or(rel.as_str());
+    name == super::ignore::SYNCHENAME || name == super::ignore::GITNAME
+}
+
 impl notify_debouncer_full::DebounceEventHandler for HintRelay {
     fn handle_event(&mut self, result: DebounceEventResult) {
         match result {
             Ok(events) => {
+                let mut rescan = events.iter().any(|event| event.need_rescan());
                 let mut paths: Vec<crate::util::paths::RelativePath> = Vec::new();
-                if events.iter().any(|event| event.need_rescan()) {
-                    let _ = self.out.try_send(FolderMsg::Rescan);
-                }
                 for event in &events {
                     for raw in &event.paths {
-                        if let Some(rel) = self.ctx.strip_root(raw)
-                            && !super::is_permanently_excluded(&rel)
-                        {
-                            paths.push(rel);
+                        match self.ctx.strip_root(raw) {
+                            Some(Some(rel)) if !super::is_permanently_excluded(&rel) => {
+                                rescan |= is_ignore_file(&rel);
+                                paths.push(rel);
+                            }
+                            Some(None) => rescan |= root_event_needs_guard(&event.kind),
+                            _ => {}
                         }
                     }
                 }
-                if !paths.is_empty() {
-                    let _ = self.out.try_send(FolderMsg::Hint(paths));
+                if rescan || !paths.is_empty() {
+                    self.ctx.push_hints(rescan, paths);
+                    let _ = self.out.try_send(FolderMsg::Wake);
                 }
             }
             Err(errors) => {
@@ -99,7 +114,8 @@ impl notify_debouncer_full::DebounceEventHandler for HintRelay {
                     .iter()
                     .any(|error| matches!(error.kind, notify::ErrorKind::MaxFilesWatch))
                 {
-                    let _ = self.out.try_send(FolderMsg::WatchLimit);
+                    self.ctx.note_watch_limit();
+                    let _ = self.out.try_send(FolderMsg::Wake);
                 }
                 for error in errors {
                     tracing::debug!("folder {}: watcher error: {error}", self.ctx.spec.name);
@@ -119,13 +135,12 @@ pub(crate) fn start(ctx: Arc<FolderCtx>, msgs: mpsc::Sender<FolderMsg>) -> io::R
         kind,
         notify::WatcherKind::Fsevent | notify::WatcherKind::ReadDirectoryChangesWatcher
     );
-    let (relay_tx, mut relay_rx) = mpsc::channel::<FolderMsg>(RELAY_CHANNEL);
     let mut debouncer = notify_debouncer_full::new_debouncer(
         DEBOUNCE,
         None,
         HintRelay {
             ctx: ctx.clone(),
-            out: relay_tx,
+            out: msgs,
         },
     )
     .map_err(notify_error)?;
@@ -138,11 +153,6 @@ pub(crate) fn start(ctx: Arc<FolderCtx>, msgs: mpsc::Sender<FolderMsg>) -> io::R
     let watched = vec![ctx.root.clone()];
     let shared = Arc::new(Mutex::new(debouncer));
     let watched = Arc::new(Mutex::new(watched));
-    tokio::spawn(async move {
-        while let Some(msg) = relay_rx.recv().await {
-            let _ = msgs.try_send(msg);
-        }
-    });
     Ok(WatchHandle {
         root: ctx.root.clone(),
         debouncer: shared,

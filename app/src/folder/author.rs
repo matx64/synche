@@ -1,7 +1,7 @@
 use crate::folder::sys::{StatInfo, lstat};
 use crate::model::ReplicaId;
 use crate::model::{FileInfo, Kind, Version};
-use crate::util::hash::{ContentHash, compute_hash_blocking};
+use crate::util::hash::{ContentHash, FileSignature, compute_hash_blocking};
 use crate::util::paths::RelativePath;
 
 use super::actor::FolderActor;
@@ -23,7 +23,7 @@ impl DrawFail {
 
 pub(crate) enum Recheck {
     Fresh,
-    InSync,
+    InSync(Option<FileSignature>),
     Authored(Box<IndexRow>),
     Holdoff,
 }
@@ -32,14 +32,13 @@ pub(crate) enum DiskContent {
     Regular { hash: ContentHash, executable: bool },
     Directory,
     Symlink { target: String },
-    Other,
 }
 
 pub(crate) fn content_kind(content: &DiskContent) -> Kind {
     match content {
         DiskContent::Directory => Kind::Dir,
         DiskContent::Symlink { .. } => Kind::Symlink,
-        _ => Kind::File,
+        DiskContent::Regular { .. } => Kind::File,
     }
 }
 
@@ -54,7 +53,6 @@ pub(crate) fn disk_matches_row(content: &DiskContent, row: &FileInfo) -> bool {
         DiskContent::Symlink { target } => {
             row.kind == Kind::Symlink && row.symlink_target.as_deref() == Some(target.as_str())
         }
-        DiskContent::Other => false,
     }
 }
 
@@ -66,8 +64,7 @@ impl FolderActor {
     ) -> Result<(), String> {
         for parent in self.author_missing_parents(path, bs).await? {
             let sig = lstat(&self.ctx.abs(&parent.path)).ok().map(|s| s.sig());
-            let seq = self.alloc_seq();
-            bs.write_row(IndexRow::from_parts(parent, sig, false), seq);
+            bs.write_row(IndexRow::from_parts(parent, sig, false));
         }
         Ok(())
     }
@@ -117,13 +114,18 @@ impl FolderActor {
         stat: Option<StatInfo>,
         bs: &mut BatchState,
     ) -> Result<IndexRow, DrawFail> {
+        let content = match &stat {
+            Some(stat) => Some(
+                self.disk_content(path, stat)
+                    .await
+                    .map_err(DrawFail::Other)?,
+            ),
+            None => None,
+        };
         let (replica, counter) = self.take_draw_or_error().await?;
         match stat {
             Some(stat) => {
-                let content = self
-                    .disk_content(path, &stat)
-                    .await
-                    .map_err(DrawFail::Other)?;
+                let content = content.expect("content read for a present file");
                 let existing = self.read_row(path, bs).await;
                 let version = existing
                     .as_ref()
@@ -135,7 +137,6 @@ impl FolderActor {
                     DiskContent::Regular { hash, executable } => (Some(*hash), None, *executable),
                     DiskContent::Directory => (None, None, false),
                     DiskContent::Symlink { target } => (None, Some(target.clone()), false),
-                    DiskContent::Other => (None, None, false),
                 };
                 let file = FileInfo {
                     path: path.clone(),
@@ -187,7 +188,7 @@ impl FolderActor {
         let stat = lstat(&self.ctx.abs(path)).ok();
         match (&local, stat) {
             (None, None) => Ok(Recheck::Fresh),
-            (Some(local), None) if local.file.deleted => Ok(Recheck::InSync),
+            (Some(local), None) if local.file.deleted => Ok(Recheck::InSync(None)),
             (Some(_), None) => match self.authored_row_for_disk(path, None, bs).await {
                 Ok(authored) => Ok(Self::persist_authored(authored, bs)),
                 Err(DrawFail::Holdoff) => Ok(Recheck::Holdoff),
@@ -200,11 +201,11 @@ impl FolderActor {
             },
             (Some(local), Some(stat)) => {
                 if local.sig_matches(&stat) {
-                    return Ok(Recheck::InSync);
+                    return Ok(Recheck::InSync(Some(stat.sig())));
                 }
                 let content = self.disk_content(path, &stat).await?;
                 if disk_matches_row(&content, &local.file) {
-                    return Ok(Recheck::InSync);
+                    return Ok(Recheck::InSync(Some(stat.sig())));
                 }
                 match self.authored_row_for_disk(path, Some(stat), bs).await {
                     Ok(authored) => Ok(Self::persist_authored(authored, bs)),
@@ -216,9 +217,8 @@ impl FolderActor {
     }
 
     fn persist_authored(authored: IndexRow, bs: &mut BatchState) -> Recheck {
-        let seq = bs.row_writes.len() as u64 + 1;
-        bs.write_row(authored, seq);
-        Recheck::Authored(Box::new(bs.row_writes.last().expect("authored").0.clone()))
+        bs.write_row(authored);
+        Recheck::Authored(Box::new(bs.row_writes.last().expect("authored").clone()))
     }
 
     async fn disk_content(
@@ -248,7 +248,7 @@ impl FolderActor {
                 executable: stat.executable(),
             });
         }
-        Ok(DiskContent::Other)
+        Err("unsupported file type".to_string())
     }
 
     async fn author_from_content(
@@ -269,7 +269,6 @@ impl FolderActor {
             DiskContent::Regular { hash, executable } => (Some(*hash), None, *executable),
             DiskContent::Directory => (None, None, false),
             DiskContent::Symlink { target } => (None, Some(target.clone()), false),
-            DiskContent::Other => (None, None, false),
         };
         Ok(FileInfo {
             path: path.clone(),

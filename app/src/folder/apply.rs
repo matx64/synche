@@ -1,6 +1,6 @@
 use crate::folder::commit::{
-    CommitOutcome, DeleteOutcome, Displaced, check_ancestors, commit_delete, commit_file,
-    ensure_parents, materialize_copy, stage_symlink,
+    CommitOutcome, Displaced, check_ancestors, commit_delete, commit_file, ensure_parents,
+    materialize_copy, materialize_symlink_copy, stage_symlink, symlink_copy_hash,
 };
 use crate::folder::needs::{self, NeedMap, TrackedNeed};
 use crate::folder::sys::{StatInfo, lstat};
@@ -33,6 +33,14 @@ impl IndexRow {
         }
     }
 
+    pub fn as_write(&self) -> FileWrite {
+        FileWrite {
+            file: self.file.clone(),
+            local_sig: self.local_sig,
+            ignored: Some(self.ignored),
+        }
+    }
+
     pub fn sig_matches(&self, stat: &StatInfo) -> bool {
         match self.local_sig {
             Some(sig) => {
@@ -40,6 +48,7 @@ impl IndexRow {
                     && sig.ino == stat.ino
                     && sig.size == stat.size
                     && sig.mtime_ns == stat.mtime_ns
+                    && sig.ctime_ns == stat.ctime_ns
             }
             None => false,
         }
@@ -51,7 +60,7 @@ pub(crate) struct BatchState {
     pub records: HashMap<ReplicaId, Option<ReplicaRecord>>,
     pub key_ok: HashMap<crate::model::DeviceId, bool>,
     pub ignore_cache: ChainCache,
-    pub row_writes: Vec<(IndexRow, u64)>,
+    pub row_writes: Vec<IndexRow>,
     pub row_drops: Vec<RelativePath>,
     pub need_writes: Vec<needs::NeedRow>,
     pub need_deletes: Vec<RelativePath>,
@@ -87,9 +96,10 @@ impl BatchState {
         self.rows.insert(path, row);
     }
 
-    pub(crate) fn write_row(&mut self, row: IndexRow, seq: u64) {
+    pub(crate) fn write_row(&mut self, row: IndexRow) {
+        self.need_deletes.push(row.file.path.clone());
         self.rows.insert(row.file.path.clone(), Some(row.clone()));
-        self.row_writes.push((row, seq));
+        self.row_writes.push(row);
     }
 
     pub(crate) fn put_need(&mut self, row: needs::NeedRow) {
@@ -97,7 +107,7 @@ impl BatchState {
     }
 }
 
-enum Compared {
+pub(crate) enum Compared {
     Dominated,
     EqualWrite {
         merged: FileInfo,
@@ -106,11 +116,19 @@ enum Compared {
     Dominates {
         merged: FileInfo,
         local_now: Option<IndexRow>,
+        sig: Option<FileSignature>,
     },
     Concurrent {
         local_now: Option<IndexRow>,
+        sig: Option<FileSignature>,
     },
     HoldoffNeed,
+    Failed(String),
+}
+
+pub(crate) enum ApplyError {
+    Reject(String),
+    Fail(String),
 }
 
 impl FolderActor {
@@ -130,6 +148,7 @@ impl FolderActor {
                 tracing::warn!("apply dropped a row: {error}");
             }
         }
+        self.registry.note_violations(peer, bs.violations);
         if let Err(error) = self.commit_batch(Some((peer, &batch)), &mut bs).await {
             tracing::warn!("batch transaction failed; disk state wins on the next scan: {error}");
             return;
@@ -144,19 +163,8 @@ impl FolderActor {
         progress: Option<(crate::model::DeviceId, &crate::net::messages::IndexBatch)>,
         bs: &mut BatchState,
     ) -> Result<(), StoreError> {
-        let mut seqs = Vec::with_capacity(bs.row_writes.len());
-        for _ in 0..bs.row_writes.len() {
-            seqs.push(self.alloc_seq());
-        }
-        let writes: Vec<FileWrite> = bs
-            .row_writes
-            .iter()
-            .map(|(row, _)| FileWrite {
-                file: row.file.clone(),
-                local_sig: row.local_sig,
-                ignored: Some(row.ignored),
-            })
-            .collect();
+        let seqs = self.alloc_seqs(bs.row_writes.len());
+        let writes: Vec<FileWrite> = bs.row_writes.iter().map(IndexRow::as_write).collect();
         let now_ms = self.wall_now_ms();
         let mut tx = self.store.begin_folder_tx(self.folder_id()).await?;
         tx.put_files(&writes, &seqs, now_ms).await?;
@@ -190,6 +198,7 @@ impl FolderActor {
         }
         if let Some(max) = seqs.iter().max() {
             self.max_seq = self.max_seq.max(*max);
+            self.try_generation_bump().await;
         }
         Ok(())
     }
@@ -219,13 +228,32 @@ impl FolderActor {
         row: FileInfo,
         bs: &mut BatchState,
     ) -> Result<(), String> {
+        let target = row.clone();
+        match self.apply_checked(row, bs).await {
+            Ok(()) => Ok(()),
+            Err(ApplyError::Reject(message)) => Err(message),
+            Err(ApplyError::Fail(message)) => {
+                self.record_failed_need(target, &message, bs);
+                Ok(())
+            }
+        }
+    }
+
+    async fn apply_checked(
+        &mut self,
+        row: FileInfo,
+        bs: &mut BatchState,
+    ) -> Result<(), ApplyError> {
         if super::is_permanently_excluded(&row.path) {
             bs.violations += 1;
-            return Err(format!("excluded path {}", row.path));
+            return Err(ApplyError::Reject(format!("excluded path {}", row.path)));
         }
         if row.kind == Kind::File && !row.deleted && row.hash.is_none() {
             bs.violations += 1;
-            return Err(format!("live file {} without a hash", row.path));
+            return Err(ApplyError::Reject(format!(
+                "live file {} without a hash",
+                row.path
+            )));
         }
         if let Err(reject) = self.check_peer(&row, bs).await {
             if let PeerReject::MissingRecord(replica) | PeerReject::UntrustedKey(replica) = &reject
@@ -236,7 +264,10 @@ impl FolderActor {
                     .log_h2_rejection(self.folder_id(), *replica, device.as_ref())
                     .await;
             }
-            return Err(format!("row {} rejected: {reject}", row.path));
+            return Err(ApplyError::Reject(format!(
+                "row {} rejected: {reject}",
+                row.path
+            )));
         }
         let local = self.read_row(&row.path, bs).await;
         let ignored = local.as_ref().is_some_and(|local| local.ignored)
@@ -253,10 +284,11 @@ impl FolderActor {
             self.record_ignored_need(row, bs);
             return Ok(());
         }
+        check_ancestors(&self.ctx.root, &row.path).map_err(ApplyError::Fail)?;
         for (axis, _) in row.version.iter() {
             bs.touched_replicas.push(axis);
         }
-        let comparison = self.compare_and_recheck(&row, local, bs).await?;
+        let comparison = self.compare_and_recheck(&row, local, bs).await;
         match comparison {
             Compared::Dominated => Ok(()),
             Compared::EqualNothing => {
@@ -269,14 +301,20 @@ impl FolderActor {
                 self.write_merged_or_block(merged, bs).await;
                 Ok(())
             }
-            Compared::Dominates { merged, local_now } => {
-                self.apply_dominates(merged, local_now, bs).await
-            }
-            Compared::Concurrent { local_now } => self.apply_conflict(row, local_now, bs).await,
-            Compared::HoldoffNeed => {
-                self.record_failed_need(row, "local change pending", bs);
-                Ok(())
-            }
+            Compared::Dominates {
+                merged,
+                local_now,
+                sig,
+            } => self
+                .apply_dominates(merged, local_now, sig, bs)
+                .await
+                .map_err(ApplyError::Fail),
+            Compared::Concurrent { local_now, sig } => self
+                .apply_conflict(row, local_now, sig, bs)
+                .await
+                .map_err(ApplyError::Fail),
+            Compared::HoldoffNeed => Err(ApplyError::Fail("local change pending".to_string())),
+            Compared::Failed(message) => Err(ApplyError::Fail(message)),
         }
     }
 
@@ -285,26 +323,45 @@ impl FolderActor {
         row: &FileInfo,
         local: Option<IndexRow>,
         bs: &mut BatchState,
-    ) -> Result<Compared, String> {
-        match map_compare(local.clone(), row.clone()) {
-            Compared::Dominated => Ok(Compared::Dominated),
-            Compared::Dominates { merged, local_now } => {
-                match self.recheck_disk(&row.path, local_now.clone(), bs).await? {
-                    Recheck::Fresh | Recheck::InSync => {
-                        Ok(Compared::Dominates { merged, local_now })
+    ) -> Compared {
+        let compared = map_compare(local, row.clone());
+        let (path, local_now) = match &compared {
+            Compared::Dominates { local_now, .. } | Compared::Concurrent { local_now, .. } => {
+                (row.path.clone(), local_now.clone())
+            }
+            _ => return compared,
+        };
+        match self.recheck_disk(&path, local_now, bs).await {
+            Ok(Recheck::Fresh) => compared,
+            Ok(Recheck::InSync(sig)) => match compared {
+                Compared::Dominates {
+                    merged, local_now, ..
+                } => Compared::Dominates {
+                    merged,
+                    local_now,
+                    sig,
+                },
+                Compared::Concurrent { local_now, .. } => Compared::Concurrent { local_now, sig },
+                other => other,
+            },
+            Ok(Recheck::Authored(authored)) => {
+                let sig = authored.local_sig;
+                match map_compare(Some(*authored), row.clone()) {
+                    Compared::Dominates {
+                        merged, local_now, ..
+                    } => Compared::Dominates {
+                        merged,
+                        local_now,
+                        sig,
+                    },
+                    Compared::Concurrent { local_now, .. } => {
+                        Compared::Concurrent { local_now, sig }
                     }
-                    Recheck::Authored(authored) => Ok(map_compare(Some(*authored), row.clone())),
-                    Recheck::Holdoff => Ok(Compared::HoldoffNeed),
+                    other => other,
                 }
             }
-            Compared::Concurrent { local_now } => {
-                match self.recheck_disk(&row.path, local_now.clone(), bs).await? {
-                    Recheck::Fresh | Recheck::InSync => Ok(Compared::Concurrent { local_now }),
-                    Recheck::Authored(authored) => Ok(map_compare(Some(*authored), row.clone())),
-                    Recheck::Holdoff => Ok(Compared::HoldoffNeed),
-                }
-            }
-            other => Ok(other),
+            Ok(Recheck::Holdoff) => Compared::HoldoffNeed,
+            Err(message) => Compared::Failed(message),
         }
     }
 
@@ -314,9 +371,8 @@ impl FolderActor {
             return;
         }
         let existing = self.read_row(&merged.path, bs).await;
-        let seq = self.alloc_seq();
         let row = IndexRow::from_parts(merged.clone(), existing.and_then(|r| r.local_sig), false);
-        bs.write_row(row, seq);
+        bs.write_row(row);
         bs.item_error_clears.push(merged.path.clone());
     }
 
@@ -324,6 +380,7 @@ impl FolderActor {
         &mut self,
         merged: FileInfo,
         local_now: Option<IndexRow>,
+        sig: Option<FileSignature>,
         bs: &mut BatchState,
     ) -> Result<(), String> {
         if self.c3_blocked(&merged.path, &merged.version, bs).await {
@@ -335,7 +392,7 @@ impl FolderActor {
         }
         match merged.kind {
             Kind::Dir => self.apply_remote_dir(merged, local_now, bs).await,
-            Kind::Symlink => self.apply_remote_symlink(merged, local_now, bs).await,
+            Kind::Symlink => self.apply_remote_symlink(merged, local_now, sig, bs).await,
             Kind::File => {
                 let same_content = local_now.as_ref().is_some_and(|local| {
                     local.file.kind == Kind::File
@@ -370,24 +427,6 @@ impl FolderActor {
         }
         let wants = |hash: &ContentHash| needs::needs_wanting_hash(&self.pending_needs(bs), hash);
         match commit_delete(&self.ctx.root, &merged.path, park_hash, &wants) {
-            Ok(DeleteOutcome::Mismatch(_)) => {
-                let stat = lstat(&self.ctx.abs(&merged.path)).ok();
-                let authored = self
-                    .authored_row_for_disk(&merged.path, stat, bs)
-                    .await
-                    .map_err(|e| e.to_message())?;
-                match authored.file.compare(&merged) {
-                    Cmp::Dominates | Cmp::Equal => {
-                        self.write_row_now(authored.file, authored.local_sig, bs);
-                        Ok(())
-                    }
-                    Cmp::Dominated => {
-                        self.write_row_now(merged, None, bs);
-                        Ok(())
-                    }
-                    Cmp::Concurrent => self.apply_conflict(merged, Some(authored), bs).await,
-                }
-            }
             Ok(_) => {
                 self.write_row_now(merged, None, bs);
                 Ok(())
@@ -414,8 +453,7 @@ impl FolderActor {
                 if self.has_live_children(&merged.path, bs).await {
                     let authored = self.author_change_of(Kind::Dir, &merged.path, bs).await?;
                     let sig = lstat(&abs).ok().map(|s| s.sig());
-                    let seq = self.alloc_seq();
-                    bs.write_row(IndexRow::from_parts(authored, sig, false), seq);
+                    bs.write_row(IndexRow::from_parts(authored, sig, false));
                     Ok(())
                 } else {
                     self.write_row_now(merged, None, bs);
@@ -507,11 +545,12 @@ impl FolderActor {
         &mut self,
         merged: FileInfo,
         local_now: Option<IndexRow>,
+        sig: Option<FileSignature>,
         bs: &mut BatchState,
     ) -> Result<(), String> {
         #[cfg(not(unix))]
         {
-            let _ = (local_now, bs);
+            let _ = (local_now, sig, bs);
             self.record_failed_need(merged, "symlinks unsupported on this platform", bs);
             return Ok(());
         }
@@ -526,10 +565,10 @@ impl FolderActor {
                 self.record_failed_need(merged, "symlink row without a target", bs);
                 return Ok(());
             };
-            let expected_sig = local_now
+            let base_version = local_now
                 .as_ref()
-                .filter(|local| !local.file.deleted)
-                .and_then(|local| local.local_sig);
+                .map(|local| local.file.version.clone())
+                .unwrap_or_default();
             let staged = match stage_symlink(
                 &self.ctx.tmp_dir(),
                 &super::commit::path_key(&merged.path),
@@ -542,16 +581,10 @@ impl FolderActor {
                 }
             };
             let wants = |_hash: &ContentHash| false;
-            match commit_file(
-                &self.ctx.root,
-                &merged.path,
-                &staged,
-                expected_sig,
-                None,
-                &wants,
-            ) {
+            match commit_file(&self.ctx.root, &merged.path, &staged, sig, None, &wants) {
                 Ok(outcome) => {
-                    self.write_row_after_commit(merged, &outcome, bs);
+                    self.settle_commit(merged, &outcome, &staged, &base_version, bs)
+                        .await;
                     Ok(())
                 }
                 Err(e) => {
@@ -569,6 +602,10 @@ impl FolderActor {
         local_now: Option<IndexRow>,
         bs: &mut BatchState,
     ) -> Result<(), String> {
+        if let Err(error) = check_ancestors(&self.ctx.root, &merged.path) {
+            self.record_failed_need(merged, &error, bs);
+            return Ok(());
+        }
         let abs = self.ctx.abs(&merged.path);
         match super::sys::set_exec_bit_in_place(&abs, merged.executable) {
             Ok(final_stat) => {
@@ -599,6 +636,7 @@ impl FolderActor {
         &mut self,
         row: FileInfo,
         local_now: Option<IndexRow>,
+        sig: Option<FileSignature>,
         bs: &mut BatchState,
     ) -> Result<(), String> {
         let Some(local) = local_now else {
@@ -612,61 +650,43 @@ impl FolderActor {
         let only_exec_differs = winner.kind == loser.kind
             && winner.hash == loser.hash
             && winner.symlink_target == loser.symlink_target;
-        let copy_loser = if !loser.deleted && loser.hash.is_some() && !only_exec_differs {
-            Some(loser.clone())
-        } else {
-            None
-        };
+        let copy_loser = (!loser.deleted && !only_exec_differs && copy_hash_of(&loser).is_some())
+            .then_some(loser);
         let winner_row = {
             let mut row = winner;
             row.version = merged_version;
             row
         };
-        if winner_row.kind == Kind::Dir {
-            if let Some(copy_loser) = &copy_loser {
-                if winner_is_local {
-                    self.record_copy_need(copy_loser, &winner_row, bs);
-                    return Ok(());
-                }
-                self.materialize_copy_row(copy_loser, bs).await?;
+        if let Some(copy_loser) = &copy_loser {
+            if winner_is_local && copy_loser.kind == Kind::File {
+                self.record_copy_need(copy_loser, &winner_row, bs)?;
+            } else if !self.materialize_copy_row(copy_loser, bs).await? {
+                return Err("local change pending".to_string());
             }
-            if winner_is_local {
-                self.write_merged_or_block(winner_row, bs).await;
-            } else {
-                self.apply_remote_dir(winner_row, None, bs).await?;
-            }
+        }
+        if winner_is_local {
+            self.write_merged_or_block(winner_row, bs).await;
             return Ok(());
         }
-        match copy_loser {
-            Some(copy_loser) if !winner_is_local => {
-                self.materialize_copy_row(&copy_loser, bs).await?;
-                self.record_pull_need(winner_row, bs);
-                return Ok(());
-            }
-            Some(copy_loser) => {
-                self.record_copy_need(&copy_loser, &winner_row, bs);
-                self.write_merged_or_block(winner_row, bs).await;
-            }
-            None if winner_is_local => {
-                self.write_merged_or_block(winner_row, bs).await;
-                return Ok(());
-            }
-            None => {
-                self.record_pull_need(winner_row, bs);
-                return Ok(());
-            }
-        }
-        Ok(())
+        self.apply_dominates(winner_row, Some(local), sig, bs).await
     }
 
     async fn materialize_copy_row(
         &mut self,
         loser: &FileInfo,
         bs: &mut BatchState,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
+        if loser.kind == Kind::Symlink {
+            let copy_path = materialize_symlink_copy(&self.ctx.root, loser)
+                .map_err(|_| "copy name exhausted".to_string())?;
+            let mut copy_row = loser.clone();
+            copy_row.path = copy_path.clone();
+            let copy_sig = lstat(&self.ctx.abs(&copy_path)).ok().map(|s| s.sig());
+            bs.write_row(IndexRow::from_parts(copy_row, copy_sig, false));
+            return Ok(true);
+        }
         if !self.can_author().await {
-            self.record_copy_need(loser, loser, bs);
-            return Ok(());
+            return Ok(false);
         }
         let disk = self.ctx.abs(&loser.path);
         let source = match lstat(&disk) {
@@ -677,16 +697,15 @@ impl FolderActor {
             .await
             .map_err(|_| "copy name exhausted".to_string())?;
         let Some(copy_path) = copy_path else {
-            return Ok(());
+            return Ok(true);
         };
         let mut copy_row = loser.clone();
         copy_row.path = copy_path.clone();
         let copy_sig = lstat(self.ctx.abs(&copy_path).as_path())
             .ok()
             .map(|s| s.sig());
-        let seq = self.alloc_seq();
-        bs.write_row(IndexRow::from_parts(copy_row, copy_sig, false), seq);
-        Ok(())
+        bs.write_row(IndexRow::from_parts(copy_row, copy_sig, false));
+        Ok(true)
     }
 
     pub(crate) fn record_copy_need(
@@ -694,18 +713,14 @@ impl FolderActor {
         loser: &FileInfo,
         winner_row: &FileInfo,
         bs: &mut BatchState,
-    ) {
-        let Some(hash) = loser.hash else {
-            return;
-        };
-        let copy_path =
-            match loser
-                .path
-                .conflict_file_name(loser.mtime_ns, &loser.modified_by, &hash, None)
-            {
-                Ok(path) => path,
-                Err(_) => return,
-            };
+    ) -> Result<(), String> {
+        let hash = loser
+            .hash
+            .ok_or_else(|| "conflict loser without a hash".to_string())?;
+        let copy_path = loser
+            .path
+            .conflict_file_name(loser.mtime_ns, &loser.modified_by, &hash, None)
+            .map_err(|_| "conflict copy name unavailable".to_string())?;
         let mut target = loser.clone();
         target.path = copy_path.clone();
         let need = needs::new_row(
@@ -716,6 +731,7 @@ impl FolderActor {
             self.wall_now_ms(),
         );
         bs.put_need(need);
+        Ok(())
     }
 
     pub(crate) fn record_pull_need(&mut self, target: FileInfo, bs: &mut BatchState) {
@@ -823,7 +839,7 @@ impl FolderActor {
                 return true;
             }
         }
-        for (row, _) in &bs.row_writes {
+        for row in &bs.row_writes {
             if !row.file.deleted && row.file.hash == Some(hash) {
                 return true;
             }
@@ -899,15 +915,15 @@ impl FolderActor {
             .map(|record| record.device)
     }
 
-    pub(crate) fn alloc_seq(&mut self) -> u64 {
-        let seq = self.next_seq;
-        self.next_seq += 1;
-        seq
+    pub(crate) fn alloc_seqs(&mut self, count: usize) -> Vec<u64> {
+        let start = self.next_seq;
+        self.next_seq += count as u64;
+        (start..self.next_seq).collect()
     }
 
     pub(crate) async fn has_live_children(&self, dir: &RelativePath, bs: &mut BatchState) -> bool {
         let mut paths: Vec<&RelativePath> = bs.rows.keys().collect();
-        for (row, _) in &bs.row_writes {
+        for row in &bs.row_writes {
             paths.push(&row.file.path);
         }
         for path in paths {
@@ -931,23 +947,20 @@ impl FolderActor {
         sig: Option<FileSignature>,
         bs: &mut BatchState,
     ) {
-        let seq = self.alloc_seq();
-        bs.write_row(IndexRow::from_parts(merged.clone(), sig, false), seq);
+        bs.write_row(IndexRow::from_parts(merged.clone(), sig, false));
         bs.item_error_clears.push(merged.path.clone());
     }
 
-    pub(crate) fn write_row_after_commit(
+    pub(crate) async fn settle_commit(
         &mut self,
         merged: FileInfo,
         outcome: &CommitOutcome,
+        staged: &std::path::Path,
+        base: &Version,
         bs: &mut BatchState,
     ) {
-        if let Displaced::Changed(stat) = &outcome.displaced {
-            tracing::warn!(
-                "target {} changed during commit; the displaced file (ino {}) is kept in tmp",
-                merged.path,
-                stat.ino
-            );
+        if let Displaced::Changed(_) = &outcome.displaced {
+            self.keep_displaced(staged, &merged.path, base, bs).await;
         }
         let sig = match outcome.final_stat {
             Some(stat) => {
@@ -959,13 +972,20 @@ impl FolderActor {
             }
             None => None,
         };
-        let seq = self.alloc_seq();
-        bs.write_row(IndexRow::from_parts(merged.clone(), sig, false), seq);
+        bs.write_row(IndexRow::from_parts(merged.clone(), sig, false));
         bs.item_error_clears.push(merged.path.clone());
     }
 }
 
-fn map_compare(local: Option<IndexRow>, row: FileInfo) -> Compared {
+fn copy_hash_of(file: &FileInfo) -> Option<ContentHash> {
+    match file.kind {
+        Kind::File => file.hash,
+        Kind::Symlink => file.symlink_target.as_deref().map(symlink_copy_hash),
+        Kind::Dir => None,
+    }
+}
+
+pub(crate) fn map_compare(local: Option<IndexRow>, row: FileInfo) -> Compared {
     let raw = match &local {
         None => Cmp::Dominates,
         Some(local) => row.compare(&local.file),
@@ -982,7 +1002,11 @@ fn map_compare(local: Option<IndexRow>, row: FileInfo) -> Compared {
                 None => row,
             },
             local_now: local,
+            sig: None,
         },
-        Cmp::Concurrent => Compared::Concurrent { local_now: local },
+        Cmp::Concurrent => Compared::Concurrent {
+            local_now: local,
+            sig: None,
+        },
     }
 }

@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 
 pub const SYNCHENAME: &str = ".syncheignore";
 pub const GITNAME: &str = ".gitignore";
-pub const WORKTREE_INCLUDE: &str = ".worktreeinclude";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Decision {
@@ -25,6 +24,7 @@ impl Decision {
 #[derive(Default)]
 pub struct ChainCache {
     entries: HashMap<PathBuf, Option<Gitignore>>,
+    boundary: Option<PathBuf>,
 }
 
 impl ChainCache {
@@ -75,30 +75,7 @@ impl IgnoreRules {
         if synche != Decision::None {
             return synche;
         }
-        if self.worktreeinclude_matches(root, &abs, is_dir, cache) {
-            return Decision::None;
-        }
         self.chain_decision(root, &abs, is_dir, cache, GITNAME, false)
-    }
-
-    fn worktreeinclude_matches(
-        &self,
-        _root: &Path,
-        abs: &Path,
-        is_dir: bool,
-        cache: &mut ChainCache,
-    ) -> bool {
-        for dir in ancestor_dirs(abs) {
-            let path = dir.join(WORKTREE_INCLUDE);
-            let rules = cached_rules(cache, &path, || parse_ignore_file(&path));
-            if let Some(rules) = rules {
-                let rel_to_dir = abs.strip_prefix(&dir).unwrap_or(abs);
-                if matches!(rules.matched(rel_to_dir, is_dir), ignore::Match::Ignore(_)) {
-                    return true;
-                }
-            }
-        }
-        false
     }
 
     fn chain_decision(
@@ -110,7 +87,19 @@ impl IgnoreRules {
         file_name: &str,
         with_config: bool,
     ) -> Decision {
+        let boundary = boundary_for(root, cache);
         let mut decision = Decision::None;
+        if !with_config {
+            let exclude = info_exclude_path(&boundary);
+            if let Some(exclude) = exclude {
+                let rules = cached_rules(cache, &exclude, || {
+                    parse_ignore_file_at(&exclude, &boundary)
+                });
+                if let Some(rules) = rules {
+                    decision = from_match(rules.matched_path_or_any_parents(abs, is_dir));
+                }
+            }
+        }
         if with_config && !self.config_patterns.is_empty() {
             let rules = cached_rules(cache, &root.join("<>config"), || {
                 rules_from_patterns(&self.config_patterns, root)
@@ -119,7 +108,7 @@ impl IgnoreRules {
                 decision = from_match(rules.matched_path_or_any_parents(abs, is_dir));
             }
         }
-        for dir in ancestor_dirs(abs) {
+        for dir in ancestor_dirs(abs, &boundary) {
             let path = dir.join(file_name);
             let rules = cached_rules(cache, &path, || parse_ignore_file(&path));
             if let Some(rules) = rules {
@@ -144,18 +133,63 @@ fn from_match<T>(matched: Match<T>) -> Decision {
     }
 }
 
-fn ancestor_dirs(abs: &Path) -> Vec<PathBuf> {
+fn ancestor_dirs(abs: &Path, boundary: &Path) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     let mut current = abs.parent();
     while let Some(dir) = current {
-        if dir == Path::new("/") {
+        if !dir.starts_with(boundary) {
             break;
         }
         dirs.push(dir.to_path_buf());
+        if dir == boundary {
+            break;
+        }
         current = dir.parent();
     }
     dirs.reverse();
     dirs
+}
+
+fn boundary_for(root: &Path, cache: &mut ChainCache) -> PathBuf {
+    if let Some(boundary) = &cache.boundary {
+        return boundary.clone();
+    }
+    let boundary = root
+        .ancestors()
+        .find(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
+        .unwrap_or(root)
+        .to_path_buf();
+    cache.boundary = Some(boundary.clone());
+    boundary
+}
+
+fn info_exclude_path(boundary: &Path) -> Option<PathBuf> {
+    let dot_git = boundary.join(".git");
+    let meta = std::fs::symlink_metadata(&dot_git).ok()?;
+    let git_dir = if meta.is_dir() {
+        dot_git
+    } else {
+        let text = std::fs::read_to_string(&dot_git).ok()?;
+        let target = text.lines().find_map(|line| line.strip_prefix("gitdir:"))?;
+        let target = Path::new(target.trim());
+        let git_dir = if target.is_absolute() {
+            target.to_path_buf()
+        } else {
+            boundary.join(target)
+        };
+        match std::fs::read_to_string(git_dir.join("commondir")) {
+            Ok(common) => {
+                let common = Path::new(common.trim());
+                if common.is_absolute() {
+                    common.to_path_buf()
+                } else {
+                    git_dir.join(common)
+                }
+            }
+            Err(_) => git_dir,
+        }
+    };
+    Some(git_dir.join("info").join("exclude"))
 }
 
 fn cached_rules(
@@ -177,10 +211,14 @@ fn ignore_test_path(rel: &RelativePath) -> Option<RelativePath> {
 }
 
 pub fn parse_ignore_file(path: &Path) -> Option<Gitignore> {
+    parse_ignore_file_at(path, path.parent().unwrap_or(Path::new("/")))
+}
+
+fn parse_ignore_file_at(path: &Path, base: &Path) -> Option<Gitignore> {
     if !path.is_file() {
         return None;
     }
-    let mut builder = GitignoreBuilder::new(path.parent().unwrap_or(Path::new("/")));
+    let mut builder = GitignoreBuilder::new(base);
     if builder.add(path).is_some() {
         return None;
     }

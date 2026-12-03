@@ -95,6 +95,9 @@ pub trait FolderExchange: Send + Sync {
         incremental: bool,
     ) -> mpsc::Receiver<IndexBatch>;
     async fn forward_batch(&self, peer: &DeviceId, batch: IndexBatch);
+    async fn take_violations(&self, _peer: &DeviceId) -> usize {
+        0
+    }
 }
 
 #[derive(Clone)]
@@ -632,6 +635,15 @@ async fn steady_loop(
                             .is_some_and(|entry| entry.shared);
                         if deps.folders.shared(&remote, batch.folder_id) && declared_now {
                             deps.folders.forward_batch(&remote, batch).await;
+                            let hostile = deps.folders.take_violations(&remote).await;
+                            let mut over = false;
+                            for _ in 0..hostile {
+                                over |= rt.violations.record("hostile index rows").await;
+                            }
+                            if over {
+                                end.sent = close_after_cancel(&writer, &mut state, rt, Close::ProtocolError).await;
+                                break;
+                            }
                         } else if state.ever_shared.contains(&batch.folder_id) {
                             tracing::debug!("dropped a batch left in flight for folder {}", batch.folder_id);
                         } else if rt.violations.record("batch for an unshared folder").await {

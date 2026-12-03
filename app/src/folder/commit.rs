@@ -1,5 +1,7 @@
 use crate::folder::needs::NeedMap;
-use crate::folder::sys::{StatInfo, exchange, fsync_dir, lstat, rename_over, set_mode, set_mtime};
+use crate::folder::sys::{
+    StatInfo, exchange, fsync_dir, lstat, rename_noreplace, rename_over, set_mode, set_mtime,
+};
 use crate::model::FileInfo;
 use crate::util::hash::{ContentHash, FileSignature};
 use crate::util::paths::RelativePath;
@@ -120,6 +122,21 @@ pub fn ensure_parents(root: &Path, rel: &RelativePath) -> Result<Vec<RelativePat
     Ok(created)
 }
 
+pub fn target_moved() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, "target changed during commit")
+}
+
+pub fn is_target_moved(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::WouldBlock
+}
+
+fn sig_matches_stat(sig: &FileSignature, stat: &StatInfo) -> bool {
+    sig.dev == stat.dev
+        && sig.ino == stat.ino
+        && sig.size == stat.size
+        && sig.mtime_ns == stat.mtime_ns
+}
+
 pub fn commit_file(
     root: &Path,
     rel: &RelativePath,
@@ -128,6 +145,7 @@ pub fn commit_file(
     local_hash: Option<ContentHash>,
     wants_hash: &dyn Fn(&ContentHash) -> bool,
 ) -> io::Result<CommitOutcome> {
+    check_ancestors(root, rel).map_err(io::Error::other)?;
     let target = root.join(rel.as_str());
     let target_dir = target.parent().unwrap_or(root).to_path_buf();
     let parked = root.join(".synche/tmp/parked");
@@ -136,7 +154,7 @@ pub fn commit_file(
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if case_collides(&target_dir, &file_name) && case_insensitive_volume(&target_dir) {
+    if case_insensitive_volume(root, &target_dir) && case_collides(&target_dir, &file_name) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "case-insensitive name collision",
@@ -150,20 +168,30 @@ pub fn commit_file(
             "target is a directory",
         ));
     }
-    let displaced = if lstat(&target).is_ok() {
-        match exchange(staged, &target) {
+    let displaced = match expected_sig {
+        None => match rename_noreplace(staged, &target) {
+            Ok(()) => Displaced::None,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Err(target_moved()),
+            Err(e) => return Err(e),
+        },
+        Some(expected) => match exchange(staged, &target) {
             Ok(()) => {
                 let now_at_staged = lstat(staged)?;
                 finish_displaced(
                     &parked,
                     staged,
                     &now_at_staged,
-                    expected_sig,
+                    Some(expected),
                     local_hash,
                     wants_hash,
                 )?
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(target_moved()),
             Err(_) => {
+                match lstat(&target) {
+                    Ok(stat) if sig_matches_stat(&expected, &stat) => {}
+                    _ => return Err(target_moved()),
+                }
                 if let Some(hash) = local_hash
                     && wants_hash(&hash)
                 {
@@ -176,10 +204,7 @@ pub fn commit_file(
                     Displaced::Removed
                 }
             }
-        }
-    } else {
-        rename_over(staged, &target)?;
-        Displaced::None
+        },
     };
     fsync_dir(&target_dir)?;
     let final_stat = lstat(&target).ok();
@@ -204,30 +229,34 @@ pub fn case_collides(dir: &Path, file_name: &str) -> bool {
     })
 }
 
-fn case_insensitive_volume(dir: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+fn case_insensitive_volume(root: &Path, dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, bool>>> =
+        std::sync::OnceLock::new();
+    let Ok(dev) = std::fs::metadata(dir).map(|meta| meta.dev()) else {
         return false;
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy().into_owned();
-        let upper = name.to_ascii_uppercase();
-        if upper == name {
-            continue;
-        }
-        let upper_path = dir.join(&upper);
-        let Ok(upper_meta) = std::fs::symlink_metadata(&upper_path) else {
-            continue;
-        };
-        let Ok(entry_meta) = entry.metadata() else {
-            continue;
-        };
-        use std::os::unix::fs::MetadataExt;
-        if upper_meta.ino() == entry_meta.ino() {
-            return true;
-        }
+    let cache = CACHE.get_or_init(Default::default);
+    if let Ok(map) = cache.lock()
+        && let Some(known) = map.get(&dev)
+    {
+        return *known;
     }
-    false
+    let probed = probe_case_insensitive(&root.join(".synche/tmp"));
+    if let (Some(value), Ok(mut map)) = (probed, cache.lock()) {
+        map.insert(dev, value);
+    }
+    probed.unwrap_or(false)
+}
+
+fn probe_case_insensitive(tmp: &Path) -> Option<bool> {
+    let _ = std::fs::create_dir_all(tmp);
+    let lower = tmp.join(format!(".case-probe-{}", std::process::id()));
+    let upper = tmp.join(format!(".CASE-PROBE-{}", std::process::id()));
+    std::fs::write(&lower, b"").ok()?;
+    let insensitive = std::fs::symlink_metadata(&upper).is_ok();
+    let _ = std::fs::remove_file(&lower);
+    Some(insensitive)
 }
 
 fn finish_displaced(
@@ -238,12 +267,7 @@ fn finish_displaced(
     local_hash: Option<ContentHash>,
     wants_hash: &dyn Fn(&ContentHash) -> bool,
 ) -> io::Result<Displaced> {
-    let matches_expected = expected_sig.is_some_and(|sig| {
-        sig.dev == displaced_stat.dev
-            && sig.ino == displaced_stat.ino
-            && sig.size == displaced_stat.size
-            && sig.mtime_ns == displaced_stat.mtime_ns
-    });
+    let matches_expected = expected_sig.is_some_and(|sig| sig_matches_stat(&sig, displaced_stat));
     if !matches_expected {
         return Ok(Displaced::Changed(*displaced_stat));
     }
@@ -263,7 +287,6 @@ pub enum DeleteOutcome {
     Parked(ContentHash),
     Gone,
     Removed,
-    Mismatch(StatInfo),
 }
 
 pub fn commit_delete(
@@ -272,6 +295,7 @@ pub fn commit_delete(
     hash: Option<ContentHash>,
     wants_hash: &dyn Fn(&ContentHash) -> bool,
 ) -> io::Result<DeleteOutcome> {
+    check_ancestors(root, rel).map_err(io::Error::other)?;
     let target = root.join(rel.as_str());
     let stat = match lstat(&target) {
         Ok(stat) => stat,
@@ -341,6 +365,7 @@ fn materialize_copy_blocking(
         return Err(CopyNameError);
     };
     let origin = &loser.path;
+    check_ancestors(root, origin).map_err(|_| CopyNameError)?;
     for n in candidate_ns() {
         let candidate = origin
             .conflict_file_name(loser.mtime_ns, &loser.modified_by, &hash, n)
@@ -376,6 +401,63 @@ fn materialize_copy_blocking(
     Err(CopyNameError)
 }
 
+pub fn symlink_copy_hash(target: &str) -> ContentHash {
+    *blake3::hash(target.as_bytes()).as_bytes()
+}
+
+pub fn materialize_symlink_copy(
+    root: &Path,
+    loser: &FileInfo,
+) -> Result<RelativePath, CopyNameError> {
+    let target = loser.symlink_target.as_deref().ok_or(CopyNameError)?;
+    check_ancestors(root, &loser.path).map_err(|_| CopyNameError)?;
+    let hash = symlink_copy_hash(target);
+    for n in candidate_ns() {
+        let candidate = loser
+            .path
+            .conflict_file_name(loser.mtime_ns, &loser.modified_by, &hash, n)
+            .map_err(|_| CopyNameError)?;
+        let candidate_abs = root.join(candidate.as_str());
+        match std::os::unix::fs::symlink(target, &candidate_abs) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if std::fs::read_link(&candidate_abs)
+                    .is_ok_and(|existing| existing.to_string_lossy() == target)
+                {
+                    return Ok(candidate);
+                }
+            }
+            Err(_) => return Err(CopyNameError),
+        }
+    }
+    Err(CopyNameError)
+}
+
+pub fn quarantine_displaced(
+    root: &Path,
+    displaced: &Path,
+    origin: &RelativePath,
+) -> Option<PathBuf> {
+    let dir = root.join(".synche/displaced");
+    std::fs::create_dir_all(&dir).ok()?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut n = 0u32;
+    loop {
+        let name = format!("{}.{stamp}.{n}", path_key(origin));
+        let target = dir.join(name);
+        if std::fs::symlink_metadata(&target).is_err() {
+            return rename_noreplace(displaced, &target).ok().map(|()| target);
+        }
+        n += 1;
+        if n > 1000 {
+            return None;
+        }
+    }
+}
+
 fn candidate_ns() -> impl Iterator<Item = Option<u32>> {
     std::iter::once(None).chain((2u32..=COPY_N_MAX).map(Some))
 }
@@ -402,7 +484,7 @@ pub fn decode_part_name(name: &str) -> Option<(String, String)> {
     let dot = name.rfind('.')?;
     let (encoded, hash_hex) = name.split_at(dot);
     let hash_hex = &hash_hex[1..];
-    let mut decoded = String::with_capacity(encoded.len());
+    let mut decoded: Vec<u8> = Vec::with_capacity(encoded.len());
     let mut bytes = encoded.bytes();
     while let Some(byte) = bytes.next() {
         if byte == b'%' {
@@ -410,12 +492,12 @@ pub fn decode_part_name(name: &str) -> Option<(String, String)> {
             let lo = bytes.next()?;
             let hi = (hi as char).to_digit(16)?;
             let lo = (lo as char).to_digit(16)?;
-            decoded.push((hi * 16 + lo) as u8 as char);
+            decoded.push((hi * 16 + lo) as u8);
         } else {
-            decoded.push(byte as char);
+            decoded.push(byte);
         }
     }
-    Some((decoded, hash_hex.to_string()))
+    Some((String::from_utf8(decoded).ok()?, hash_hex.to_string()))
 }
 
 fn wanted_hashes(needs: &NeedMap) -> Vec<String> {
