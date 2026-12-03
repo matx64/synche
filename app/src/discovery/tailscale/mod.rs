@@ -38,17 +38,18 @@ impl TailscaleWhois for LocalWhois {
             Ok(Some(node)) => node,
             _ => return None,
         };
-        if node.stable_id.is_empty() || node.user_id == 0 {
+        if node.stable_id.is_empty() || node.user_id == 0 || node.sharee || !node.tags.is_empty() {
             return None;
         }
         Some(TailscaleNode {
             user_id: node.user_id,
-            tags: node.tags,
+            tags: Vec::new(),
         })
     }
 }
 
 pub const ABSENT_RETRY: Duration = Duration::from_secs(60);
+pub const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const BACKOFF_START: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
 
@@ -72,6 +73,7 @@ impl std::fmt::Display for TailscaleStatus {
 enum SessionEnd {
     Absent(String),
     Retry(String),
+    Ready,
 }
 
 pub async fn run(
@@ -96,6 +98,10 @@ pub async fn run(
                 backoff = (backoff * 2).min(BACKOFF_MAX);
                 wait
             }
+            SessionEnd::Ready => {
+                status.send_replace(TailscaleStatus::Starting);
+                Duration::ZERO
+            }
         };
         tokio::time::sleep(wait).await;
     }
@@ -108,10 +114,11 @@ async fn session(
     status: &watch::Sender<TailscaleStatus>,
     backoff: &mut Duration,
 ) -> SessionEnd {
-    let body = match api.status().await {
-        Ok(body) => body,
-        Err(ApiError::Unavailable(reason)) => return SessionEnd::Absent(reason),
-        Err(e) => return SessionEnd::Retry(e.to_string()),
+    let body = match tokio::time::timeout(OPEN_TIMEOUT, api.status()).await {
+        Ok(Ok(body)) => body,
+        Ok(Err(ApiError::Unavailable(reason))) => return SessionEnd::Absent(reason),
+        Ok(Err(e)) => return SessionEnd::Retry(e.to_string()),
+        Err(_) => return SessionEnd::Retry("status fetch timed out".to_string()),
     };
     let snapshot = match parse_status(&body) {
         Ok(snapshot) => snapshot,
@@ -123,12 +130,14 @@ async fn session(
     book.lock()
         .expect("address book lock")
         .replace_tailnet(snapshot);
-    let mut stream = match api.watch().await {
-        Ok(stream) => stream,
-        Err(ApiError::Unavailable(reason)) => return SessionEnd::Absent(reason),
-        Err(e) => return SessionEnd::Retry(e.to_string()),
+    let mut stream = match tokio::time::timeout(OPEN_TIMEOUT, api.watch()).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(ApiError::Unavailable(reason))) => return SessionEnd::Absent(reason),
+        Ok(Err(e)) => return SessionEnd::Retry(e.to_string()),
+        Err(_) => return SessionEnd::Retry("bus open timed out".to_string()),
     };
     let mut confirmed = false;
+    let mut running = true;
     loop {
         let line = match stream.next_line().await {
             Ok(Some(line)) => line,
@@ -139,19 +148,29 @@ async fn session(
             Ok(update) => update,
             Err(e) => return SessionEnd::Retry(e.to_string()),
         };
+        if update.suspended {
+            return SessionEnd::Retry("event stream suspended".to_string());
+        }
+        if let Some(state) = update.state {
+            if state != TAILSCALE_STATE_RUNNING {
+                if running {
+                    running = false;
+                    book.lock().expect("address book lock").clear_tailnet();
+                    status.send_replace(TailscaleStatus::Unavailable(
+                        "tailscale backend state is not Running".to_string(),
+                    ));
+                }
+                continue;
+            }
+            if !running {
+                return SessionEnd::Ready;
+            }
+        }
         if !confirmed {
             confirmed = true;
             *backoff = BACKOFF_START;
             status.send_replace(TailscaleStatus::Available);
             dialer.wake_all();
-        }
-        if update.suspended {
-            return SessionEnd::Retry("event stream suspended".to_string());
-        }
-        if let Some(state) = update.state
-            && state != TAILSCALE_STATE_RUNNING
-        {
-            return SessionEnd::Absent("tailscale backend state is not Running".to_string());
         }
         let online = book
             .lock()

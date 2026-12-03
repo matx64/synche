@@ -55,7 +55,31 @@ const STATUS: &str = r#"{
 const WHOIS: &str = r#"{
   "Node": {
     "ID": 102, "StableID": "nPHONE1CNTRL", "Name": "phone.tail1234.ts.net.",
-    "User": 0, "Addresses": ["100.64.0.2/32"], "Tags": null, "Online": true
+    "User": 0, "Sharer": 0, "Addresses": ["100.64.0.2/32"], "Tags": null, "Online": true
+  },
+  "UserProfile": {
+    "ID": 1001, "LoginName": "alice@example.com", "DisplayName": "Alice Example",
+    "ProfilePicURL": "https://example.com/alice.png"
+  },
+  "CapMap": {}
+}"#;
+
+const WHOIS_TAGGED: &str = r#"{
+  "Node": {
+    "ID": 108, "StableID": "nTAGGED1CNTRL", "Name": "own-tagged.tail1234.ts.net.",
+    "User": 1001, "Sharer": 0, "Addresses": ["100.64.0.8/32"], "Tags": ["tag:mine"], "Online": true
+  },
+  "UserProfile": {
+    "ID": 1001, "LoginName": "alice@example.com", "DisplayName": "Alice Example",
+    "ProfilePicURL": "https://example.com/alice.png"
+  },
+  "CapMap": {}
+}"#;
+
+const WHOIS_SHAREE: &str = r#"{
+  "Node": {
+    "ID": 107, "StableID": "nSHAREE1CNTRL", "Name": "shared-to-me.tail1234.ts.net.",
+    "User": 1001, "Sharer": 2002, "Addresses": ["100.64.0.7/32"], "Tags": null, "Online": true
   },
   "UserProfile": {
     "ID": 1001, "LoginName": "alice@example.com", "DisplayName": "Alice Example",
@@ -198,11 +222,36 @@ fn tailscale_localapi_parsers() {
         WhoisNode {
             stable_id: "nPHONE1CNTRL".to_string(),
             user_id: 1001,
+            sharee: false,
             tags: Vec::new(),
         },
-        "whois: node user falls back to the profile id, tags stay"
+        "whois: node user falls back to the profile id, zero sharer is not a sharee"
     );
     dump.push_str(&format!("{whois:?}"));
+    let tagged = parse_whois(WHOIS_TAGGED.as_bytes()).unwrap().unwrap();
+    assert_eq!(
+        tagged,
+        WhoisNode {
+            stable_id: "nTAGGED1CNTRL".to_string(),
+            user_id: 1001,
+            sharee: false,
+            tags: vec!["tag:mine".to_string()],
+        },
+        "whois: tags survive parsing so the auto-approve gate can reject them"
+    );
+    dump.push_str(&format!("{tagged:?}"));
+    let sharee = parse_whois(WHOIS_SHAREE.as_bytes()).unwrap().unwrap();
+    assert_eq!(
+        sharee,
+        WhoisNode {
+            stable_id: "nSHAREE1CNTRL".to_string(),
+            user_id: 1001,
+            sharee: true,
+            tags: Vec::new(),
+        },
+        "whois: a non-zero sharer distinct from the owner marks a sharee node"
+    );
+    dump.push_str(&format!("{sharee:?}"));
     for pii in PII {
         assert!(!dump.contains(pii), "{pii} must not survive parsing");
     }
@@ -251,6 +300,10 @@ fn tailscale_localapi_parsers() {
         ids(&view),
         vec!["nNEW1CNTRL", "nTABLET1CNTRL"],
         "probe follows the changed peer set"
+    );
+    assert!(
+        view.node("nFRIEND1CNTRL").is_none(),
+        "peers removed drops the node from the view"
     );
     assert_eq!(
         view.node("nTABLET1CNTRL").unwrap().online,

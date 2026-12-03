@@ -38,6 +38,7 @@ pub struct TailnetNode {
 pub struct WhoisNode {
     pub stable_id: String,
     pub user_id: u64,
+    pub sharee: bool,
     pub tags: Vec<String>,
 }
 
@@ -156,6 +157,8 @@ struct RawWhoisNode {
     stable_id: String,
     #[serde(rename = "User", default)]
     user_id: u64,
+    #[serde(rename = "Sharer", default)]
+    sharer: u64,
     #[serde(rename = "Tags")]
     tags: Option<Vec<String>>,
 }
@@ -262,6 +265,7 @@ pub fn parse_whois(body: &[u8]) -> Result<Option<WhoisNode>, ParseError> {
     Ok(Some(WhoisNode {
         stable_id: node.stable_id,
         user_id,
+        sharee: node.sharer != 0 && node.sharer != user_id,
         tags: node.tags.unwrap_or_default(),
     }))
 }

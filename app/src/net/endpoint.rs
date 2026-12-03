@@ -5,21 +5,26 @@ use crate::model::DeviceId;
 use iroh::endpoint::presets;
 use iroh::endpoint::{BindOpts, IdleTimeout, QuicTransportConfig};
 use iroh::endpoint_info::UserData;
-use iroh_mdns_address_lookup::MdnsAddressLookup;
+use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::sync::Mutex as TokioMutex;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+pub type LanEvents = Pin<Box<dyn futures::Stream<Item = DiscoveryEvent> + Send>>;
 
 pub const ALPN: &[u8] = b"synche/1";
 const MAX_PENDING_HANDSHAKES: usize = 64;
 pub const DEFAULT_SYNC_PORT: u16 = 42882;
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Error)]
 pub enum EndpointError {
@@ -79,6 +84,7 @@ pub struct NetEndpoint {
     handshake_tx: mpsc::Sender<Handshake>,
     handshake_permits: Arc<Semaphore>,
     lan: Option<MdnsAddressLookup>,
+    lan_events: TokioMutex<Option<LanEvents>>,
 }
 
 impl NetEndpoint {
@@ -116,22 +122,26 @@ impl NetEndpoint {
             .map_err(|e| io::Error::other(e.to_string()))?
             .bind()
             .await?;
-        let lan = if options.lan_device_name.is_some() {
+        let (lan, lan_events) = if options.lan_device_name.is_some() {
             match MdnsAddressLookup::builder().build(inner.id()) {
                 Ok(lookup) => {
-                    if let Ok(services) = inner.address_lookup() {
+                    if let Err(e) = inner.address_lookup() {
+                        tracing::warn!("address lookup services are unavailable: {e}");
+                    } else if let Ok(services) = inner.address_lookup() {
                         services.add(lookup.clone());
                     }
-                    Some(lookup)
+                    let events: LanEvents = Box::pin(lookup.subscribe().await);
+                    (Some(lookup), Some(events))
                 }
                 Err(e) => {
                     tracing::warn!("LAN discovery is unavailable: {e}");
-                    None
+                    (None, None)
                 }
             }
         } else {
-            None
+            (None, None)
         };
+        let lan_events = TokioMutex::new(lan_events);
         let (handshake_tx, handshakes) = mpsc::channel(16);
         Ok(Self {
             inner,
@@ -140,11 +150,16 @@ impl NetEndpoint {
             handshake_tx,
             handshake_permits: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
             lan,
+            lan_events,
         })
     }
 
     pub fn lan_lookup(&self) -> Option<MdnsAddressLookup> {
         self.lan.clone()
+    }
+
+    pub async fn take_lan_events(&self) -> Option<LanEvents> {
+        self.lan_events.lock().await.take()
     }
 
     pub fn set_device_name(&self, name: &str) {
@@ -153,8 +168,16 @@ impl NetEndpoint {
         }
     }
 
-    pub fn local_port(&self) -> Option<u16> {
-        self.inner.bound_sockets().first().map(SocketAddr::port)
+    pub fn local_ports(&self) -> Vec<u16> {
+        let mut ports: Vec<u16> = self
+            .inner
+            .bound_sockets()
+            .iter()
+            .map(SocketAddr::port)
+            .collect();
+        ports.sort();
+        ports.dedup();
+        ports
     }
 
     pub fn id(&self) -> DeviceId {
@@ -193,7 +216,7 @@ impl NetEndpoint {
                         let handshake = match incoming.await {
                             Ok(conn) => Ok(IrohLink::new(conn)),
                             Err(e) => {
-                                tracing::warn!("iroh connection failed during handshake: {e}");
+                                tracing::debug!("iroh connection failed during handshake: {e}");
                                 Err(e)
                             }
                         };
@@ -216,4 +239,28 @@ impl NetEndpoint {
     pub async fn close(&self) {
         self.inner.close().await;
     }
+}
+
+pub async fn probe_connect(remote: DeviceId, addr: SocketAddr) -> Result<(), EndpointError> {
+    let key = endpoint_id(remote).map_err(|_| EndpointError::BadRemoteId)?;
+    let target = iroh::EndpointAddr::new(key).with_ip_addr(addr);
+    let endpoint = iroh::Endpoint::builder(presets::Minimal)
+        .secret_key(iroh::SecretKey::generate())
+        .alpns(vec![ALPN.to_vec()])
+        .relay_mode(iroh::RelayMode::Disabled)
+        .bind()
+        .await?;
+    let result = match timeout(PROBE_TIMEOUT, endpoint.connect(target, ALPN)).await {
+        Ok(Ok(conn)) => {
+            conn.close(0u32.into(), b"");
+            Ok(())
+        }
+        Ok(Err(e)) => Err(EndpointError::Io(io::Error::other(e.to_string()))),
+        Err(_) => Err(EndpointError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "probe dial timed out",
+        ))),
+    };
+    endpoint.close().await;
+    result
 }

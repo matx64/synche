@@ -1,17 +1,12 @@
 use super::SharedBook;
 use super::dialer::DialerHandle;
 use crate::model::DeviceId;
+use crate::net::endpoint::LanEvents;
 use futures::StreamExt;
-use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
+use iroh_mdns_address_lookup::DiscoveryEvent;
 use std::net::SocketAddr;
 
-pub async fn run(
-    lookup: MdnsAddressLookup,
-    local: DeviceId,
-    book: SharedBook,
-    dialer: DialerHandle,
-) {
-    let mut events = lookup.subscribe().await;
+pub async fn run(mut events: LanEvents, local: DeviceId, book: SharedBook, dialer: DialerHandle) {
     while let Some(event) = events.next().await {
         match event {
             DiscoveryEvent::Discovered { endpoint_info, .. } => {

@@ -1,7 +1,7 @@
 use super::tailscale::{Notification, TailnetNode, TailnetSnapshot, TailnetView};
 use crate::identity::TailscaleNode;
 use crate::model::DeviceId;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 
 pub const LAST_SUCCESS_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
@@ -44,11 +44,13 @@ struct Success {
 #[derive(Debug)]
 pub struct AddressBook {
     sync_port: u16,
+    static_raw: HashMap<DeviceId, Vec<String>>,
     statics: HashMap<DeviceId, Vec<SocketAddr>>,
+    trusted: HashSet<DeviceId>,
     lan: HashMap<DeviceId, LanEntry>,
     lan_order: Vec<DeviceId>,
     success: HashMap<DeviceId, Success>,
-    mapped: HashMap<DeviceId, String>,
+    mapped: BTreeMap<DeviceId, String>,
     tailnet: TailnetView,
 }
 
@@ -56,17 +58,30 @@ impl AddressBook {
     pub fn new(sync_port: u16) -> Self {
         Self {
             sync_port,
+            static_raw: HashMap::new(),
             statics: HashMap::new(),
+            trusted: HashSet::new(),
             lan: HashMap::new(),
             lan_order: Vec::new(),
             success: HashMap::new(),
-            mapped: HashMap::new(),
+            mapped: BTreeMap::new(),
             tailnet: TailnetView::default(),
         }
     }
 
     pub fn set_sync_port(&mut self, port: u16) {
+        if port == self.sync_port {
+            return;
+        }
         self.sync_port = port;
+        let raw: Vec<(DeviceId, Vec<String>)> = self
+            .static_raw
+            .iter()
+            .map(|(d, a)| (*d, a.clone()))
+            .collect();
+        for (device, addresses) in raw {
+            self.set_static(device, &addresses);
+        }
     }
 
     pub fn set_static(&mut self, device: DeviceId, addresses: &[String]) -> Vec<String> {
@@ -82,12 +97,22 @@ impl AddressBook {
                 _ => rejected.push(text.clone()),
             }
         }
+        self.static_raw.insert(device, addresses.to_vec());
         if parsed.is_empty() {
             self.statics.remove(&device);
+            self.static_raw.remove(&device);
         } else {
             self.statics.insert(device, parsed);
         }
         rejected
+    }
+
+    pub fn mark_trusted(&mut self, device: DeviceId) {
+        self.trusted.insert(device);
+    }
+
+    pub fn unmark_trusted(&mut self, device: &DeviceId) {
+        self.trusted.remove(device);
     }
 
     pub fn observe_lan(
@@ -106,8 +131,14 @@ impl AddressBook {
             Some(prev) => fresh.iter().any(|a| !prev.addrs.contains(a)),
             None => {
                 if self.lan.len() >= MAX_LAN_DEVICES {
-                    let oldest = self.lan_order.remove(0);
-                    self.lan.remove(&oldest);
+                    let victim = self
+                        .lan_order
+                        .iter()
+                        .find(|d| !self.trusted.contains(d))
+                        .copied()
+                        .unwrap_or_else(|| self.lan_order[0]);
+                    self.lan_order.retain(|d| *d != victim);
+                    self.lan.remove(&victim);
                 }
                 self.lan_order.push(device);
                 true
@@ -171,10 +202,6 @@ impl AddressBook {
         Some(stable)
     }
 
-    pub fn is_mapped(&self, device: &DeviceId) -> bool {
-        self.mapped.contains_key(device)
-    }
-
     pub fn device_for_node(&self, stable_id: &str) -> Option<DeviceId> {
         self.mapped
             .iter()
@@ -214,29 +241,45 @@ impl AddressBook {
                 push(*addr, Source::LanMdns);
             }
         }
-        let mapped_node = self
+        if let Some(node) = self
             .mapped
             .get(device)
             .and_then(|stable| self.tailnet.node(stable))
-            .filter(|n| n.online == Some(true));
-        match mapped_node {
-            Some(node) => {
-                for ip in &node.ips {
-                    push(SocketAddr::new(*ip, self.sync_port), Source::Tailscale);
-                }
-            }
-            None => {
-                for node in self.tailnet.probe_candidates() {
-                    if self.mapped.values().any(|s| *s == node.stable_id) {
-                        continue;
-                    }
-                    for ip in &node.ips {
-                        push(SocketAddr::new(*ip, self.sync_port), Source::Tailscale);
-                    }
-                }
+            .filter(|n| n.online == Some(true))
+        {
+            for ip in &node.ips {
+                push(SocketAddr::new(*ip, self.sync_port), Source::Tailscale);
             }
         }
         out
+    }
+
+    pub fn probe_targets(&self) -> Vec<(String, Vec<SocketAddr>)> {
+        self.tailnet
+            .probe_candidates()
+            .iter()
+            .filter(|n| !self.mapped.values().any(|s| *s == n.stable_id))
+            .map(|n| {
+                (
+                    n.stable_id.clone(),
+                    n.ips
+                        .iter()
+                        .map(|ip| SocketAddr::new(*ip, self.sync_port))
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    pub fn record_mapping(&mut self, device: DeviceId, stable_id: &str) {
+        self.mapped.insert(device, stable_id.to_string());
+    }
+
+    pub fn mapped_node_online(&self, device: &DeviceId) -> bool {
+        self.mapped
+            .get(device)
+            .and_then(|stable| self.tailnet.node(stable))
+            .is_some_and(|n| n.online == Some(true))
     }
 
     pub fn is_probe_candidate(&self, stable_id: &str) -> bool {
