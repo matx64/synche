@@ -1,0 +1,1000 @@
+use crate::folder::sys::{DirHandle, StatInfo, lstat};
+use crate::model::{FileInfo, Kind, Version};
+use crate::store::StoreError;
+use crate::util::hash::{FileSignature, compute_hash_blocking};
+use crate::util::paths::RelativePath;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+
+use super::actor::FolderActor;
+use super::apply::IndexRow;
+use super::ignore::{ChainCache, IgnoreRules};
+use super::marker::{self, MarkerState, StartDecision};
+
+const MAX_WALK_DEPTH: usize = 200;
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub(crate) enum DirKey {
+    Root,
+    Dir(RelativePath),
+}
+
+impl DirKey {
+    fn join(&self, name: &std::ffi::OsStr) -> Option<RelativePath> {
+        match self {
+            DirKey::Root => RelativePath::try_from(name.to_string_lossy().to_string()).ok(),
+            DirKey::Dir(dir) => {
+                RelativePath::try_from(format!("{}/{}", dir.as_str(), name.to_string_lossy())).ok()
+            }
+        }
+    }
+}
+
+fn parent_key(path: &RelativePath) -> DirKey {
+    match path.as_str().rfind('/') {
+        Some(i) => RelativePath::try_from(&path.as_str()[..i])
+            .map(DirKey::Dir)
+            .unwrap_or(DirKey::Root),
+        None => DirKey::Root,
+    }
+}
+
+#[derive(Clone)]
+pub(crate) enum Scope {
+    All,
+    Under(RelativePath),
+    File(RelativePath),
+}
+
+impl Scope {
+    fn covers(&self, path: &RelativePath) -> bool {
+        match self {
+            Scope::All => true,
+            Scope::Under(root) => path.starts_with_dir(root),
+            Scope::File(root) => path == root,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) enum GuardResult {
+    Proceed,
+    Paused(&'static str),
+    Failed(String),
+}
+
+#[derive(Debug)]
+pub(crate) enum StatContent {
+    Regular {
+        hash: crate::util::hash::ContentHash,
+        executable: bool,
+    },
+    Directory,
+    Symlink(String),
+    Other,
+}
+
+impl StatContent {
+    fn kind(&self) -> Kind {
+        match self {
+            StatContent::Directory => Kind::Dir,
+            StatContent::Symlink(_) => Kind::Symlink,
+            _ => Kind::File,
+        }
+    }
+
+    fn matches_row(&self, row: &FileInfo) -> bool {
+        if row.deleted {
+            return false;
+        }
+        match self {
+            StatContent::Regular { hash, executable } => {
+                row.kind == Kind::File
+                    && row.hash.as_ref() == Some(hash)
+                    && row.executable == *executable
+            }
+            StatContent::Directory => row.kind == Kind::Dir,
+            StatContent::Symlink(target) => {
+                row.kind == Kind::Symlink && row.symlink_target.as_deref() == Some(target.as_str())
+            }
+            StatContent::Other => false,
+        }
+    }
+}
+
+pub(crate) struct PendingChange {
+    path: RelativePath,
+    content: StatContent,
+    base: Option<FileInfo>,
+    mtime_ns: i64,
+    size: u64,
+    sig: Option<FileSignature>,
+}
+
+pub(crate) struct WalkOutput {
+    pub(crate) pending: Vec<PendingChange>,
+    pub(crate) seen: HashSet<RelativePath>,
+    pub(crate) listed_ok: HashSet<DirKey>,
+    pub(crate) found_dirs: Vec<PathBuf>,
+    pub(crate) missing: Vec<(RelativePath, Kind)>,
+    pub(crate) refresh: Vec<(RelativePath, FileSignature)>,
+    pub(crate) to_flag: Vec<RelativePath>,
+    pub(crate) ignored_skipped: usize,
+    pub(crate) warnings: Vec<String>,
+}
+
+pub(crate) struct WalkInput {
+    pub(crate) root: PathBuf,
+    pub(crate) ignore_rules: IgnoreRules,
+    pub(crate) live: HashMap<RelativePath, (FileInfo, Option<FileSignature>)>,
+    pub(crate) scope: Scope,
+    pub(crate) root_dev: u64,
+}
+
+impl FolderActor {
+    pub(crate) async fn guard(&mut self, root: &DirHandle) -> GuardResult {
+        let fd_stat = match root.stat() {
+            Ok(stat) => stat,
+            Err(_) => return GuardResult::Paused("root missing"),
+        };
+        match lstat(&self.ctx.root) {
+            Ok(path_stat) if path_stat.dev == fd_stat.dev && path_stat.ino == fd_stat.ino => {}
+            _ => return GuardResult::Paused("root replaced"),
+        }
+        let marker_state = match marker::read_through(root) {
+            Ok(state) => state,
+            Err(_) => return GuardResult::Paused("marker unreadable"),
+        };
+        let row = match self.store.folder_row(self.folder_id()).await {
+            Ok(Some(row)) => row,
+            Ok(None) => return GuardResult::Failed("folder row vanished".to_string()),
+            Err(e) => return GuardResult::Failed(e.to_string()),
+        };
+        let decision = marker::decide(
+            &self.ctx.spec,
+            &self.ctx.root,
+            Some(row),
+            marker_state,
+            Some(fd_stat),
+            self.restore_mode,
+        );
+        match decision {
+            StartDecision::Scan {
+                bump_generation,
+                rotate_index_id,
+                restore_pending,
+            } => {
+                let already_flagged = self.restore_mode;
+                let throttled = !restore_pending
+                    && !rotate_index_id
+                    && self.wall_now_ms() - self.last_generation_bump_ms
+                        < self.options.generation_bump_interval_ms;
+                if !already_flagged
+                    && !throttled
+                    && let Err(e) = self
+                        .bump_generation(
+                            bump_generation,
+                            rotate_index_id,
+                            restore_pending,
+                            fd_stat.dev,
+                        )
+                        .await
+                {
+                    return GuardResult::Failed(e);
+                }
+                if restore_pending {
+                    self.restore_mode = true;
+                }
+                GuardResult::Proceed
+            }
+            StartDecision::Readopt {
+                reason,
+                bump_generation,
+            } => {
+                if let Err(e) = self.adopt_folder(bump_generation).await {
+                    return GuardResult::Failed(e);
+                }
+                tracing::info!("folder re-adopted: {reason}");
+                GuardResult::Proceed
+            }
+            StartDecision::AdoptExistingDirectory => {
+                if let Err(e) = self.adopt_folder(1).await {
+                    return GuardResult::Failed(e);
+                }
+                GuardResult::Proceed
+            }
+            StartDecision::Pause(reason) => GuardResult::Paused(reason),
+        }
+    }
+
+    pub(crate) async fn bump_generation(
+        &mut self,
+        generation: u64,
+        rotate_index_id: bool,
+        restore_pending: bool,
+        root_dev: u64,
+    ) -> Result<(), String> {
+        let adoption = match self.cached_row_adoption {
+            Some(adoption) => adoption,
+            None => return Err("no folder row".to_string()),
+        };
+        let marker_file = marker::Marker::new(self.folder_id(), adoption, generation);
+        marker::write(&self.ctx.root, &marker_file).map_err(|e| e.to_string())?;
+        let index_id = if rotate_index_id {
+            match self.store.rotate_index_id(self.folder_id()).await {
+                Ok(id) => Some(id),
+                Err(e) => return Err(e.to_string()),
+            }
+        } else {
+            None
+        };
+        let mut tx = match self.store.begin_folder_tx(self.folder_id()).await {
+            Ok(tx) => tx,
+            Err(e) => return Err(e.to_string()),
+        };
+        if tx
+            .set_folder_flags(restore_pending, Some(root_dev), Some(generation), index_id)
+            .await
+            .is_err()
+            || tx.commit().await.is_err()
+        {
+            return Err("generation transaction failed".to_string());
+        }
+        self.last_generation_bump_ms = self.wall_now_ms();
+        self.restore_mode = restore_pending;
+        self.pending_root_dev_write = !restore_pending;
+        Ok(())
+    }
+
+    pub(crate) async fn light_guard(
+        &self,
+        root: &DirHandle,
+        snapshot: &MarkerState,
+    ) -> GuardResult {
+        let Ok(fd_stat) = root.stat() else {
+            return GuardResult::Paused("root missing");
+        };
+        match lstat(&self.ctx.root) {
+            Ok(path_stat) if path_stat.dev == fd_stat.dev && path_stat.ino == fd_stat.ino => {}
+            _ => return GuardResult::Paused("root replaced"),
+        }
+        let current = match marker::read_through(root) {
+            Ok(state) => state,
+            Err(_) => return GuardResult::Paused("marker unreadable"),
+        };
+        if &current != snapshot {
+            return GuardResult::Paused("marker changed");
+        }
+        GuardResult::Proceed
+    }
+
+    pub(crate) async fn run_scan(&mut self, hint: Option<RelativePath>) {
+        let root = match DirHandle::open_root(&self.ctx.root) {
+            Ok(root) => root,
+            Err(_) => {
+                self.pause("root missing").await;
+                return;
+            }
+        };
+        let snapshot = match marker::read_through(&root) {
+            Ok(state) => state,
+            Err(_) => {
+                self.pause("marker unreadable").await;
+                return;
+            }
+        };
+        let guard_result = self.guard(&root).await;
+        match guard_result {
+            GuardResult::Proceed => {}
+            GuardResult::Paused(reason) => {
+                self.pause(reason).await;
+                return;
+            }
+            GuardResult::Failed(error) => {
+                tracing::warn!("folder guard failed: {error}");
+                self.pause("guard error").await;
+                return;
+            }
+        }
+        let root_dev = match root.stat() {
+            Ok(stat) => stat.dev,
+            Err(_) => {
+                self.pause("root missing").await;
+                return;
+            }
+        };
+        let rows = match self.store.files_for_folder(self.folder_id()).await {
+            Ok(rows) => rows,
+            Err(e) => {
+                tracing::warn!("scan could not read the index: {e}");
+                return;
+            }
+        };
+        let mut cache = ChainCache::new();
+        let mut live: HashMap<RelativePath, (FileInfo, Option<FileSignature>)> = HashMap::new();
+        let mut flagged_unignore: Vec<(RelativePath, FileInfo, Option<FileSignature>)> = Vec::new();
+        for stored in rows {
+            if stored.ignored {
+                let still = self
+                    .ignore_rules
+                    .decide(
+                        &self.ctx.root,
+                        &stored.file.path,
+                        stored.file.kind == Kind::Dir,
+                        &mut cache,
+                    )
+                    .is_ignored();
+                if still {
+                    continue;
+                }
+                flagged_unignore.push((
+                    stored.file.path.clone(),
+                    stored.file.clone(),
+                    stored.local_sig,
+                ));
+            }
+            live.insert(stored.file.path.clone(), (stored.file, stored.local_sig));
+        }
+        let scope = match &hint {
+            None => Scope::All,
+            Some(path) => match lstat(&self.ctx.abs(path)) {
+                Ok(stat) if stat.is_dir() => Scope::Under(path.clone()),
+                Ok(_) => Scope::File(path.clone()),
+                Err(_)
+                    if live
+                        .get(path)
+                        .is_some_and(|(file, _)| file.kind == Kind::Dir) =>
+                {
+                    Scope::Under(path.clone())
+                }
+                Err(_) => Scope::File(path.clone()),
+            },
+        };
+        let root_path = self.ctx.root.clone();
+        let ignore_rules = self.ignore_rules.clone();
+        let full = hint.is_none();
+        let walk = tokio::task::spawn_blocking(move || {
+            run_walk(WalkInput {
+                root: root_path,
+                ignore_rules,
+                live,
+                scope,
+                root_dev,
+            })
+        })
+        .await;
+        let walk = match walk {
+            Ok(walk) => walk,
+            Err(e) => {
+                tracing::warn!("scan walk failed to run: {e}");
+                return;
+            }
+        };
+        for warning in &walk.warnings {
+            tracing::warn!("folder {}: {warning}", self.ctx.spec.name);
+        }
+        self.finish_scan(&root, &snapshot, walk, full, flagged_unignore)
+            .await;
+    }
+
+    async fn finish_scan(
+        &mut self,
+        root: &DirHandle,
+        snapshot: &MarkerState,
+        walk: WalkOutput,
+        full: bool,
+        flagged_unignore: Vec<(RelativePath, FileInfo, Option<FileSignature>)>,
+    ) {
+        let completed = !walk
+            .warnings
+            .iter()
+            .any(|warning| warning.starts_with("walk error at "));
+        if !completed {
+            let first = walk
+                .warnings
+                .iter()
+                .find(|warning| warning.starts_with("walk error at "))
+                .cloned();
+            self.ctx.publish(move |status| status.warning = first);
+        } else if full {
+            self.ctx.publish(|status| {
+                if status
+                    .warning
+                    .as_deref()
+                    .is_some_and(|warning| warning.starts_with("walk error at "))
+                {
+                    status.warning = None;
+                }
+            });
+        }
+        let mut rows: Vec<IndexRow> = Vec::new();
+        let mut authoring_failed = false;
+        for change in walk.pending {
+            let base_version = change
+                .base
+                .as_ref()
+                .map(|file| file.version.clone())
+                .unwrap_or_else(Version::default);
+            let file = match self
+                .author_entry(
+                    &change.path,
+                    &change.content,
+                    &base_version,
+                    change.mtime_ns,
+                    change.size,
+                )
+                .await
+            {
+                Ok(file) => file,
+                Err(e) => {
+                    authoring_failed = true;
+                    tracing::warn!(
+                        "folder {}: authoring unavailable at {}: {e}",
+                        self.ctx.spec.name,
+                        change.path
+                    );
+                    continue;
+                }
+            };
+            rows.push(IndexRow::from_parts(file, change.sig, false));
+        }
+        for (path, kind) in &walk.missing {
+            if self.restore_mode {
+                continue;
+            }
+            let base_version = match self.store.get_file(self.folder_id(), path).await {
+                Ok(Some(stored)) => stored.file.version,
+                _ => Version::default(),
+            };
+            match self.author_tombstone_of(path, *kind, &base_version).await {
+                Ok(file) => rows.push(IndexRow::from_parts(file, None, false)),
+                Err(e) => {
+                    authoring_failed = true;
+                    tracing::warn!(
+                        "folder {}: tombstone unavailable at {}: {e}",
+                        self.ctx.spec.name,
+                        path
+                    );
+                }
+            }
+        }
+        let authored_paths: HashSet<RelativePath> =
+            rows.iter().map(|row| row.file.path.clone()).collect();
+        for (path, file, sig) in flagged_unignore {
+            if !authored_paths.contains(&path) {
+                rows.push(IndexRow::from_parts(file, sig, false));
+            }
+        }
+        let drops: Vec<RelativePath> = if self.restore_mode {
+            walk.missing.iter().map(|(path, _)| path.clone()).collect()
+        } else {
+            Vec::new()
+        };
+        rows.sort_by(|a, b| {
+            a.file
+                .deleted
+                .cmp(&b.file.deleted)
+                .then_with(|| match a.file.deleted {
+                    false => a.file.path.as_str().cmp(b.file.path.as_str()),
+                    true => std::cmp::Ordering::Equal,
+                })
+        });
+        if (!walk.refresh.is_empty() || !walk.to_flag.is_empty())
+            && let Ok(mut tx) = self.store.begin_folder_tx(self.folder_id()).await
+            && tx.set_local_sigs(&walk.refresh).await.is_ok()
+            && tx.set_ignored(&walk.to_flag, true).await.is_ok()
+        {
+            let _ = tx.commit().await;
+        }
+        if authoring_failed {
+            tracing::warn!(
+                "folder {}: scan ran with authoring unavailable",
+                self.ctx.spec.name
+            );
+        }
+        let chunk_size = self.options.chunk_rows.max(1);
+        let total_chunks = rows.len().div_ceil(chunk_size);
+        for (index, chunk) in rows.chunks(chunk_size).enumerate() {
+            let is_final = index + 1 == total_chunks;
+            let destructive =
+                chunk.iter().any(|row| row.file.deleted) || is_final && !drops.is_empty();
+            if destructive
+                && let GuardResult::Paused(reason) = self.light_guard(root, snapshot).await
+            {
+                self.pause(reason).await;
+                return;
+            }
+            if let Err(e) = self
+                .commit_scan_chunk(chunk, &drops, completed && full && is_final, root)
+                .await
+            {
+                tracing::warn!(
+                    "folder {}: scan chunk commit failed: {e}",
+                    self.ctx.spec.name
+                );
+                return;
+            }
+        }
+        if total_chunks == 0
+            && completed
+            && full
+            && (!drops.is_empty() || self.restore_mode || self.pending_root_dev_write)
+            && let Err(e) = self.commit_scan_chunk(&[], &drops, true, root).await
+        {
+            tracing::warn!(
+                "folder {}: scan finalization failed: {e}",
+                self.ctx.spec.name
+            );
+            return;
+        }
+        if completed && full {
+            super::commit::sweep_parked_after_rescan(&self.ctx.parked_dir(), &self.needs).ok();
+            self.sync_watcher(&walk.found_dirs, true);
+            self.try_generation_bump().await;
+        } else if completed {
+            self.sync_watcher(&walk.found_dirs, false);
+        }
+        if matches!(self.state, super::FolderStateKind::Scanning) {
+            self.mark_active();
+            self.ctx.bump_epoch();
+        }
+        self.publish_max_seq();
+    }
+
+    async fn commit_scan_chunk(
+        &mut self,
+        chunk: &[IndexRow],
+        drops: &[RelativePath],
+        final_full_chunk: bool,
+        root: &DirHandle,
+    ) -> Result<(), StoreError> {
+        let mut seqs = Vec::with_capacity(chunk.len());
+        for _ in 0..chunk.len() {
+            seqs.push(self.alloc_seq());
+        }
+        let now_ms = self.wall_now_ms();
+        let mut tx = self.store.begin_folder_tx(self.folder_id()).await?;
+        let writes: Vec<crate::store::FileWrite> = chunk
+            .iter()
+            .map(|row| crate::store::FileWrite {
+                file: row.file.clone(),
+                local_sig: row.local_sig,
+                ignored: Some(row.ignored),
+            })
+            .collect();
+        tx.put_files(&writes, &seqs, now_ms).await?;
+        if final_full_chunk && !drops.is_empty() {
+            tx.drop_rows(drops).await?;
+        }
+        if final_full_chunk {
+            let stat = root.stat().ok();
+            if self.restore_mode {
+                tx.set_folder_flags(false, stat.map(|s| s.dev), None, None)
+                    .await?;
+                tx.delete_progress().await?;
+            } else if self.pending_root_dev_write {
+                tx.set_folder_flags(false, stat.map(|s| s.dev), None, None)
+                    .await?;
+            }
+        }
+        tx.commit().await?;
+        if final_full_chunk {
+            self.restore_mode = false;
+            self.pending_root_dev_write = false;
+            self.ctx.bump_epoch();
+        }
+        if let Some(max) = seqs.iter().max() {
+            self.max_seq = self.max_seq.max(*max);
+        }
+        Ok(())
+    }
+
+    fn sync_watcher(&self, found_dirs: &[PathBuf], prune: bool) {
+        if let Some(watcher) = &self.watcher {
+            watcher.sync(found_dirs, prune);
+        }
+    }
+
+    async fn author_entry(
+        &self,
+        rel: &RelativePath,
+        content: &StatContent,
+        base_version: &Version,
+        mtime_ns: i64,
+        size: u64,
+    ) -> Result<FileInfo, String> {
+        let (replica, counter) = self.draw_author().await.map_err(draw_error_message)?;
+        let version = base_version.author(replica, counter);
+        let (hash, symlink_target, executable) = match content {
+            StatContent::Regular { hash, executable } => (Some(*hash), None, *executable),
+            StatContent::Directory => (None, None, false),
+            StatContent::Symlink(target) => (None, Some(target.clone()), false),
+            StatContent::Other => (None, None, false),
+        };
+        Ok(FileInfo {
+            path: rel.clone(),
+            kind: content.kind(),
+            size,
+            mtime_ns,
+            executable,
+            hash,
+            symlink_target,
+            deleted: false,
+            version,
+            modified_by: self.device,
+            seq: 0,
+        })
+    }
+
+    pub(crate) async fn author_tombstone_of(
+        &self,
+        path: &RelativePath,
+        kind: Kind,
+        base_version: &Version,
+    ) -> Result<FileInfo, String> {
+        let (replica, counter) = self.draw_author().await.map_err(draw_error_message)?;
+        let version = base_version.author(replica, counter);
+        Ok(FileInfo {
+            path: path.clone(),
+            kind,
+            size: 0,
+            mtime_ns: 0,
+            executable: false,
+            hash: None,
+            symlink_target: None,
+            deleted: true,
+            version,
+            modified_by: self.device,
+            seq: 0,
+        })
+    }
+}
+
+pub(crate) fn run_walk(input: WalkInput) -> WalkOutput {
+    let mut output = WalkOutput {
+        pending: Vec::new(),
+        seen: HashSet::new(),
+        listed_ok: HashSet::new(),
+        found_dirs: Vec::new(),
+        missing: Vec::new(),
+        refresh: Vec::new(),
+        to_flag: Vec::new(),
+        ignored_skipped: 0,
+        warnings: Vec::new(),
+    };
+    if let Scope::Under(path) | Scope::File(path) = &input.scope {
+        let is_dir = matches!(input.scope, Scope::Under(_));
+        if input
+            .ignore_rules
+            .decide(&input.root, path, is_dir, &mut ChainCache::new())
+            .is_ignored()
+        {
+            return output;
+        }
+    }
+    match &input.scope {
+        Scope::All => {
+            let root_handle = match DirHandle::open_root(&input.root) {
+                Ok(handle) => handle,
+                Err(e) => {
+                    output.warnings.push(format!("walk error at root: {e}"));
+                    return output;
+                }
+            };
+            walk_dir(&input, &root_handle, &DirKey::Root, &mut output, 0);
+        }
+        Scope::Under(path) => match open_dir_at(&input.root, path) {
+            Ok(handle) => {
+                output.listed_ok.insert(DirKey::Dir(path.clone()));
+                walk_dir(&input, &handle, &DirKey::Dir(path.clone()), &mut output, 0);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                probe_entry(&input, path, &mut output);
+            }
+            Err(e) => {
+                output.warnings.push(format!("walk error at {path}: {e}"));
+                return output;
+            }
+        },
+        Scope::File(path) => probe_entry(&input, path, &mut output),
+    }
+    collect_unseen(&input, &mut output);
+    output
+}
+
+fn probe_entry(input: &WalkInput, path: &RelativePath, output: &mut WalkOutput) {
+    let Some(parent) = parent_dir_path(path) else {
+        output.listed_ok.insert(DirKey::Root);
+        match DirHandle::open_root(&input.root)
+            .and_then(|root| root.stat_child(path.as_str().as_ref()))
+        {
+            Ok(None) => {}
+            Ok(Some(stat)) => diff_entry(input, path.clone(), &stat, output),
+            Err(e) => {
+                output.listed_ok.remove(&DirKey::Root);
+                output.warnings.push(format!("walk error at {path}: {e}"));
+            }
+        }
+        return;
+    };
+    let parent_handle = match open_dir_at(&input.root, &parent) {
+        Ok(handle) => handle,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            probe_entry(input, &parent, output);
+            return;
+        }
+        Err(e) => {
+            output.warnings.push(format!("walk error at {parent}: {e}"));
+            return;
+        }
+    };
+    let name = path.as_str().rsplit('/').next().unwrap_or(path.as_str());
+    match parent_handle.stat_child(name.as_ref()) {
+        Ok(None) => {
+            output.listed_ok.insert(parent_key(path));
+        }
+        Ok(Some(stat)) => {
+            output.listed_ok.insert(parent_key(path));
+            diff_entry(input, path.clone(), &stat, output);
+        }
+        Err(e) => {
+            output.warnings.push(format!("walk error at {path}: {e}"));
+        }
+    }
+}
+
+fn collect_unseen(input: &WalkInput, output: &mut WalkOutput) {
+    let mut cache = ChainCache::new();
+    let mut missing_dirs: HashSet<RelativePath> = HashSet::new();
+    let mut unseen: Vec<(&RelativePath, &FileInfo)> = Vec::new();
+    for (path, (file, _)) in &input.live {
+        if file.deleted || output.seen.contains(path) || !input.scope.covers(path) {
+            continue;
+        }
+        if input
+            .ignore_rules
+            .decide(&input.root, path, file.kind == Kind::Dir, &mut cache)
+            .is_ignored()
+        {
+            output.to_flag.push(path.clone());
+            continue;
+        }
+        unseen.push((path, file));
+        if file.kind == Kind::Dir && output.listed_ok.contains(&parent_key(path)) {
+            missing_dirs.insert(path.clone());
+        }
+    }
+    for (path, file) in unseen {
+        let direct = output.listed_ok.contains(&parent_key(path));
+        if direct || has_missing_ancestor(path, &missing_dirs) {
+            output.missing.push((path.clone(), file.kind));
+        }
+    }
+    output.missing.sort_by(|a, b| {
+        depth(&b.0)
+            .cmp(&depth(&a.0))
+            .then_with(|| a.0.as_str().cmp(b.0.as_str()))
+    });
+}
+
+fn depth(path: &RelativePath) -> usize {
+    path.as_str().matches('/').count()
+}
+
+fn has_missing_ancestor(path: &RelativePath, missing_dirs: &HashSet<RelativePath>) -> bool {
+    let mut current = path.as_str();
+    while let Some(i) = current.rfind('/') {
+        current = &current[..i];
+        if RelativePath::try_from(current).is_ok_and(|ancestor| missing_dirs.contains(&ancestor)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn draw_error_message(error: super::actor::DrawError) -> String {
+    match error {
+        super::actor::DrawError::Holdoff => "authoring held off".to_string(),
+        super::actor::DrawError::Store(e) => e.to_string(),
+    }
+}
+
+fn parent_dir_path(path: &RelativePath) -> Option<RelativePath> {
+    path.as_str()
+        .rfind('/')
+        .and_then(|i| RelativePath::try_from(&path.as_str()[..i]).ok())
+}
+
+fn open_dir_at(root: &std::path::Path, rel: &RelativePath) -> Result<DirHandle, std::io::Error> {
+    let mut handle = DirHandle::open_root(root)?;
+    for component in rel.as_str().split('/') {
+        handle = handle.open_child(component.as_ref())?;
+    }
+    Ok(handle)
+}
+
+fn walk_dir(
+    input: &WalkInput,
+    dir: &DirHandle,
+    key: &DirKey,
+    output: &mut WalkOutput,
+    depth: usize,
+) {
+    if depth > MAX_WALK_DEPTH {
+        return;
+    }
+    let entries = match dir.entries() {
+        Ok(entries) => entries,
+        Err(e) => {
+            let where_ = match key {
+                DirKey::Root => "root".to_string(),
+                DirKey::Dir(path) => path.as_str().to_string(),
+            };
+            output.warnings.push(format!("walk error at {where_}: {e}"));
+            return;
+        }
+    };
+    output.listed_ok.insert(key.clone());
+    let mut cache = ChainCache::new();
+    for (name, stat) in entries {
+        let Some(child_rel) = key.join(&name) else {
+            continue;
+        };
+        let is_dir = stat.as_ref().is_some_and(StatInfo::is_dir);
+        if super::is_permanently_excluded(&child_rel)
+            || input
+                .ignore_rules
+                .decide(&input.root, &child_rel, is_dir, &mut cache)
+                .is_ignored()
+        {
+            output.ignored_skipped += 1;
+            continue;
+        }
+        let Some(stat) = stat else {
+            continue;
+        };
+        if stat.is_dir() {
+            walk_child_dir(input, dir, &name, child_rel, output, depth);
+        } else {
+            diff_entry(input, child_rel, &stat, output);
+        }
+    }
+}
+
+fn walk_child_dir(
+    input: &WalkInput,
+    dir: &DirHandle,
+    name: &std::ffi::OsStr,
+    child_rel: RelativePath,
+    output: &mut WalkOutput,
+    depth: usize,
+) {
+    let abs = input.root.join(child_rel.as_str());
+    if super::is_bare_repository(&abs) {
+        output.seen.insert(child_rel.clone());
+        output.warnings.push(format!(
+            "warning: bare repository not synced at {child_rel}"
+        ));
+        return;
+    }
+    let opened = dir.open_child(name).and_then(|child| {
+        let stat = child.stat()?;
+        Ok((child, stat))
+    });
+    let (child, child_stat) = match opened {
+        Ok(opened) => opened,
+        Err(e) => {
+            output.seen.insert(child_rel.clone());
+            output
+                .warnings
+                .push(format!("walk error at {child_rel}: {e}"));
+            return;
+        }
+    };
+    if child_stat.dev != input.root_dev {
+        output.seen.insert(child_rel.clone());
+        output
+            .warnings
+            .push(format!("warning: nested mount at {child_rel}"));
+        return;
+    }
+    output.found_dirs.push(abs);
+    let seen_before = output.seen.len();
+    let ignored_before = output.ignored_skipped;
+    walk_dir(
+        input,
+        &child,
+        &DirKey::Dir(child_rel.clone()),
+        output,
+        depth + 1,
+    );
+    let has_child = output.seen.len() > seen_before;
+    let has_ignored_child = output.ignored_skipped > ignored_before;
+    diff_dir(input, child_rel, has_child, has_ignored_child, output);
+}
+
+fn diff_dir(
+    input: &WalkInput,
+    rel: RelativePath,
+    has_child: bool,
+    has_ignored_child: bool,
+    output: &mut WalkOutput,
+) {
+    output.seen.insert(rel.clone());
+    let base = input.live.get(&rel).map(|(file, _)| file.clone());
+    match &base {
+        Some(file) if !file.deleted && file.kind == Kind::Dir => return,
+        Some(file) if file.deleted && !has_child && has_ignored_child => return,
+        _ => {}
+    }
+    let stat = lstat(&input.root.join(rel.as_str())).ok();
+    output.pending.push(PendingChange {
+        path: rel,
+        content: StatContent::Directory,
+        base,
+        mtime_ns: stat.map_or(0, |s| s.mtime_ns),
+        size: 0,
+        sig: stat.map(|s| s.sig()),
+    });
+}
+
+fn diff_entry(input: &WalkInput, rel: RelativePath, stat: &StatInfo, output: &mut WalkOutput) {
+    if stat.is_dir() {
+        return;
+    }
+    output.seen.insert(rel.clone());
+    let (base, sig) = match input.live.get(&rel) {
+        Some((file, sig)) => (Some(file.clone()), *sig),
+        None => (None, None),
+    };
+    if let Some(sig) = sig
+        && sig.dev == stat.dev
+        && sig.ino == stat.ino
+        && sig.size == stat.size
+        && sig.mtime_ns == stat.mtime_ns
+        && sig.ctime_ns == stat.ctime_ns
+        && base.as_ref().is_some_and(|row| !row.deleted)
+    {
+        return;
+    }
+    let content = stat_content(&input.root, &rel, stat);
+    if let Some(base) = &base
+        && content.matches_row(base)
+    {
+        output.refresh.push((rel, stat.sig()));
+        return;
+    }
+    if matches!(content, StatContent::Other) && base.is_none() {
+        return;
+    }
+    output.pending.push(PendingChange {
+        path: rel,
+        content,
+        base,
+        mtime_ns: stat.mtime_ns,
+        size: stat.size,
+        sig: Some(stat.sig()),
+    });
+}
+
+fn stat_content(root: &std::path::Path, rel: &RelativePath, stat: &StatInfo) -> StatContent {
+    if stat.is_dir() {
+        return StatContent::Directory;
+    }
+    if stat.is_symlink() {
+        return match std::fs::read_link(root.join(rel.as_str())) {
+            Ok(target) => StatContent::Symlink(target.to_string_lossy().to_string()),
+            Err(_) => StatContent::Other,
+        };
+    }
+    if stat.is_regular() {
+        return match compute_hash_blocking(&root.join(rel.as_str())) {
+            Ok(hashed) => StatContent::Regular {
+                hash: hashed.hash,
+                executable: stat.executable(),
+            },
+            Err(_) => StatContent::Other,
+        };
+    }
+    StatContent::Other
+}
