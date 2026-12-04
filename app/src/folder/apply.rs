@@ -416,9 +416,10 @@ impl FolderActor {
         match self.store.over_cap_replica_device(replica).await {
             Ok(Some(device)) => {
                 self.ctx.publish(|status| {
-                    status.warning.get_or_insert_with(|| {
-                        format!("device {} exceeded the replica limit", device.short())
-                    });
+                    status.warning = Some(format!(
+                        "device {} exceeded the replica limit",
+                        device.short()
+                    ));
                 });
                 return;
             }

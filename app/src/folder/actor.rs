@@ -223,6 +223,9 @@ impl FolderActor {
                 }
                 Some(FolderMsg::TrustReset(done)) => {
                     self.perform_reset(super::resets::RESET_TRUST).await;
+                    if let Err(e) = self.store.clear_resync_lacks().await {
+                        tracing::warn!("could not clear resend marks: {e}");
+                    }
                     self.record_reset_revision().await;
                     let _ = done.send(());
                 }

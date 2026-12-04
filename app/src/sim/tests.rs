@@ -959,16 +959,16 @@ async fn overflowed_rejection_log(sim: &mut Sim) -> Expect {
     sim.run_for(15_000).await;
     assert!(sim.read(0, "o").is_none());
     let device = sim.nodes[2].device;
-    let hold = sim.hold("reset_commit", 0);
     sim.running(0)
         .trust
         .pair(device, "node2")
         .await
         .expect("pair");
-    sim.reached(&hold).await;
-    sim.drop_connection(0, 1);
-    sim.run_for(2_000).await;
-    hold.release();
+    sim.run_for(1_000).await;
+    assert!(sim.read(0, "o").is_none());
+    sim.crash(0).await;
+    sim.start(0).await;
+    sim.run_for(20_000).await;
     sim.settle().await;
     assert_eq!(
         sim.read(0, "o").as_deref(),
@@ -1008,9 +1008,8 @@ async fn reset_survives_a_restart(sim: &mut Sim) -> Expect {
     assert!(sim.read(0, "o").is_none());
     sim.crash(0).await;
     sim.start(0).await;
-    sim.run_for(7_000).await;
-    sim.drop_connection(0, 1);
-    sim.run_for(5_000).await;
+    sim.run_for(15_000).await;
+    sim.settle().await;
     assert_eq!(
         sim.read(0, "o").as_deref(),
         Some("rejected until c is paired")

@@ -360,9 +360,11 @@ async fn handshake(
 ) -> Result<Handshake, SessionEnd> {
     let mut failed = SessionEnd::default();
     let our_claim = deps.store.replicas_have(remote).await.unwrap_or(None);
-    if let Err(e) = deps.store.take_replicas_resync(remote).await {
-        tracing::warn!("could not clear the resync mark for {remote}: {e}");
-    }
+    let took_resync = deps
+        .store
+        .take_replicas_resync(remote)
+        .await
+        .unwrap_or(false);
     let hello = Hello {
         protocol: PROTOCOL_VERSION,
         app_version: deps.config.app_version.clone(),
@@ -440,6 +442,9 @@ async fn handshake(
             Ok((handle, greeting))
         }
         Claim::Loser(close) => {
+            if took_resync && let Err(e) = deps.store.restore_resync_pending(remote).await {
+                tracing::warn!("could not restore the resync mark for {remote}: {e}");
+            }
             failed.sent = send_close(control, close).await;
             Err(failed)
         }
@@ -829,15 +834,12 @@ async fn apply_folder_entries(
                 tracing::warn!("could not store vouches from {remote}: {e}");
             }
             if deps.trust.revision() != before {
-                match race_actor_op(
-                    rt,
-                    deps,
-                    claim,
-                    deps.folders.vouches_changed(&remote, folder),
-                )
-                .await
-                {
-                    Ok(changed) => resync = changed,
+                let folders = deps.folders.clone();
+                let task =
+                    tokio::spawn(async move { folders.vouches_changed(&remote, folder).await });
+                match race_actor_op(rt, deps, claim, task).await {
+                    Ok(Ok(changed)) => resync = changed,
+                    Ok(Err(_)) => {}
                     Err(close) => return Some(close),
                 }
             }
@@ -980,7 +982,11 @@ async fn ingest_records(
         tracing::warn!("untrusted record cap enforcement failed: {e}");
     }
     if !ingested.replicas.is_empty() {
-        deps.folders.records_stored(&ingested.replicas).await;
+        let folders = deps.folders.clone();
+        let replicas = ingested.replicas.clone();
+        tokio::spawn(async move {
+            folders.records_stored(&replicas).await;
+        });
     }
     (!ingested.keys.is_empty()).then_some(ingested.keys)
 }

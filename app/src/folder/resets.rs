@@ -43,9 +43,7 @@ impl FolderActor {
         let first_evaluation = self.reset_watch.last_trust.is_none();
         let warranted = self.reset_warranted().await;
         let resync_now = self.log_names_accepted_missing_key().await;
-        if !first_evaluation
-            && let Err(e) = self.store.clear_lacks_and_overflow(self.folder_id()).await
-        {
+        if !first_evaluation && let Err(e) = self.store.clear_resync_lacks().await {
             tracing::warn!("could not clear resend marks: {e}");
         }
         if resync_now {
@@ -115,8 +113,13 @@ impl FolderActor {
             {
                 return true;
             }
-            if device.is_none() && self.store.record(*replica).await.ok().flatten().is_none() {
-                missing_keys.push(*replica);
+            if device.is_none() {
+                let stored = self.store.record(*replica).await.ok().flatten();
+                if stored.is_none() {
+                    missing_keys.push(*replica);
+                } else {
+                    return true;
+                }
             }
         }
         if missing_keys.is_empty() {

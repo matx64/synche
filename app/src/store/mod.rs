@@ -31,7 +31,6 @@ pub const RESYNC_BACKOFF_START_MS: i64 = 60_000;
 pub const RESYNC_BACKOFF_MAX_MS: i64 = 86_400_000;
 pub const RESYNC_ROW_CAP: u64 = 4096;
 
-const KEY_FLAG_OVER_CAP: i64 = 1;
 const KEY_FLAG_RECORDS_MISSING: i64 = 2;
 
 pub fn resync_backoff_ms(attempts: u32) -> i64 {
@@ -461,12 +460,16 @@ impl Store {
         Ok(result.rows_affected())
     }
 
-    pub async fn clear_lacks_and_overflow(&self, folder_id: FolderId) -> Result<(), StoreError> {
-        sqlx::query("DELETE FROM missing_resync")
+    pub async fn clear_resync_lacks(&self) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM missing_resync WHERE lacks != 0")
             .execute(&self.pool)
             .await?;
-        sqlx::query("UPDATE folders SET rejections_overflow = 0 WHERE folder_id = ?")
-            .bind(folder_to_blob(folder_id).as_slice())
+        Ok(())
+    }
+
+    pub async fn restore_resync_pending(&self, device: &DeviceId) -> Result<(), StoreError> {
+        sqlx::query("INSERT OR IGNORE INTO resync_pending (device) VALUES (?)")
+            .bind(device.as_bytes().as_slice())
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -549,17 +552,7 @@ impl Store {
                         .bind(key.as_bytes().as_slice())
                         .fetch_one(&mut *tx)
                         .await?;
-                if stored_ids as u64 >= self.limits.replica_cap {
-                    sqlx::query(
-                        "INSERT INTO key_flags (device, flags) VALUES (?, ?)
-                         ON CONFLICT(device) DO UPDATE SET flags = flags | ?",
-                    )
-                    .bind(key.as_bytes().as_slice())
-                    .bind(KEY_FLAG_OVER_CAP)
-                    .bind(KEY_FLAG_OVER_CAP)
-                    .execute(&mut *tx)
-                    .await?;
-                } else {
+                if (stored_ids as u64) < self.limits.replica_cap {
                     sqlx::query(
                         "INSERT INTO over_cap_replicas (replica, device) VALUES (?, ?)
                          ON CONFLICT(replica) DO NOTHING",
