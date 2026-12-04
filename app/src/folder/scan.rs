@@ -1,3 +1,4 @@
+use super::resets::RESET_IGNORE;
 use crate::folder::sys::{DirHandle, StatInfo, lstat};
 use crate::model::{FileInfo, Kind, Version};
 use crate::store::StoreError;
@@ -189,6 +190,7 @@ pub(crate) struct WalkOutput {
     pub(crate) missing: Vec<(RelativePath, Kind)>,
     pub(crate) refresh: Vec<(RelativePath, FileSignature)>,
     pub(crate) to_flag: Vec<RelativePath>,
+    pub(crate) replaced_dirs: HashSet<RelativePath>,
     pub(crate) ignored_skipped: usize,
     pub(crate) warnings: Vec<String>,
     pub(crate) item_errors: Vec<(RelativePath, String)>,
@@ -259,7 +261,8 @@ impl FolderActor {
                 {
                     return GuardResult::Failed(e);
                 }
-                if restore_pending {
+                if restore_pending && !already_flagged {
+                    self.scan_due = true;
                     self.restore_mode = true;
                 }
                 GuardResult::Proceed
@@ -320,7 +323,10 @@ impl FolderActor {
             return Err("generation transaction failed".to_string());
         }
         self.last_generation_bump_ms = self.wall_now_ms();
-        self.restore_mode = restore_pending;
+        if let Some(index_id) = index_id {
+            self.ctx.publish(|status| status.index_id = index_id);
+        }
+        self.restore_mode |= restore_pending;
         self.pending_root_dev_write = !restore_pending;
         Ok(())
     }
@@ -334,6 +340,7 @@ impl FolderActor {
             }
         };
         match self.guard(&root).await {
+            GuardResult::Proceed if self.scan_due => false,
             GuardResult::Proceed => true,
             GuardResult::Paused(reason) => {
                 self.pause(reason).await;
@@ -401,6 +408,11 @@ impl FolderActor {
                 self.pause("root missing").await;
                 return;
             }
+        };
+        let hints = if std::mem::take(&mut self.scan_due) {
+            None
+        } else {
+            hints
         };
         let scopes = match hints {
             None => vec![Scope::All],
@@ -470,8 +482,7 @@ impl FolderActor {
         for path in paths {
             let scope = match lstat(&self.ctx.abs(&path)) {
                 Ok(stat) if stat.is_dir() => Scope::Under(path),
-                Ok(_) => Scope::File(path),
-                Err(_) => {
+                _ => {
                     let was_dir = matches!(
                         self.store.get_file(self.folder_id(), &path).await,
                         Ok(Some(row)) if row.file.kind == Kind::Dir
@@ -615,6 +626,7 @@ impl FolderActor {
         }
         let authored_paths: HashSet<RelativePath> =
             rows.iter().map(|row| row.file.path.clone()).collect();
+        let unflagged = !flagged_unignore.is_empty();
         for (path, file, sig) in flagged_unignore {
             if !authored_paths.contains(&path) {
                 rows.push(IndexRow::from_parts(file, sig, false));
@@ -625,14 +637,20 @@ impl FolderActor {
         } else {
             Vec::new()
         };
+        let rank = |row: &IndexRow| {
+            if !row.file.deleted {
+                1
+            } else if has_missing_ancestor(&row.file.path, &walk.replaced_dirs) {
+                0
+            } else {
+                2
+            }
+        };
         rows.sort_by(|a, b| {
-            a.file
-                .deleted
-                .cmp(&b.file.deleted)
-                .then_with(|| match a.file.deleted {
-                    false => a.file.path.as_str().cmp(b.file.path.as_str()),
-                    true => std::cmp::Ordering::Equal,
-                })
+            rank(a).cmp(&rank(b)).then_with(|| match a.file.deleted {
+                false => a.file.path.as_str().cmp(b.file.path.as_str()),
+                true => std::cmp::Ordering::Equal,
+            })
         });
         if (!walk.refresh.is_empty() || !walk.to_flag.is_empty())
             && let Ok(mut tx) = self.store.begin_folder_tx(self.folder_id()).await
@@ -684,6 +702,7 @@ impl FolderActor {
             return;
         }
         self.reapply_needs_for(&authored_paths).await;
+        self.release_unignored(unflagged, scopes).await;
         if completed && full {
             super::commit::sweep_parked_after_rescan(&self.ctx.parked_dir(), &self.needs).ok();
             self.sync_watcher(&walk.found_dirs, true).await;
@@ -763,6 +782,34 @@ impl FolderActor {
         }
     }
 
+    async fn release_unignored(&mut self, unflagged: bool, scopes: &[Scope]) {
+        let mut cache = ChainCache::new();
+        let released: Vec<FileInfo> = self
+            .needs
+            .values()
+            .filter(|tracked| {
+                tracked.row.state == super::needs::STATE_IGNORED
+                    && scopes.iter().any(|scope| scope.covers(&tracked.row.path))
+                    && !self
+                        .ignore_rules
+                        .decide(
+                            &self.ctx.root,
+                            &tracked.row.path,
+                            tracked.row.target.kind == Kind::Dir,
+                            &mut cache,
+                        )
+                        .is_ignored()
+            })
+            .map(|tracked| tracked.row.target.clone())
+            .collect();
+        if unflagged || !released.is_empty() {
+            self.reset_watch.arm(RESET_IGNORE);
+        }
+        for target in released {
+            self.reapply(target).await;
+        }
+    }
+
     async fn commit_scan_chunk(
         &mut self,
         chunk: &[IndexRow],
@@ -770,6 +817,9 @@ impl FolderActor {
         final_full_chunk: bool,
         root: &DirHandle,
     ) -> Result<(), StoreError> {
+        if final_full_chunk && self.restore_mode {
+            self.hold_at("reset_commit").await;
+        }
         let seqs = self.alloc_seqs(chunk.len());
         let now_ms = self.wall_now_ms();
         let mut tx = self.store.begin_folder_tx(self.folder_id()).await?;
@@ -791,9 +841,11 @@ impl FolderActor {
         }
         tx.commit().await?;
         if final_full_chunk {
-            self.restore_mode = false;
+            let restored = std::mem::take(&mut self.restore_mode);
             self.pending_root_dev_write = false;
-            self.ctx.bump_epoch();
+            if restored {
+                self.ctx.bump_epoch();
+            }
         }
         if let Some(max) = seqs.iter().max() {
             self.max_seq = self.max_seq.max(*max);
@@ -872,6 +924,7 @@ pub(crate) fn run_walk(input: WalkInput) -> WalkOutput {
         missing: Vec::new(),
         refresh: Vec::new(),
         to_flag: Vec::new(),
+        replaced_dirs: HashSet::new(),
         ignored_skipped: 0,
         warnings: Vec::new(),
         item_errors: Vec::new(),
@@ -885,7 +938,8 @@ pub(crate) fn run_walk(input: WalkInput) -> WalkOutput {
 
 fn walk_scope(input: &WalkInput, scope: &Scope, output: &mut WalkOutput) {
     if let Scope::Under(path) | Scope::File(path) = scope {
-        let is_dir = matches!(scope, Scope::Under(_));
+        let is_dir = lstat(&input.root.join(path.as_str()))
+            .map_or_else(|_| matches!(scope, Scope::Under(_)), |stat| stat.is_dir());
         if input
             .ignore_rules
             .decide(&input.root, path, is_dir, &mut ChainCache::new())
@@ -905,12 +959,11 @@ fn walk_scope(input: &WalkInput, scope: &Scope, output: &mut WalkOutput) {
             };
             walk_dir(input, &root_handle, &DirKey::Root, output, 0);
         }
-        Scope::Under(path) => match open_dir_at(&input.root, path) {
-            Ok(handle) => {
-                output.found_dirs.push(input.root.join(path.as_str()));
-                walk_dir(input, &handle, &DirKey::Dir(path.clone()), output, 0);
+        Scope::Under(path) => match open_parent_of_dir(&input.root, path) {
+            Ok((parent, name)) => {
+                walk_child_dir(input, &parent, name.as_ref(), path.clone(), output, 0);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(_) if gone_as_dir(&input.root, path) => {
                 probe_entry(input, path, output);
             }
             Err(e) => {
@@ -921,6 +974,16 @@ fn walk_scope(input: &WalkInput, scope: &Scope, output: &mut WalkOutput) {
             }
         },
         Scope::File(path) => probe_entry(input, path, output),
+    }
+}
+
+fn gone_as_dir(root: &std::path::Path, rel: &RelativePath) -> bool {
+    match lstat(&root.join(rel.as_str())) {
+        Ok(stat) => !stat.is_dir(),
+        Err(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+        ),
     }
 }
 
@@ -941,7 +1004,7 @@ fn probe_entry(input: &WalkInput, path: &RelativePath, output: &mut WalkOutput) 
     };
     let parent_handle = match open_dir_at(&input.root, &parent) {
         Ok(handle) => handle,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(_) if gone_as_dir(&input.root, &parent) => {
             probe_entry(input, &parent, output);
             return;
         }
@@ -967,7 +1030,7 @@ fn probe_entry(input: &WalkInput, path: &RelativePath, output: &mut WalkOutput) 
 
 fn collect_unseen(input: &WalkInput, output: &mut WalkOutput) {
     let mut cache = ChainCache::new();
-    let mut missing_dirs: HashSet<RelativePath> = HashSet::new();
+    let mut missing_dirs = output.replaced_dirs.clone();
     let mut unseen: Vec<(&RelativePath, &FileInfo)> = Vec::new();
     for (path, (file, _)) in &input.live {
         if file.deleted || output.seen.contains(path) || !input.covers(path) {
@@ -1033,6 +1096,22 @@ fn open_dir_at(root: &std::path::Path, rel: &RelativePath) -> Result<DirHandle, 
         handle = handle.open_child(component.as_ref())?;
     }
     Ok(handle)
+}
+
+fn open_parent_of_dir<'a>(
+    root: &std::path::Path,
+    rel: &'a RelativePath,
+) -> Result<(DirHandle, &'a str), std::io::Error> {
+    let (parent, name) = match rel.as_str().rsplit_once('/') {
+        Some((parent, name)) => (Some(parent), name),
+        None => (None, rel.as_str()),
+    };
+    let mut handle = DirHandle::open_root(root)?;
+    for component in parent.into_iter().flat_map(|parent| parent.split('/')) {
+        handle = handle.open_child(component.as_ref())?;
+    }
+    handle.open_child(name.as_ref())?;
+    Ok((handle, name))
 }
 
 fn walk_dir(
@@ -1185,6 +1264,12 @@ fn diff_entry(input: &WalkInput, rel: RelativePath, stat: &StatInfo, output: &mu
         Some((file, sig)) => (Some(file.clone()), *sig),
         None => (None, None),
     };
+    if base
+        .as_ref()
+        .is_some_and(|row| !row.deleted && row.kind == Kind::Dir)
+    {
+        output.replaced_dirs.insert(rel.clone());
+    }
     if let Some(sig) = sig
         && sig.dev == stat.dev
         && sig.ino == stat.ino

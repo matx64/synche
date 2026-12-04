@@ -7,6 +7,21 @@ use tokio::sync::{Mutex as TokioMutex, Notify};
 pub const VIOLATION_WINDOW: Duration = Duration::from_secs(60);
 pub const MAX_VIOLATIONS: usize = 3;
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Applied {
+    pub violations: usize,
+    pub resync: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Published {
+    pub shared: bool,
+    pub paused: bool,
+    pub epoch: u64,
+    pub index_id: u64,
+    pub max_seq: u64,
+}
+
 #[derive(Clone, Default)]
 pub struct CloseSignal {
     notify: Arc<Notify>,

@@ -198,7 +198,10 @@ async fn store_contract() {
 
     {
         let dir = tempfile::tempdir().unwrap();
-        let limits = StoreLimits { replica_cap: 8 };
+        let limits = StoreLimits {
+            replica_cap: 8,
+            ..StoreLimits::default()
+        };
         let store = Store::open(
             dir.path(),
             device(1),

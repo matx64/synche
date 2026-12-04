@@ -3,10 +3,9 @@ use crate::folder::commit::parked_path;
 use crate::folder::sys::sig_of_meta;
 use crate::folder::{FolderCtx, FolderMsg, FolderRegistry};
 use crate::identity::TrustStore;
-use crate::identity::Vouch;
 use crate::model::{DeviceId, FileInfo, FolderId};
 use crate::net::messages::{FolderState, IndexBatch};
-use crate::net::session::FolderExchange;
+use crate::net::session::{FolderExchange, Published};
 use crate::net::transfer::FileServer;
 use crate::store::Store;
 use crate::util::hash::{ContentHash, FileSignature};
@@ -15,9 +14,10 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc, watch};
 
 pub const OUTBOUND_BATCH_ROWS: usize = 1000;
+const OUTBOUND_BATCH_BYTES: usize = 1024 * 1024;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 pub struct FolderFileServer {
@@ -34,6 +34,12 @@ impl FolderFileServer {
 pub(crate) struct Servable {
     file: std::fs::File,
     size: u64,
+}
+
+impl Servable {
+    pub(crate) fn copy_to(&mut self, target: &mut std::fs::File) -> std::io::Result<u64> {
+        std::io::copy(&mut self.file, target)
+    }
 }
 
 pub(crate) fn open_servable(
@@ -143,6 +149,38 @@ pub struct LocalFolderExchange {
     pub trust: Arc<TrustStore>,
 }
 
+pub(crate) async fn missing_key_accepted(
+    store: &Store,
+    trust: &TrustStore,
+    folder: FolderId,
+) -> bool {
+    let Ok(missing) = store.records_missing_keys().await else {
+        return false;
+    };
+    for key in &missing {
+        if trust.key_accepted(folder, key).await {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) async fn resync_peer(
+    store: &Store,
+    registry: &FolderRegistry,
+    peer: &DeviceId,
+    revision: u64,
+) {
+    if !registry.claim_resync(*peer, revision) {
+        return;
+    }
+    if let Err(e) = store.clear_replicas_have(peer).await {
+        tracing::warn!("could not request a record resend from {peer}: {e}");
+        return;
+    }
+    registry.resync(*peer);
+}
+
 async fn build_state(
     store: &Store,
     trust: &Arc<TrustStore>,
@@ -152,6 +190,8 @@ async fn build_state(
     let folder = ctx.spec.folder_id;
     let row = store.folder_row(folder).await.ok().flatten()?;
     let status = ctx.status();
+    #[cfg(test)]
+    crate::sim::holds::wait("entry_build", trust.local_id(), folder).await;
     let progress = store.progress_for(folder, peer).await.ok().flatten();
     let vouches = trust
         .folder_vouches_for_peer(folder, peer)
@@ -159,7 +199,7 @@ async fn build_state(
         .unwrap_or_default();
     Some(FolderState {
         folder_id: folder,
-        shared: true,
+        shared: ctx.shared(peer),
         name_hint: ctx.spec.name.clone(),
         index_id: row.index_id,
         max_seq: status.max_seq.max(row.max_seq),
@@ -169,24 +209,6 @@ async fn build_state(
         restart: false,
         paused: status.paused(),
     })
-}
-
-impl LocalFolderExchange {
-    fn initial_state(&self, ctx: &FolderCtx, folder: FolderId) -> FolderState {
-        let status = ctx.status();
-        FolderState {
-            folder_id: folder,
-            shared: true,
-            name_hint: ctx.spec.name.clone(),
-            index_id: status.index_id,
-            max_seq: status.max_seq,
-            progress: None,
-            vouches: Vec::<Vouch>::new(),
-            epoch: status.epoch,
-            restart: false,
-            paused: status.paused(),
-        }
-    }
 }
 
 #[async_trait::async_trait]
@@ -201,6 +223,7 @@ impl FolderExchange for LocalFolderExchange {
                 out.push(state);
             }
         }
+        out.sort_by_key(|state| state.folder_id);
         out
     }
 
@@ -211,46 +234,74 @@ impl FolderExchange for LocalFolderExchange {
             .unwrap_or(false)
     }
 
-    fn watch(
-        &self,
-        peer: &DeviceId,
-        folder: FolderId,
-    ) -> Option<tokio::sync::watch::Receiver<FolderState>> {
+    async fn entry(&self, peer: &DeviceId, folder: FolderId) -> Option<FolderState> {
         let ctx = self.registry.get(folder)?;
-        if !ctx.shared(peer) {
-            return None;
+        build_state(&self.store, &self.trust, &ctx, peer).await
+    }
+
+    fn published(&self, peer: &DeviceId, folder: FolderId) -> Option<Published> {
+        let ctx = self.registry.get(folder)?;
+        let status = ctx.status();
+        Some(Published {
+            shared: ctx.shared(peer),
+            paused: status.paused(),
+            epoch: status.epoch,
+            index_id: status.index_id,
+            max_seq: status.max_seq,
+        })
+    }
+
+    fn shared_folders(&self, peer: &DeviceId) -> Vec<FolderId> {
+        self.registry
+            .all()
+            .into_iter()
+            .filter(|ctx| ctx.shared(peer))
+            .map(|ctx| ctx.spec.folder_id)
+            .collect()
+    }
+
+    fn changes(&self) -> Option<watch::Receiver<u64>> {
+        Some(self.registry.changes())
+    }
+
+    async fn index_rotated(&self, folder: FolderId) {
+        let Some(ctx) = self.registry.get(folder) else {
+            return;
+        };
+        if let Ok(Some(index_id)) = self.store.folder_index_id(folder).await {
+            ctx.publish(|status| status.index_id = index_id);
         }
-        let (tx, rx) = tokio::sync::watch::channel(self.initial_state(&ctx, folder));
-        let mut status_rx = ctx.status_tx.subscribe();
-        let store = self.store.clone();
-        let trust = self.trust.clone();
-        let peer = *peer;
-        tokio::spawn(async move {
-            loop {
-                if tx.is_closed() {
-                    break;
-                }
-                if let Some(state) = build_state(&store, &trust, &ctx, &peer).await {
-                    tx.send_if_modified(|current| {
-                        if *current == state {
-                            false
-                        } else {
-                            *current = state;
-                            true
-                        }
-                    });
-                }
-                tokio::select! {
-                    changed = status_rx.changed() => {
-                        if changed.is_err() {
-                            break;
-                        }
-                    }
-                    _ = tx.closed() => break,
-                }
+    }
+
+    async fn peer_ready(&self, peer: &DeviceId, folder: FolderId) {
+        if let Some(sender) = self.registry.sender(folder) {
+            let _ = sender.send(FolderMsg::PeerReady(*peer)).await;
+        }
+    }
+
+    async fn vouches_changed(&self, peer: &DeviceId, folder: FolderId) -> bool {
+        let revision = self.trust.revision();
+        let Some(ctx) = self.registry.get(folder) else {
+            return false;
+        };
+        if !missing_key_accepted(&self.store, &self.trust, folder).await {
+            return false;
+        }
+        if let Some(sender) = self.registry.sender(folder) {
+            let (done, reset) = tokio::sync::oneshot::channel();
+            if sender.send(FolderMsg::TrustReset(done)).await.is_ok() {
+                let _ = reset.await;
             }
-        });
-        Some(rx)
+        }
+        let peers = ctx.peers();
+        for other in &peers {
+            resync_peer(&self.store, &self.registry, other, revision).await;
+        }
+        peers.contains(peer)
+    }
+
+    fn resync_requests(&self) -> Option<broadcast::Receiver<DeviceId>> {
+        Some(self.registry.resync_requests())
     }
 
     async fn outbound(
@@ -283,6 +334,13 @@ impl FolderExchange for LocalFolderExchange {
         let epoch = ctx.status().epoch;
         let store = self.store.clone();
         tokio::spawn(async move {
+            let batch = |files: Vec<FileInfo>, last_seq: u64| IndexBatch {
+                folder_id: folder,
+                index_id: row.index_id,
+                files,
+                last_seq,
+                epoch,
+            };
             let mut cursor = from_seq;
             let mut sent_any = false;
             loop {
@@ -291,28 +349,40 @@ impl FolderExchange for LocalFolderExchange {
                     .await
                 {
                     Ok(page) => page,
-                    Err(_) => return,
+                    Err(e) => {
+                        tracing::warn!("could not page the index of folder {folder}: {e}");
+                        return;
+                    }
                 };
                 let Some(last) = page.last().map(|row| row.file.seq) else {
                     break;
                 };
                 let full = page.len() == OUTBOUND_BATCH_ROWS;
                 cursor = last;
-                let files: Vec<FileInfo> = page
+                let mut files = Vec::new();
+                let mut bytes = 0usize;
+                for file in page
                     .into_iter()
                     .filter(|row| !row.ignored)
                     .map(|row| row.file)
-                    .collect();
-                if !files.is_empty() {
-                    let last_seq = files.iter().map(|file| file.seq).max().unwrap_or(last);
-                    let batch = IndexBatch {
-                        folder_id: folder,
-                        index_id: row.index_id,
-                        files,
-                        last_seq,
-                        epoch,
-                    };
-                    if tx.send(batch).await.is_err() {
+                {
+                    bytes += postcard::experimental::serialized_size(&file).unwrap_or(0);
+                    let seq = file.seq;
+                    files.push(file);
+                    if bytes >= OUTBOUND_BATCH_BYTES {
+                        if tx
+                            .send(batch(std::mem::take(&mut files), seq))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        sent_any = true;
+                        bytes = 0;
+                    }
+                }
+                if let Some(seq) = files.last().map(|file| file.seq) {
+                    if tx.send(batch(files, seq)).await.is_err() {
                         return;
                     }
                     sent_any = true;
@@ -322,22 +392,19 @@ impl FolderExchange for LocalFolderExchange {
                 }
             }
             if !sent_any {
-                let batch = IndexBatch {
-                    folder_id: folder,
-                    index_id: row.index_id,
-                    files: Vec::new(),
-                    last_seq: row.max_seq,
-                    epoch,
-                };
-                let _ = tx.send(batch).await;
+                let _ = tx.send(batch(Vec::new(), row.max_seq)).await;
             }
         });
         rx
     }
 
-    async fn forward_batch(&self, peer: &DeviceId, batch: IndexBatch) -> usize {
+    async fn forward_batch(
+        &self,
+        peer: &DeviceId,
+        batch: IndexBatch,
+    ) -> crate::net::session::Applied {
         let Some(sender) = self.registry.sender(batch.folder_id) else {
-            return 0;
+            return crate::net::session::Applied::default();
         };
         let (done, applied) = tokio::sync::oneshot::channel();
         if sender
@@ -345,8 +412,22 @@ impl FolderExchange for LocalFolderExchange {
             .await
             .is_err()
         {
-            return 0;
+            return crate::net::session::Applied::default();
         }
-        applied.await.unwrap_or(0)
+        applied
+            .await
+            .map(|outcome| crate::net::session::Applied {
+                violations: outcome.violations,
+                resync: outcome.resync,
+            })
+            .unwrap_or_default()
+    }
+
+    async fn records_stored(&self, replicas: &[crate::model::ReplicaId]) {
+        for sender in self.registry.all_senders() {
+            let _ = sender
+                .send(FolderMsg::RecordsStored(replicas.to_vec()))
+                .await;
+        }
     }
 }

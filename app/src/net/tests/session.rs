@@ -9,7 +9,7 @@ use crate::model::{DeviceId, FolderId, ReplicaRecord};
 use crate::net::codec::{TAG_CLOSE, TAG_FOLDERS, TAG_INDEX, TAG_INDEX_UPDATE, TAG_REPLICAS};
 use crate::net::link::Link;
 use crate::net::messages::{Close, FolderState, Folders, IndexBatch, Replicas};
-use crate::net::session::{PullError, STREAM_FILE, STREAM_GIT, STREAM_PING, pull};
+use crate::net::session::{Applied, PullError, STREAM_FILE, STREAM_GIT, STREAM_PING, pull};
 use crate::net::sim::{Sabotage, SimLink, pair};
 use crate::store::VerifiedRecord;
 use ed25519_dalek::SigningKey;
@@ -52,14 +52,6 @@ impl crate::net::session::FolderExchange for BurstFolders {
         *peer == self.remote && folder == PEER_FOLDER
     }
 
-    fn watch(
-        &self,
-        _peer: &DeviceId,
-        _folder: FolderId,
-    ) -> Option<tokio::sync::watch::Receiver<FolderState>> {
-        None
-    }
-
     async fn outbound(
         &self,
         _peer: &DeviceId,
@@ -79,8 +71,8 @@ impl crate::net::session::FolderExchange for BurstFolders {
         rx
     }
 
-    async fn forward_batch(&self, _peer: &DeviceId, _batch: IndexBatch) -> usize {
-        0
+    async fn forward_batch(&self, _peer: &DeviceId, _batch: IndexBatch) -> Applied {
+        Applied::default()
     }
 }
 

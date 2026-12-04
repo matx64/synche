@@ -5,6 +5,7 @@ use crate::folder::needs::{
     self, NeedRow, STATE_BLOCKED, STATE_COPY, STATE_FAILED, STATE_PULL, TrackedNeed,
 };
 use crate::folder::sys::lstat;
+use crate::model::DeviceId;
 use crate::model::{FileInfo, Kind, Version};
 use crate::util::hash::compute_hash_blocking;
 use crate::util::paths::RelativePath;
@@ -48,9 +49,23 @@ impl FolderActor {
                 continue;
             };
             let row = tracked.row.clone();
-            self.in_flight.insert(path);
-            puller.request(self.folder_id(), &row);
+            self.in_flight.insert(path.clone());
+            let source = self.sources.get(&path).copied();
+            puller.request(self.folder_id(), &row, source);
         }
+    }
+
+    pub(crate) fn handle_peer_ready(&mut self, peer: DeviceId) {
+        if let Some(puller) = &self.options.puller {
+            puller.forget(self.folder_id(), peer);
+        }
+        let wall_now = self.wall_now_ms();
+        for tracked in self.needs.values_mut() {
+            if matches!(tracked.row.state.as_str(), STATE_PULL | STATE_COPY) {
+                tracked.reset_attempts(wall_now);
+            }
+        }
+        self.dispatch_due_pulls();
     }
 
     pub(crate) fn handle_pull_failed(&mut self, path: RelativePath, error: String) {
@@ -129,7 +144,7 @@ impl FolderActor {
         let mut bs = BatchState::new();
         let local = self.read_row(&path, &mut bs).await;
         let sig = match self.recheck_disk(&path, local.clone(), &mut bs).await {
-            Ok(Recheck::Fresh) => None,
+            Ok(Recheck::Fresh | Recheck::Missing) => None,
             Ok(Recheck::InSync(sig)) => sig,
             Ok(Recheck::Authored(_)) => {
                 let _ = std::fs::remove_file(&staged);
@@ -148,7 +163,7 @@ impl FolderActor {
             }
         };
         let merged = match map_compare(local.clone(), need.target.clone()) {
-            Compared::Dominates { merged, .. } => merged,
+            Compared::Dominates { merged, .. } | Compared::EqualWrite { merged } => merged,
             _ => {
                 let _ = std::fs::remove_file(&staged);
                 self.flush(&mut bs).await;
@@ -190,6 +205,7 @@ impl FolderActor {
             .await;
         match result {
             Ok(outcome) => {
+                self.hold_at("after_commit").await;
                 self.settle_commit(merged, &outcome, &base_version, &mut bs)
                     .await;
                 bs.need_deletes.push(path);
@@ -446,6 +462,9 @@ impl FolderActor {
     }
 
     pub(crate) async fn release_unblocked(&mut self) {
+        if self.state.paused() {
+            return;
+        }
         let blocked: Vec<FileInfo> = self
             .needs
             .values()
@@ -458,6 +477,23 @@ impl FolderActor {
                 continue;
             }
             self.reapply(target).await;
+        }
+    }
+
+    pub(crate) async fn retry_under_new_dirs(&mut self) {
+        let dirs = std::mem::take(&mut self.new_dirs);
+        let waiting: std::collections::HashSet<RelativePath> = self
+            .needs
+            .values()
+            .filter(|tracked| tracked.row.state == STATE_FAILED)
+            .map(|tracked| tracked.row.path.clone())
+            .filter(|path| {
+                dirs.iter()
+                    .any(|dir| path != dir && path.starts_with_dir(dir))
+            })
+            .collect();
+        if !waiting.is_empty() {
+            self.retry_failed(Some(&waiting), true).await;
         }
     }
 

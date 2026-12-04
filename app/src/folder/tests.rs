@@ -294,7 +294,7 @@ impl Env {
             last_seq,
             epoch,
         };
-        self.actor.apply_batch(self.peer, batch).await
+        self.actor.apply_batch(self.peer, batch).await.violations
     }
 
     fn peer_version(&self, counter: u64) -> Version {
@@ -667,7 +667,7 @@ const T6_ROWS: &[&str] = &[
     "keep-theirs refuses when the origin changed on disk",
     "outbound pages a large index without stalling",
     "forward batch waits for a full mailbox",
-    "watch starts from the real index id",
+    "the published state starts from the real index id",
     "hostile rows are counted as violations",
     "commit onto an absent target refuses an appeared file",
     "changed displaced content is kept as a copy or quarantined",
@@ -1990,12 +1990,17 @@ async fn run_t6_row(name: &str) {
                 let Some(FolderMsg::RemoteBatch(_, _, done)) = next else {
                     panic!("the batch must arrive");
                 };
-                done.send(3).expect("reply");
-                assert_eq!(forward.await.expect("forward"), 3);
+                done.send(crate::folder::BatchOutcome {
+                    violations: 3,
+                    resync: false,
+                })
+                .expect("reply");
+                let applied = forward.await.expect("forward");
+                assert_eq!(applied.violations, 3);
             })
             .await
         }
-        "watch starts from the real index id" => {
+        "the published state starts from the real index id" => {
             Box::pin(async move {
                 use crate::net::session::FolderExchange;
                 let env = new_env("t6", true, vec![]).await;
@@ -2007,19 +2012,10 @@ async fn run_t6_row(name: &str) {
                     store: env.store.clone(),
                     trust: env.actor.trust.clone(),
                 };
-                let baseline = Arc::strong_count(&env.actor.ctx);
-                let rx = exchange.watch(&env.peer, FOLDER).expect("watch");
+                let published = exchange.published(&env.peer, FOLDER).expect("published");
                 let expected = env.row().await.index_id;
                 assert_ne!(expected, 0);
-                assert_eq!(rx.borrow().index_id, expected);
-                drop(rx);
-                tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                    while Arc::strong_count(&env.actor.ctx) > baseline {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .expect("a dropped watch receiver ends its forwarding task");
+                assert_eq!(published.index_id, expected);
             })
             .await
         }

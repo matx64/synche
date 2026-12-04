@@ -2,7 +2,7 @@ use super::codec::{FRAME_HEADER_LEN, TAG_CLOSE, TAG_FOLDERS, TAG_HELLO};
 use super::link::{BoxRecv, BoxSend, Link};
 use super::messages::{Close, FolderState, Folders, Hello, IndexBatch, PROTOCOL_VERSION};
 use super::session::{
-    CloseSignal, FileServer, FolderExchange, OUTBOUND_CHANNEL, STREAM_PING, SessionConfig,
+    Applied, CloseSignal, FileServer, FolderExchange, OUTBOUND_CHANNEL, STREAM_PING, SessionConfig,
     SessionDeps, SessionEnd, SessionSet,
 };
 use super::sim::{SimLink, pair};
@@ -199,14 +199,6 @@ impl FolderExchange for StubFolders {
         }
     }
 
-    fn watch(
-        &self,
-        _peer: &DeviceId,
-        _folder: FolderId,
-    ) -> Option<tokio::sync::watch::Receiver<FolderState>> {
-        None
-    }
-
     async fn outbound(
         &self,
         _peer: &DeviceId,
@@ -221,7 +213,7 @@ impl FolderExchange for StubFolders {
         rx
     }
 
-    async fn forward_batch(&self, peer: &DeviceId, batch: IndexBatch) -> usize {
+    async fn forward_batch(&self, peer: &DeviceId, batch: IndexBatch) -> Applied {
         let (violations, stall) = {
             let mut state = self.state.lock().await;
             state.forwarded.push((*peer, batch));
@@ -230,7 +222,10 @@ impl FolderExchange for StubFolders {
         if stall {
             std::future::pending::<()>().await;
         }
-        violations
+        Applied {
+            violations,
+            resync: false,
+        }
     }
 }
 

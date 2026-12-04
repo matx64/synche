@@ -4,7 +4,9 @@ use super::transfer::STREAM_PING;
 use crate::model::DeviceId;
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
@@ -35,6 +37,28 @@ impl LiveSession {
     }
 }
 
+struct LiveSet {
+    map: StdMutex<HashMap<DeviceId, LiveSession>>,
+    generation: AtomicU64,
+}
+
+impl LiveSet {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            map: StdMutex::new(HashMap::new()),
+            generation: AtomicU64::new(0),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<DeviceId, LiveSession>> {
+        self.map.lock().expect("session set lock")
+    }
+
+    fn bump(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
 pub enum Claim {
     Keeper(ClaimHandle),
     Loser(Close),
@@ -44,7 +68,7 @@ pub struct ClaimHandle {
     key: DeviceId,
     eject: Arc<Notify>,
     eject_reason: Arc<StdMutex<Option<Close>>>,
-    live: Arc<StdMutex<HashMap<DeviceId, LiveSession>>>,
+    live: Arc<LiveSet>,
 }
 
 impl ClaimHandle {
@@ -62,11 +86,18 @@ impl ClaimHandle {
 
 impl Drop for ClaimHandle {
     fn drop(&mut self) {
-        if let Ok(mut live) = self.live.lock()
-            && let Some(existing) = live.get(&self.key)
-            && Arc::ptr_eq(&existing.eject, &self.eject)
+        let mut removed = false;
         {
-            live.remove(&self.key);
+            let mut live = self.live.lock();
+            if let Some(existing) = live.get(&self.key)
+                && Arc::ptr_eq(&existing.eject, &self.eject)
+            {
+                live.remove(&self.key);
+                removed = true;
+            }
+        }
+        if removed {
+            self.live.bump();
         }
     }
 }
@@ -74,7 +105,7 @@ impl Drop for ClaimHandle {
 pub struct SessionSet {
     local: DeviceId,
     ping_window: Duration,
-    live: Arc<StdMutex<HashMap<DeviceId, LiveSession>>>,
+    live: Arc<LiveSet>,
     errors: Arc<StdMutex<HashMap<DeviceId, String>>>,
     revoked: Arc<StdMutex<HashSet<DeviceId>>>,
 }
@@ -88,10 +119,21 @@ impl SessionSet {
         Arc::new(Self {
             local,
             ping_window: window,
-            live: Arc::new(StdMutex::new(HashMap::new())),
+            live: LiveSet::new(),
             errors: Arc::new(StdMutex::new(HashMap::new())),
             revoked: Arc::new(StdMutex::new(HashSet::new())),
         })
+    }
+
+    pub fn link(&self, key: &DeviceId) -> Option<Arc<dyn Link>> {
+        self.live
+            .lock()
+            .get(key)
+            .map(|session| session.link.clone())
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.live.generation.load(Ordering::SeqCst)
     }
 
     pub fn note_revoked(&self, key: &DeviceId) {
@@ -108,22 +150,18 @@ impl SessionSet {
     }
 
     fn eject_revoked(&self, key: &DeviceId) {
-        let existing = self
-            .live
-            .lock()
-            .expect("session set lock")
-            .get(key)
-            .cloned();
+        let existing = self.live.lock().get(key).cloned();
         if let Some(session) = existing {
             session.eject_with(Close::NotTrusted);
         }
     }
 
     pub fn is_live(&self, key: &DeviceId) -> bool {
-        self.live
-            .lock()
-            .expect("session set lock")
-            .contains_key(key)
+        self.live.lock().contains_key(key)
+    }
+
+    pub fn live_keys(&self) -> Vec<DeviceId> {
+        self.live.lock().keys().copied().collect()
     }
 
     pub fn error(&self, key: &DeviceId) -> Option<String> {
@@ -174,7 +212,7 @@ impl SessionSet {
         link: Arc<dyn Link>,
     ) -> Option<Claim> {
         let existing = {
-            let mut live = self.live.lock().expect("session set lock");
+            let mut live = self.live.lock();
             match live.get(key) {
                 None => {
                     let session = LiveSession {
@@ -192,6 +230,7 @@ impl SessionSet {
                     };
                     live.insert(*key, session);
                     self.errors.lock().expect("session errors lock").remove(key);
+                    self.live.bump();
                     return Some(Claim::Keeper(handle));
                 }
                 Some(existing) => existing.clone(),
@@ -225,7 +264,6 @@ impl SessionSet {
             let still_same = self
                 .live
                 .lock()
-                .expect("session set lock")
                 .get(key)
                 .is_some_and(|current| Arc::ptr_eq(&current.link, &existing.link));
             if !still_same {
@@ -261,7 +299,7 @@ impl SessionSet {
         previous: &LiveSession,
     ) -> Option<Claim> {
         let keeper = {
-            let mut live = self.live.lock().expect("session set lock");
+            let mut live = self.live.lock();
             let still_previous = live
                 .get(key)
                 .is_some_and(|current| Arc::ptr_eq(&current.link, &previous.link));
@@ -286,6 +324,9 @@ impl SessionSet {
                 None
             }
         };
+        if keeper.is_some() {
+            self.live.bump();
+        }
         let reason = if keeper.is_some() && self.is_revoked(key) {
             Close::NotTrusted
         } else {
