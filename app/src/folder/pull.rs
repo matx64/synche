@@ -190,7 +190,7 @@ impl FolderActor {
             .await;
         match result {
             Ok(outcome) => {
-                self.settle_commit(merged, &outcome, &staged, &base_version, &mut bs)
+                self.settle_commit(merged, &outcome, &base_version, &mut bs)
                     .await;
                 bs.need_deletes.push(path);
                 self.flush(&mut bs).await;

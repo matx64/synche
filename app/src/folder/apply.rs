@@ -607,7 +607,7 @@ impl FolderActor {
                 .await
             {
                 Ok(outcome) => {
-                    self.settle_commit(merged, &outcome, &staged, &base_version, bs)
+                    self.settle_commit(merged, &outcome, &base_version, bs)
                         .await;
                     Ok(())
                 }
@@ -1031,14 +1031,11 @@ impl FolderActor {
         &mut self,
         merged: FileInfo,
         outcome: &CommitOutcome,
-        staged: &std::path::Path,
         base: &Version,
         bs: &mut BatchState,
     ) {
-        if let Displaced::Changed(_) = &outcome.displaced {
-            let displaced = super::commit::displaced_path(staged);
-            self.keep_displaced(&displaced, &merged.path, base, bs)
-                .await;
+        if let Displaced::Changed(displaced, _) = &outcome.displaced {
+            self.keep_displaced(displaced, &merged.path, base, bs).await;
         }
         let sig = match outcome.final_stat {
             Some(stat) => {

@@ -322,6 +322,9 @@ impl FolderActor {
                     .store
                     .set_folder_state_now(self.folder_id(), "active")
                     .await;
+                if self.watcher.is_none() {
+                    self.start_services().await;
+                }
                 self.run_scan(None).await;
             }
             ApiCommand::ResolveConflict { copy_path, action } => {
@@ -520,8 +523,7 @@ impl FolderActor {
             .commit_file_blocking(origin, &staged.path, origin_sig, local_hash, bs)
             .await
             .ok()?;
-        self.settle_commit(new_row, &outcome, &staged.path, &base, bs)
-            .await;
+        self.settle_commit(new_row, &outcome, &base, bs).await;
         staged.disarm();
         Some(())
     }

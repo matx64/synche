@@ -5,11 +5,15 @@ use crate::folder::sys::{
 use crate::model::FileInfo;
 use crate::util::hash::{ContentHash, FileSignature};
 use crate::util::paths::RelativePath;
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
 pub const PART_SUFFIX: &str = ".part";
+pub const LINK_SUFFIX: &str = ".link";
 pub const DISPLACED_SUFFIX: &str = ".displaced";
+pub const ORIGIN_SUFFIX: &str = ".origin";
+pub const DISPLACED_DIR: &str = ".synche/displaced";
 pub const COPY_N_MAX: u32 = 99_999;
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
@@ -17,7 +21,7 @@ const HEX: &[u8; 16] = b"0123456789abcdef";
 pub enum Displaced {
     Parked(ContentHash),
     Removed,
-    Changed(StatInfo),
+    Changed(PathBuf, StatInfo),
     None,
 }
 
@@ -36,8 +40,15 @@ pub async fn run_blocking<T: Send + 'static>(
 }
 
 pub fn displaced_path(staged: &Path) -> PathBuf {
+    displaced_path_n(staged, 0)
+}
+
+fn displaced_path_n(staged: &Path, n: u32) -> PathBuf {
     let mut name = staged.as_os_str().to_os_string();
     name.push(DISPLACED_SUFFIX);
+    if n > 0 {
+        name.push(format!(".{n}"));
+    }
     PathBuf::from(name)
 }
 
@@ -50,32 +61,12 @@ pub fn hash_hex(hash: &ContentHash) -> String {
     out
 }
 
-pub fn part_key(path: &RelativePath, hash: &ContentHash) -> String {
-    let mut encoded = String::with_capacity(path.as_str().len());
-    for byte in path.as_str().bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') {
-            encoded.push(byte as char);
-        } else {
-            encoded.push('%');
-            encoded.push(HEX[(byte >> 4) as usize] as char);
-            encoded.push(HEX[(byte & 0xf) as usize] as char);
-        }
-    }
-    format!("{encoded}.{}", hash_hex(hash))
+pub fn path_key(path: &RelativePath) -> String {
+    blake3::hash(path.as_str().as_bytes()).to_hex().to_string()
 }
 
-pub fn path_key(path: &RelativePath) -> String {
-    let mut encoded = String::with_capacity(path.as_str().len());
-    for byte in path.as_str().bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-') {
-            encoded.push(byte as char);
-        } else {
-            encoded.push('%');
-            encoded.push(HEX[(byte >> 4) as usize] as char);
-            encoded.push(HEX[(byte & 0xf) as usize] as char);
-        }
-    }
-    encoded
+pub fn part_key(path: &RelativePath, hash: &ContentHash) -> String {
+    format!("{}.{}", path_key(path), hash_hex(hash))
 }
 
 pub fn part_path(tmp: &Path, path: &RelativePath, hash: &ContentHash) -> PathBuf {
@@ -191,11 +182,12 @@ pub fn commit_file(
         },
         Some(expected) => match exchange(staged, &target) {
             Ok(()) => {
-                let now_at_staged = lstat(staged)?;
+                let aside = move_aside(staged)?;
+                let now_aside = lstat(&aside)?;
                 finish_displaced(
                     &parked,
-                    staged,
-                    &now_at_staged,
+                    &aside,
+                    &now_aside,
                     Some(expected),
                     local_hash,
                     wants_hash,
@@ -274,9 +266,25 @@ fn probe_case_insensitive(tmp: &Path) -> Option<bool> {
     Some(insensitive)
 }
 
+fn move_aside(staged: &Path) -> io::Result<PathBuf> {
+    let mut n = 0u32;
+    loop {
+        let candidate = displaced_path_n(staged, n);
+        match rename_noreplace(staged, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        n += 1;
+        if n > 999 {
+            return Err(io::Error::other("no free displaced name"));
+        }
+    }
+}
+
 fn finish_displaced(
     parked: &Path,
-    staged: &Path,
+    displaced: &Path,
     displaced_stat: &StatInfo,
     expected_sig: Option<FileSignature>,
     local_hash: Option<ContentHash>,
@@ -284,18 +292,17 @@ fn finish_displaced(
 ) -> io::Result<Displaced> {
     let matches_expected = expected_sig.is_some_and(|sig| sig_matches_stat(&sig, displaced_stat));
     if !matches_expected {
-        std::fs::rename(staged, displaced_path(staged))?;
-        return Ok(Displaced::Changed(*displaced_stat));
+        return Ok(Displaced::Changed(displaced.to_path_buf(), *displaced_stat));
     }
     if displaced_stat.is_regular()
         && let Some(hash) = local_hash
         && wants_hash(&hash)
     {
         let _ = std::fs::create_dir_all(parked);
-        std::fs::rename(staged, parked_path(parked, &hash))?;
+        std::fs::rename(displaced, parked_path(parked, &hash))?;
         return Ok(Displaced::Parked(hash));
     }
-    let _ = std::fs::remove_file(staged);
+    let _ = std::fs::remove_file(displaced);
     Ok(Displaced::Removed)
 }
 
@@ -328,15 +335,32 @@ pub fn commit_delete(
     }
     let tmp = root.join(".synche/tmp");
     std::fs::create_dir_all(&tmp)?;
-    let held = displaced_path(&tmp.join(format!("{}.{}.del", path_key(rel), unique_stamp())));
+    let stem = format!("{}.{}.del", path_key(rel), unique_stamp());
+    let held = displaced_path(&tmp.join(&stem));
+    let sidecar = tmp.join(format!("{stem}{ORIGIN_SUFFIX}"));
+    {
+        use std::io::Write;
+        let mut file = std::fs::File::create(&sidecar)?;
+        file.write_all(rel.as_str().as_bytes())?;
+        file.sync_all()?;
+    }
     match std::fs::rename(&target, &held) {
         Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(DeleteOutcome::Gone),
-        Err(e) => return Err(e),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let _ = std::fs::remove_file(&sidecar);
+            return Ok(DeleteOutcome::Gone);
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&sidecar);
+            return Err(e);
+        }
     }
+    let _ = fsync_dir(&tmp);
     let stat = lstat(&held)?;
     if stat.is_dir() {
         let _ = rename_noreplace(&held, &target);
+        let _ = std::fs::remove_file(&sidecar);
+        let _ = fsync_dir(&tmp);
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "target is a directory",
@@ -363,10 +387,13 @@ pub fn commit_delete(
             let parked = root.join(".synche/tmp/parked");
             std::fs::create_dir_all(&parked)?;
             std::fs::rename(&held, parked_path(&parked, &hash))?;
+            let _ = fsync_dir(&parked);
+            let _ = std::fs::remove_file(&sidecar);
             DeleteOutcome::Parked(hash)
         }
         _ => {
             std::fs::remove_file(&held)?;
+            let _ = std::fs::remove_file(&sidecar);
             DeleteOutcome::Removed
         }
     };
@@ -550,27 +577,6 @@ fn copy_create_new(source: &Path, target: &Path) -> io::Result<()> {
     target_file.sync_all()
 }
 
-pub fn decode_part_name(name: &str) -> Option<(String, String)> {
-    let name = name.strip_suffix(PART_SUFFIX)?;
-    let dot = name.rfind('.')?;
-    let (encoded, hash_hex) = name.split_at(dot);
-    let hash_hex = &hash_hex[1..];
-    let mut decoded: Vec<u8> = Vec::with_capacity(encoded.len());
-    let mut bytes = encoded.bytes();
-    while let Some(byte) = bytes.next() {
-        if byte == b'%' {
-            let hi = bytes.next()?;
-            let lo = bytes.next()?;
-            let hi = (hi as char).to_digit(16)?;
-            let lo = (lo as char).to_digit(16)?;
-            decoded.push((hi * 16 + lo) as u8);
-        } else {
-            decoded.push(byte);
-        }
-    }
-    Some((String::from_utf8(decoded).ok()?, hash_hex.to_string()))
-}
-
 fn wanted_hashes(needs: &NeedMap) -> Vec<String> {
     needs
         .values()
@@ -582,25 +588,33 @@ pub fn sweep_tmp(tmp: &Path, parked: &Path, needs: &NeedMap) -> io::Result<()> {
     let _ = std::fs::create_dir_all(tmp);
     let _ = std::fs::create_dir_all(parked);
     let wanted = wanted_hashes(needs);
+    let wanted_keys: HashSet<String> = needs.keys().map(path_key).collect();
+    let root = tmp
+        .parent()
+        .and_then(|synche| synche.parent())
+        .map(Path::to_path_buf);
     for entry in std::fs::read_dir(tmp)? {
         let entry = entry?;
         if entry.path().is_dir() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        if let Some(key) = name.strip_suffix(DISPLACED_SUFFIX) {
-            let kept = tmp
-                .parent()
-                .map(|synche| synche.join("displaced"))
-                .and_then(|dir| quarantine_under(&dir, &entry.path(), key));
-            if kept.is_none() {
-                tracing::warn!("displaced content {name} could not be quarantined");
+        if let Some(stem) = name.strip_suffix(DISPLACED_SUFFIX) {
+            sweep_displaced(root.as_deref(), tmp, &entry.path(), stem);
+            continue;
+        }
+        if let Some(stem) = name.strip_suffix(ORIGIN_SUFFIX) {
+            let held = displaced_path(&tmp.join(stem));
+            if !held.exists() {
+                let _ = std::fs::remove_file(entry.path());
             }
             continue;
         }
-        let part = name.strip_suffix(".link").unwrap_or(&name);
-        if let Some((path, _)) = decode_part_name(part)
-            && needs.keys().any(|need| need.as_str() == path)
+        let part = name.strip_suffix(LINK_SUFFIX).unwrap_or(&name);
+        if let Some(stem) = part.strip_suffix(PART_SUFFIX)
+            && stem
+                .split_once('.')
+                .is_some_and(|(key, _)| wanted_keys.contains(key))
         {
             continue;
         }
@@ -614,6 +628,46 @@ pub fn sweep_tmp(tmp: &Path, parked: &Path, needs: &NeedMap) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+fn sweep_displaced(root: Option<&Path>, tmp: &Path, held: &Path, stem: &str) {
+    let sidecar = tmp.join(format!("{stem}{ORIGIN_SUFFIX}"));
+    let origin = std::fs::read_to_string(&sidecar)
+        .ok()
+        .and_then(|text| RelativePath::try_new(text.trim()).ok());
+    if let Some(origin) = origin.as_ref()
+        && let Some(root) = root
+        && restore_displaced(root, held, origin)
+    {
+        let _ = std::fs::remove_file(&sidecar);
+        return;
+    }
+    let kept = root.and_then(|folder| quarantine_under(&folder.join(DISPLACED_DIR), held, stem));
+    let quarantined = kept.is_some();
+    match kept {
+        Some(path) => tracing::warn!("quarantined displaced content at {}", path.display()),
+        None => tracing::warn!(
+            "displaced content {} could not be quarantined",
+            held.display()
+        ),
+    }
+    if quarantined {
+        let _ = std::fs::remove_file(&sidecar);
+    }
+}
+
+fn restore_displaced(root: &Path, held: &Path, origin: &RelativePath) -> bool {
+    let target = root.join(origin.as_str());
+    if std::fs::symlink_metadata(&target).is_ok() {
+        return false;
+    }
+    if rename_noreplace(held, &target).is_err() {
+        return false;
+    }
+    if let Some(dir) = target.parent() {
+        let _ = fsync_dir(dir);
+    }
+    true
 }
 
 pub fn sweep_parked_after_rescan(parked: &Path, needs: &NeedMap) -> io::Result<()> {
