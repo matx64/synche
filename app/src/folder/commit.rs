@@ -137,6 +137,14 @@ pub fn is_target_moved(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::WouldBlock
 }
 
+pub fn displaced_kept() -> io::Error {
+    io::Error::other("displaced content kept in tmp")
+}
+
+pub fn is_displaced_kept(error: &io::Error) -> bool {
+    error.to_string() == "displaced content kept in tmp"
+}
+
 fn sig_matches_stat(sig: &FileSignature, stat: &StatInfo) -> bool {
     sig.dev == stat.dev
         && sig.ino == stat.ino
@@ -189,12 +197,17 @@ pub fn commit_file(
                         if exchange(staged, &target).is_ok() {
                             return Err(error);
                         }
-                        let _ = quarantine_under(
+                        if quarantine_under(
                             &root.join(DISPLACED_DIR),
                             staged,
                             &format!("{}.aside", unique_stamp()),
-                        );
-                        return Err(target_moved());
+                        )
+                        .is_some()
+                        {
+                            return Err(target_moved());
+                        }
+                        let _ = std::fs::rename(staged, displaced_path_n(staged, 1000));
+                        return Err(displaced_kept());
                     }
                 };
                 let now_aside = lstat(&aside)?;

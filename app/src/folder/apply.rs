@@ -612,7 +612,9 @@ impl FolderActor {
                     Ok(())
                 }
                 Err(e) => {
-                    let _ = std::fs::remove_file(&staged);
+                    if !super::commit::is_displaced_kept(&e) {
+                        let _ = std::fs::remove_file(&staged);
+                    }
                     self.record_failed_need(merged, &format!("symlink commit failed: {e}"), bs);
                     Ok(())
                 }

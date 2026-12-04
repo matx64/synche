@@ -200,6 +200,10 @@ impl FolderActor {
                 self.flush(&mut bs).await;
                 self.rearm(&path);
             }
+            Err(error) if commit::is_displaced_kept(&error) => {
+                self.demote_to_failed(&need, None, &format!("commit failed: {error}"))
+                    .await;
+            }
             Err(error) => {
                 self.demote_to_failed(&need, Some(&staged), &format!("commit failed: {error}"))
                     .await;

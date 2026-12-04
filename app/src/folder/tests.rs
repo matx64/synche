@@ -2667,7 +2667,6 @@ const T7_ROWS: &[&str] = &[
     "unmounted root drops a finished pull",
     "store guard failure drops a batch without pausing",
     "hinted scan keeps restore pending",
-    "scan guard failure does not pause",
     "chunked scan stops when the marker vanishes between chunks",
     "restore chunks never tombstone absent rows",
     "persisted user pause survives a restart",
@@ -3695,9 +3694,12 @@ async fn run_t7_row(name: &str) {
             };
             env.actor.store.close().await;
             env.actor.apply_batch(env.peer, batch).await;
+            env.actor
+                .run_scan(Some(vec![RelativePath::try_new("doc.txt").expect("path")]))
+                .await;
             assert!(
                 matches!(env.actor.state, super::FolderStateKind::Active),
-                "a transient guard failure must not pause the folder"
+                "a transient guard failure must not pause the folder or the scan"
             );
         }
         "hinted scan keeps restore pending" => {
@@ -3734,20 +3736,6 @@ async fn run_t7_row(name: &str) {
                     );
                 }
                 let _ = gone;
-            })
-            .await
-        }
-        "scan guard failure does not pause" => {
-            Box::pin(async move {
-                let mut env = new_env("t7", true, vec![]).await;
-                env.actor.store.close().await;
-                env.actor
-                    .run_scan(Some(vec![RelativePath::try_new("doc.txt").expect("path")]))
-                    .await;
-                assert!(
-                    matches!(env.actor.state, super::FolderStateKind::Active),
-                    "a transient scan guard failure must not pause the folder"
-                );
             })
             .await
         }

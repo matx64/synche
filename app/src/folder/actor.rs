@@ -275,7 +275,6 @@ impl FolderActor {
     }
 
     async fn start_services(&mut self) {
-        self.services_started = true;
         self.write_exclude_line().await;
         let parked = self.ctx.parked_dir();
         let tmp = self.ctx.tmp_dir();
@@ -283,12 +282,17 @@ impl FolderActor {
         let _ = tokio::task::spawn_blocking(move || commit::sweep_tmp(&tmp, &parked, &needs)).await;
         if self.options.start_watcher {
             match watch::start(self.ctx.clone(), self.msgs.clone()) {
-                Ok(handle) => self.watcher = Some(handle),
+                Ok(handle) => {
+                    self.watcher = Some(handle);
+                    self.services_started = true;
+                }
                 Err(error) => tracing::warn!(
                     "folder {}: watcher unavailable: {error}",
                     self.ctx.spec.name
                 ),
             }
+        } else {
+            self.services_started = true;
         }
     }
 
@@ -522,10 +526,18 @@ impl FolderActor {
             .as_ref()
             .filter(|row| !row.file.deleted)
             .and_then(|row| row.file.hash);
-        let outcome = self
+        let outcome = match self
             .commit_file_blocking(origin, &staged.path, origin_sig, local_hash, bs)
             .await
-            .ok()?;
+        {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                if commit::is_displaced_kept(&error) {
+                    staged.disarm();
+                }
+                return None;
+            }
+        };
         self.settle_commit(new_row, &outcome, &base, bs).await;
         staged.disarm();
         Some(())
