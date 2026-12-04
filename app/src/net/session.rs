@@ -19,10 +19,10 @@ use std::collections::HashSet;
 use std::io;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Semaphore, broadcast, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, broadcast, mpsc, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 
 pub const HELLO_DEADLINE: Duration = Duration::from_secs(10);
@@ -68,7 +68,49 @@ pub struct SessionRuntime {
     pub ping_permits: Arc<Semaphore>,
     pub close_signal: CloseSignal,
     pub sender_live: Arc<AtomicUsize>,
+    pub records_pending: Arc<RecordsPending>,
     closing_at: OnceLock<Instant>,
+}
+
+pub struct RecordsPending {
+    set: Mutex<Vec<crate::model::ReplicaId>>,
+    notify: Notify,
+}
+
+impl RecordsPending {
+    fn new() -> Self {
+        Self {
+            set: Mutex::new(Vec::new()),
+            notify: Notify::new(),
+        }
+    }
+
+    fn extend(&self, replicas: &[crate::model::ReplicaId]) {
+        let mut set = self.set.lock().unwrap();
+        for replica in replicas {
+            if !set.contains(replica) {
+                set.push(*replica);
+            }
+        }
+    }
+
+    fn take(&self) -> Vec<crate::model::ReplicaId> {
+        std::mem::take(&mut self.set.lock().unwrap())
+    }
+}
+
+fn spawn_records_worker(rt: &SessionRuntime, deps: &SessionDeps) {
+    let pending = Arc::downgrade(&rt.records_pending);
+    let folders = deps.folders.clone();
+    tokio::spawn(async move {
+        while let Some(state) = pending.upgrade() {
+            state.notify.notified().await;
+            let batch = state.take();
+            if !batch.is_empty() {
+                folders.records_stored(&batch).await;
+            }
+        }
+    });
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -238,8 +280,10 @@ pub async fn run(
         ping_permits: Arc::new(Semaphore::new(super::transfer::PING_PERMITS)),
         close_signal: CloseSignal::default(),
         sender_live: Arc::new(AtomicUsize::new(0)),
+        records_pending: Arc::new(RecordsPending::new()),
         closing_at: OnceLock::new(),
     };
+    spawn_records_worker(&rt, &deps);
     let resyncs = deps.folders.resync_requests();
     let (admitted_tx, admitted_rx) = watch::channel(false);
     let acceptor = spawn_stream_acceptor(&link, &deps, &rt, admitted_rx);
@@ -359,12 +403,12 @@ async fn handshake(
     admit_deadline: Instant,
 ) -> Result<Handshake, SessionEnd> {
     let mut failed = SessionEnd::default();
-    let our_claim = deps.store.replicas_have(remote).await.unwrap_or(None);
-    let took_resync = deps
-        .store
-        .take_replicas_resync(remote)
-        .await
-        .unwrap_or(false);
+    let resync_pending = deps.store.has_resync_pending(remote).await.unwrap_or(false);
+    let our_claim = if resync_pending {
+        None
+    } else {
+        deps.store.replicas_have(remote).await.unwrap_or(None)
+    };
     let hello = Hello {
         protocol: PROTOCOL_VERSION,
         app_version: deps.config.app_version.clone(),
@@ -432,6 +476,9 @@ async fn handshake(
         .await
     {
         Claim::Keeper(handle) => {
+            if resync_pending && let Err(e) = deps.store.clear_resync_pending(remote).await {
+                tracing::warn!("could not clear the resync mark for {remote}: {e}");
+            }
             if peer_hello.capabilities & CAP_GIT != 0 {
                 tracing::debug!("peer {remote} advertises the git capability");
             }
@@ -442,9 +489,6 @@ async fn handshake(
             Ok((handle, greeting))
         }
         Claim::Loser(close) => {
-            if took_resync && let Err(e) = deps.store.restore_resync_pending(remote).await {
-                tracing::warn!("could not restore the resync mark for {remote}: {e}");
-            }
             failed.sent = send_close(control, close).await;
             Err(failed)
         }
@@ -467,6 +511,7 @@ async fn pre_steady(
     control: &mut Control,
     remote: &DeviceId,
     deps: &SessionDeps,
+    rt: &SessionRuntime,
     greeting: Greeting,
 ) -> Result<(Vec<FolderState>, Vec<FolderState>), SessionEnd> {
     let mut end = SessionEnd::default();
@@ -505,7 +550,7 @@ async fn pre_steady(
                 full_resend |= greeting
                     .our_claim
                     .is_some_and(|(records_id, _)| records_id != frame.records_id);
-                if let Some(keys) = ingest_records(deps, remote, &frame).await {
+                if let Some(keys) = ingest_records(deps, rt, remote, &frame).await {
                     for key in keys {
                         if !resend_keys.contains(&key) {
                             resend_keys.push(key);
@@ -552,7 +597,7 @@ async fn exchange(
     resyncs: Option<broadcast::Receiver<DeviceId>>,
 ) -> SessionEnd {
     let pre = tokio::select! {
-        result = pre_steady(control, remote, deps, greeting) => Ok(result),
+        result = pre_steady(control, remote, deps, rt, greeting) => Ok(result),
         close = rt.close_signal.wait() => Err(close),
         close = deps.close_signal.wait() => Err(close),
         eject = claim.ejected() => Err(eject),
@@ -667,7 +712,7 @@ async fn steady_loop(
                 };
                 match msg {
                     ControlMsg::Replicas(frame) => {
-                        match race_actor_op(rt, deps, &claim, ingest_records(deps, &remote, &frame))
+                        match race_actor_op(rt, deps, &claim, ingest_records(deps, rt, &remote, &frame))
                             .await
                         {
                             Ok(_) => {}
@@ -949,6 +994,7 @@ async fn send_folder_frames(
 
 async fn ingest_records(
     deps: &SessionDeps,
+    rt: &SessionRuntime,
     remote: &DeviceId,
     frame: &Replicas,
 ) -> Option<Vec<DeviceId>> {
@@ -982,11 +1028,8 @@ async fn ingest_records(
         tracing::warn!("untrusted record cap enforcement failed: {e}");
     }
     if !ingested.replicas.is_empty() {
-        let folders = deps.folders.clone();
-        let replicas = ingested.replicas.clone();
-        tokio::spawn(async move {
-            folders.records_stored(&replicas).await;
-        });
+        rt.records_pending.extend(&ingested.replicas);
+        rt.records_pending.notify.notify_one();
     }
     (!ingested.keys.is_empty()).then_some(ingested.keys)
 }

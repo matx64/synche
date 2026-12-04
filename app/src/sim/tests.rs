@@ -1017,6 +1017,79 @@ async fn reset_survives_a_restart(sim: &mut Sim) -> Expect {
     Expect::kept(&["rejected until c is paired"])
 }
 
+async fn stored_record_reset_survives_a_crash(sim: &mut Sim) -> Expect {
+    chain(sim).await;
+    sim.write(2, "v", "first from c");
+    sim.settle().await;
+    assert_eq!(sim.read(0, "v").as_deref(), Some("first from c"));
+    sim.partition(0, 1);
+    sim.run_for(2_000).await;
+    let b = sim.nodes[1].device;
+    let c = sim.nodes[2].device;
+    let store = sim.running(0).store.clone();
+    let seeded = store
+        .test_exec(
+            "INSERT INTO missing_resync (peer, replica, attempts, next_allowed, lacks)
+             SELECT ?, replica, 1, 9000000000000000, 0 FROM replicas WHERE device = ?",
+            &[b.as_bytes().as_slice(), c.as_bytes().as_slice()],
+        )
+        .await;
+    assert!(seeded > 0);
+    store
+        .test_exec(
+            "DELETE FROM replicas WHERE device = ?",
+            &[c.as_bytes().as_slice()],
+        )
+        .await;
+    sim.write(2, "w", "second from c");
+    sim.run_for(3_000).await;
+    assert_eq!(sim.read(1, "w").as_deref(), Some("second from c"));
+    sim.heal(0, 1);
+    sim.run_for(15_000).await;
+    assert!(sim.read(0, "w").is_none());
+    let logged = store
+        .test_count(
+            "SELECT COUNT(*) FROM h2_rejections WHERE device IS NULL",
+            &[],
+        )
+        .await;
+    assert!(logged > 0);
+    store
+        .test_exec(
+            "DELETE FROM replicas_have WHERE device = ?",
+            &[b.as_bytes().as_slice()],
+        )
+        .await;
+    sim.drop_connection(0, 1);
+    for _ in 0..80 {
+        let have = store
+            .test_count(
+                "SELECT COUNT(*) FROM replicas WHERE device = ?",
+                &[c.as_bytes().as_slice()],
+            )
+            .await;
+        if have > 0 {
+            break;
+        }
+        sim.step(50).await;
+    }
+    let have = store
+        .test_count(
+            "SELECT COUNT(*) FROM replicas WHERE device = ?",
+            &[c.as_bytes().as_slice()],
+        )
+        .await;
+    assert!(have > 0);
+    sim.run_for(500).await;
+    assert!(sim.read(0, "w").is_none());
+    sim.crash(0).await;
+    sim.start(0).await;
+    sim.run_for(15_000).await;
+    sim.settle().await;
+    assert_eq!(sim.read(0, "w").as_deref(), Some("second from c"));
+    Expect::kept(&["second from c"])
+}
+
 #[tokio::test(start_paused = true)]
 async fn t9_three_node_convergence() {
     run(rows![
@@ -1034,6 +1107,7 @@ async fn t9_three_node_convergence() {
         evicted_records_refetched,
         overflowed_rejection_log,
         reset_survives_a_restart,
+        stored_record_reset_survives_a_crash,
     ])
     .await;
 }

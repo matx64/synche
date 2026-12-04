@@ -377,16 +377,38 @@ impl Store {
         }
     }
 
+    #[cfg(test)]
+    pub async fn test_exec(&self, sql: &'static str, binds: &[&[u8]]) -> u64 {
+        let mut q = sqlx::query(sql);
+        for b in binds {
+            q = q.bind(b.to_vec());
+        }
+        q.execute(&self.pool)
+            .await
+            .expect("test store exec")
+            .rows_affected()
+    }
+
+    #[cfg(test)]
+    pub async fn test_count(&self, sql: &'static str, binds: &[&[u8]]) -> i64 {
+        let mut q = sqlx::query_scalar(sql);
+        for b in binds {
+            q = q.bind(b.to_vec());
+        }
+        q.fetch_one(&self.pool).await.expect("test store count")
+    }
+
     pub async fn resync_decision(
         &self,
         peer: &DeviceId,
         replica: ReplicaId,
         now_ms: i64,
     ) -> Result<ResyncDecision, StoreError> {
-        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM missing_resync WHERE peer = ?")
-            .bind(peer.as_bytes().as_slice())
-            .fetch_one(&self.pool)
-            .await?;
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM missing_resync WHERE peer = ? AND lacks != 0")
+                .bind(peer.as_bytes().as_slice())
+                .fetch_one(&self.pool)
+                .await?;
         if rows as u64 >= RESYNC_ROW_CAP {
             return Ok(ResyncDecision::Overflow);
         }
@@ -467,8 +489,16 @@ impl Store {
         Ok(())
     }
 
-    pub async fn restore_resync_pending(&self, device: &DeviceId) -> Result<(), StoreError> {
-        sqlx::query("INSERT OR IGNORE INTO resync_pending (device) VALUES (?)")
+    pub async fn has_resync_pending(&self, device: &DeviceId) -> Result<bool, StoreError> {
+        let row: Option<i64> = sqlx::query_scalar("SELECT 1 FROM resync_pending WHERE device = ?")
+            .bind(device.as_bytes().as_slice())
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.is_some())
+    }
+
+    pub async fn clear_resync_pending(&self, device: &DeviceId) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM resync_pending WHERE device = ?")
             .bind(device.as_bytes().as_slice())
             .execute(&self.pool)
             .await?;
@@ -516,14 +546,6 @@ impl Store {
         }
         tx.commit().await?;
         Ok(())
-    }
-
-    pub async fn take_replicas_resync(&self, device: &DeviceId) -> Result<bool, StoreError> {
-        let result = sqlx::query("DELETE FROM resync_pending WHERE device = ?")
-            .bind(device.as_bytes().as_slice())
-            .execute(&self.pool)
-            .await?;
-        Ok(result.rows_affected() > 0)
     }
 
     pub async fn vouches_version(&self) -> Result<u64, StoreError> {
