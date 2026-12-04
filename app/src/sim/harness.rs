@@ -29,6 +29,7 @@ const STEP_BOUND: usize = 10_000;
 const FIRST_STEP_MS: u64 = 20;
 const LONGEST_STEP_MS: u64 = 500;
 const STABLE_MS: u64 = 6_500;
+const QUIESCE_SLICES: usize = 50;
 
 pub struct SimClock {
     origin: tokio::time::Instant,
@@ -478,10 +479,26 @@ impl Sim {
     }
 
     pub async fn step(&self, ms: u64) {
-        tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_micros(400)))
-            .await
-            .expect("real pause");
+        let mut last = self.net.wire_activity();
+        for _ in 0..QUIESCE_SLICES {
+            tokio::task::spawn_blocking(|| std::thread::sleep(Duration::from_micros(400)))
+                .await
+                .expect("real pause");
+            let now = self.net.wire_activity();
+            let moved = now != last;
+            last = now;
+            if !moved && self.locally_idle() {
+                break;
+            }
+        }
         tokio::time::advance(Duration::from_millis(ms)).await;
+    }
+
+    fn locally_idle(&self) -> bool {
+        self.nodes.iter().all(|node| match &node.running {
+            Some(running) => !running.puller.pending(),
+            None => true,
+        })
     }
 
     pub async fn until(&self, what: &str, mut done: impl FnMut() -> bool) {

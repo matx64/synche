@@ -109,6 +109,16 @@ impl SimNet {
         self.with(|wiring| wiring.links.keys().any(|p| p.0 == node || p.1 == node))
     }
 
+    pub fn wire_activity(&self) -> u64 {
+        self.with(|wiring| {
+            wiring
+                .links
+                .values()
+                .map(|(dialer, acceptor)| dialer.wire_activity() + acceptor.wire_activity())
+                .sum()
+        })
+    }
+
     pub fn connect(self: &Arc<Self>, a: usize, b: usize) {
         let pair = pair_key(a, b);
         if self.with(|wiring| wiring.wanted.insert(pair)) {

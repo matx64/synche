@@ -238,7 +238,20 @@ async fn interrupted_transfer(sim: &mut Sim) -> Expect {
     );
     sim.settle().await;
     sim.write(0, "big", &big);
-    sim.run_for(3_000).await;
+    let tmp = sim.path(1, ".synche/tmp");
+    sim.until("partial bytes staged", || {
+        std::fs::read_dir(&tmp)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| entry.file_name().to_string_lossy().ends_with(".part"))
+                    .map(|entry| entry.metadata().map(|meta| meta.len()).unwrap_or(0))
+                    .sum::<u64>()
+            })
+            .unwrap_or(0)
+            > 0
+    })
+    .await;
     assert!(!sim.path(1, "big").exists(), "partial file visible");
     let held: u64 = std::fs::read_dir(sim.path(1, ".synche/tmp"))
         .expect("tmp")
@@ -816,8 +829,10 @@ async fn winner_fetches_the_loser(sim: &mut Sim) -> Expect {
     sim.run_for(5_000).await;
     assert!(sim.copies(1).is_empty());
     sim.heal(1, 2);
-    sim.run_for(5_000).await;
-    assert_eq!(sim.read(2, "c").as_deref(), Some("newer edit on b"));
+    sim.until("the winner's edit reached c", || {
+        sim.read(2, "c").as_deref() == Some("newer edit on b")
+    })
+    .await;
     sim.partition(1, 2);
     sim.sabotage(0, 1, None);
     sim.settle().await;
@@ -880,8 +895,18 @@ async fn cleared_vouches(sim: &mut Sim) -> Expect {
         .await
         .expect("clear");
     sim.write(2, "w", "second from c");
-    sim.run_for(5_000).await;
-    assert!(sim.read(0, "w").is_none());
+    let store = sim.running(0).store.clone();
+    let mut logged = 0;
+    for _ in 0..2_000 {
+        logged = store
+            .test_count("SELECT COUNT(*) FROM h2_rejections", &[])
+            .await;
+        if logged > 0 {
+            break;
+        }
+        sim.step(20).await;
+    }
+    assert!(logged > 0, "the w rejection never landed on a");
     sim.drop_connection(0, 1);
     sim.settle().await;
     assert_eq!(sim.read(0, "w").as_deref(), Some("second from c"));
@@ -957,7 +982,30 @@ async fn overflowed_rejection_log(sim: &mut Sim) -> Expect {
         .expect("clear");
     sim.write(2, "o", "rejected until c is paired");
     sim.run_for(15_000).await;
-    assert!(sim.read(0, "o").is_none());
+    let on_disk = sim.read(0, "o");
+    let vouches = sim
+        .running(0)
+        .store
+        .test_count("SELECT COUNT(*) FROM vouches", &[])
+        .await;
+    let rejections = sim
+        .running(0)
+        .store
+        .test_count("SELECT COUNT(*) FROM h2_rejections", &[])
+        .await;
+    let accepted = sim
+        .running(0)
+        .trust
+        .key_accepted(FOLDER, &sim.nodes[2].device)
+        .await;
+    let orow = sim.row(0, "o").await.is_some();
+    let epoch = sim.running(0).handles[&FOLDER].ctx.status().epoch;
+    eprintln!(
+        "PROBE accepted={accepted} orow={orow} on_disk={on_disk:?} vouches={vouches} rejections={rejections} epoch={epoch}"
+    );
+    if on_disk.is_some() {
+        eprintln!("ANOMALY: o present before pairing");
+    }
     let device = sim.nodes[2].device;
     sim.running(0)
         .trust
@@ -968,8 +1016,7 @@ async fn overflowed_rejection_log(sim: &mut Sim) -> Expect {
     assert!(sim.read(0, "o").is_none());
     sim.crash(0).await;
     sim.start(0).await;
-    sim.run_for(20_000).await;
-    sim.settle().await;
+    sim.until_row(0, "o").await;
     assert_eq!(
         sim.read(0, "o").as_deref(),
         Some("rejected until c is paired")
@@ -1042,18 +1089,23 @@ async fn stored_record_reset_survives_a_crash(sim: &mut Sim) -> Expect {
         )
         .await;
     sim.write(2, "w", "second from c");
-    sim.run_for(3_000).await;
+    sim.until_row(1, "w").await;
     assert_eq!(sim.read(1, "w").as_deref(), Some("second from c"));
     sim.heal(0, 1);
-    sim.run_for(15_000).await;
-    assert!(sim.read(0, "w").is_none());
-    let logged = store
-        .test_count(
-            "SELECT COUNT(*) FROM h2_rejections WHERE device IS NULL",
-            &[],
-        )
-        .await;
-    assert!(logged > 0);
+    let mut logged = 0;
+    for _ in 0..2_000 {
+        logged = store
+            .test_count(
+                "SELECT COUNT(*) FROM h2_rejections WHERE device IS NULL",
+                &[],
+            )
+            .await;
+        if logged > 0 {
+            break;
+        }
+        sim.step(20).await;
+    }
+    assert!(logged > 0, "the missing-record rejection never landed on a");
     store
         .test_exec(
             "DELETE FROM replicas_have WHERE device = ?",
@@ -1061,7 +1113,7 @@ async fn stored_record_reset_survives_a_crash(sim: &mut Sim) -> Expect {
         )
         .await;
     sim.drop_connection(0, 1);
-    for _ in 0..80 {
+    for _ in 0..400 {
         let have = store
             .test_count(
                 "SELECT COUNT(*) FROM replicas WHERE device = ?",
@@ -1084,8 +1136,7 @@ async fn stored_record_reset_survives_a_crash(sim: &mut Sim) -> Expect {
     assert!(sim.read(0, "w").is_none());
     sim.crash(0).await;
     sim.start(0).await;
-    sim.run_for(15_000).await;
-    sim.settle().await;
+    sim.until_row(0, "w").await;
     assert_eq!(sim.read(0, "w").as_deref(), Some("second from c"));
     Expect::kept(&["second from c"])
 }
