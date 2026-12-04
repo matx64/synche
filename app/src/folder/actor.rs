@@ -36,6 +36,7 @@ pub(crate) struct FolderActor {
     pub(crate) needs: NeedMap,
     pub(crate) item_errors: HashMap<RelativePath, String>,
     pub(crate) watcher: Option<WatchHandle>,
+    pub(crate) services_started: bool,
     pub(crate) restore_mode: bool,
     pub(crate) pending_root_dev_write: bool,
     pub(crate) cached_row_adoption: Option<u128>,
@@ -62,6 +63,7 @@ impl FolderActor {
             needs: NeedMap::new(),
             item_errors: HashMap::new(),
             watcher: None,
+            services_started: false,
             restore_mode: false,
             pending_root_dev_write: false,
             cached_row_adoption: None,
@@ -273,6 +275,7 @@ impl FolderActor {
     }
 
     async fn start_services(&mut self) {
+        self.services_started = true;
         self.write_exclude_line().await;
         let parked = self.ctx.parked_dir();
         let tmp = self.ctx.tmp_dir();
@@ -306,7 +309,7 @@ impl FolderActor {
                         .store
                         .set_folder_state_now(self.folder_id(), "active")
                         .await;
-                    if self.watcher.is_none() {
+                    if !self.services_started {
                         self.start_services().await;
                     }
                     self.run_scan(None).await;
@@ -322,7 +325,7 @@ impl FolderActor {
                     .store
                     .set_folder_state_now(self.folder_id(), "active")
                     .await;
-                if self.watcher.is_none() {
+                if !self.services_started {
                     self.start_services().await;
                 }
                 self.run_scan(None).await;
@@ -617,7 +620,7 @@ impl FolderActor {
             Err(_) => return,
         };
         if tx
-            .set_folder_flags(false, None, Some(generation), None)
+            .set_folder_flags(self.restore_mode, None, Some(generation), None)
             .await
             .is_err()
         {

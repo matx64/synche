@@ -25,6 +25,7 @@ pub enum Displaced {
     None,
 }
 
+#[derive(Debug)]
 pub struct CommitOutcome {
     pub staged_stat: StatInfo,
     pub final_stat: Option<StatInfo>,
@@ -182,7 +183,20 @@ pub fn commit_file(
         },
         Some(expected) => match exchange(staged, &target) {
             Ok(()) => {
-                let aside = move_aside(staged)?;
+                let aside = match move_aside(staged) {
+                    Ok(aside) => aside,
+                    Err(error) => {
+                        if exchange(staged, &target).is_ok() {
+                            return Err(error);
+                        }
+                        let _ = quarantine_under(
+                            &root.join(DISPLACED_DIR),
+                            staged,
+                            &format!("{}.aside", unique_stamp()),
+                        );
+                        return Err(target_moved());
+                    }
+                };
                 let now_aside = lstat(&aside)?;
                 finish_displaced(
                     &parked,
@@ -344,6 +358,7 @@ pub fn commit_delete(
         file.write_all(rel.as_str().as_bytes())?;
         file.sync_all()?;
     }
+    let _ = fsync_dir(&tmp);
     match std::fs::rename(&target, &held) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -599,7 +614,7 @@ pub fn sweep_tmp(tmp: &Path, parked: &Path, needs: &NeedMap) -> io::Result<()> {
             continue;
         }
         let name = entry.file_name().to_string_lossy().to_string();
-        if let Some(stem) = name.strip_suffix(DISPLACED_SUFFIX) {
+        if let Some(stem) = displaced_stem(&name) {
             sweep_displaced(root.as_deref(), tmp, &entry.path(), stem);
             continue;
         }
@@ -630,11 +645,24 @@ pub fn sweep_tmp(tmp: &Path, parked: &Path, needs: &NeedMap) -> io::Result<()> {
     Ok(())
 }
 
+fn displaced_stem(name: &str) -> Option<&str> {
+    if let Some(stem) = name.strip_suffix(DISPLACED_SUFFIX) {
+        return Some(stem);
+    }
+    let dot = name.rfind('.')?;
+    let (stem, index) = name.split_at(dot);
+    let n = &index[1..];
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    stem.strip_suffix(DISPLACED_SUFFIX)
+}
+
 fn sweep_displaced(root: Option<&Path>, tmp: &Path, held: &Path, stem: &str) {
     let sidecar = tmp.join(format!("{stem}{ORIGIN_SUFFIX}"));
     let origin = std::fs::read_to_string(&sidecar)
         .ok()
-        .and_then(|text| RelativePath::try_new(text.trim()).ok());
+        .and_then(|text| RelativePath::try_new(&text).ok());
     if let Some(origin) = origin.as_ref()
         && let Some(root) = root
         && restore_displaced(root, held, origin)
@@ -657,6 +685,9 @@ fn sweep_displaced(root: Option<&Path>, tmp: &Path, held: &Path, stem: &str) {
 }
 
 fn restore_displaced(root: &Path, held: &Path, origin: &RelativePath) -> bool {
+    if check_ancestors(root, origin).is_err() {
+        return false;
+    }
     let target = root.join(origin.as_str());
     if std::fs::symlink_metadata(&target).is_ok() {
         return false;

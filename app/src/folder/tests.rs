@@ -680,1725 +680,1956 @@ const T6_ROWS: &[&str] = &[
     "paused folder drops a remote batch",
     "tmp sweep quarantines displaced content and expires links",
     "failed pull of a replaced need records nothing",
+    "move aside failure keeps the replaced content",
     "long nested path tombstone deletes",
     "tombstone rows never match disk content",
     "symlink conflict copy waits for the holdoff",
 ];
 
-#[test]
-fn t6_disk_safety() {
-    std::thread::Builder::new()
-        .stack_size(16 * 1024 * 1024)
-        .spawn(|| {
-            tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .expect("runtime")
-                .block_on(async {
-                    for name in T6_ROWS {
-                        run_t6_row(name).await;
-                    }
-                });
-        })
-        .expect("thread")
-        .join()
-        .expect("t6 rows");
+#[tokio::test]
+async fn t6_disk_safety() {
+    for name in T6_ROWS {
+        run_t6_row(name).await;
+    }
 }
 
 async fn run_t6_row(name: &str) {
     match name {
         "overwrite with stale disk authors first" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let _ = env
-                .seed_file("doc.txt", b"A", env.peer_version(1), env.peer, 1_000, false)
-                .await;
-            std::fs::write(env.abs("doc.txt"), b"BBBB").expect("stale disk edit");
-            super::sys::set_mtime(env.abs("doc.txt").as_path(), 2_000_000_000).expect("mtime");
-            let remote = env.file(
-                "doc.txt",
-                Kind::File,
-                Fields {
-                    size: 5,
-                    mtime_ns: 1_000,
-                    executable: false,
-                    hash: Some(hash(b"CCCCC")),
-                    deleted: false,
-                },
-                env.peer_version(2),
-                env.peer,
-            );
-            env.apply_batch(vec![remote]).await;
-            assert_eq!(
-                env.disk_bytes("doc.txt"),
-                b"BBBB".to_vec(),
-                "the unindexed local content must not be silently overwritten"
-            );
-            let stored = env.stored_file("doc.txt").await.expect("row");
-            assert!(
-                stored.version.get(env.local_replica).is_some(),
-                "the local change must be authored on our axis: {:?}",
-                stored.version
-            );
-            assert_eq!(stored.hash, Some(hash(b"BBBB")));
-        }
-        "write under a symlinked ancestor is refused" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            tokio::fs::create_dir_all(env.abs("real"))
-                .await
-                .expect("real");
-            std::os::unix::fs::symlink("real", env.abs("link")).expect("symlink");
-            let remote = env.file(
-                "link/sub",
-                Kind::Dir,
-                Fields {
-                    size: 0,
-                    mtime_ns: 0,
-                    executable: false,
-                    hash: None,
-                    deleted: false,
-                },
-                env.peer_version(1),
-                env.peer,
-            );
-            env.apply_batch(vec![remote]).await;
-            assert_eq!(
-                env.need_state("link/sub").as_deref(),
-                Some(needs::STATE_FAILED),
-                "the write must be refused as a failed need"
-            );
-            let link_target = std::fs::read_link(env.abs("link")).expect("link intact");
-            assert_eq!(link_target.to_string_lossy(), "real");
-            assert!(
-                !env.abs("real/sub").exists(),
-                "nothing may be created through the symlink"
-            );
-        }
-        "directory tombstone keeps live children" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let _ = env
-                .seed_dir_row("proj", env.peer_version(1), env.peer)
-                .await;
-            let _ = env
-                .seed_file(
-                    "proj/a.txt",
-                    b"keep",
-                    env.peer_version(1),
-                    env.peer,
-                    1_000,
-                    false,
-                )
-                .await;
-            let tomb = env.file(
-                "proj",
-                Kind::Dir,
-                Fields {
-                    size: 0,
-                    mtime_ns: 0,
-                    executable: false,
-                    hash: None,
-                    deleted: true,
-                },
-                env.peer_version(2),
-                env.peer,
-            );
-            env.apply_batch(vec![tomb]).await;
-            assert!(env.abs("proj").is_dir(), "the directory must stay on disk");
-            assert_eq!(env.disk_bytes("proj/a.txt"), b"keep".to_vec());
-            let stored = env.stored_file("proj").await.expect("row");
-            assert!(
-                !stored.deleted,
-                "the directory must be re-authored, not tombstoned"
-            );
-            assert!(stored.version.get(env.local_replica).is_some());
-            assert!(
-                env.abs("proj/a.txt").is_file(),
-                "the live child must survive"
-            );
-        }
-        "directory tombstone over ignored children" => {
-            let mut env = new_env("t6", true, vec!["cache/*".to_string()]).await;
-            let _ = env
-                .seed_dir_row("proj", env.peer_version(1), env.peer)
-                .await;
-            let child = env
-                .seed_file(
-                    "proj/cache.tmp",
-                    b"junk",
-                    env.peer_version(1),
-                    env.peer,
-                    1_000,
-                    false,
-                )
-                .await;
-            env.put_row(child.clone(), None, true).await;
-            let tomb = env.file(
-                "proj",
-                Kind::Dir,
-                Fields {
-                    size: 0,
-                    mtime_ns: 0,
-                    executable: false,
-                    hash: None,
-                    deleted: true,
-                },
-                env.peer_version(2),
-                env.peer,
-            );
-            env.apply_batch(vec![tomb]).await;
-            assert!(
-                env.abs("proj").is_dir(),
-                "the directory must stay: it still holds ignored files"
-            );
-            assert_eq!(env.disk_bytes("proj/cache.tmp"), b"junk".to_vec());
-            let stored = env.stored_file("proj").await.expect("row");
-            assert!(
-                stored.deleted,
-                "with only ignored children the row tombstones"
-            );
-            assert!(
-                env.abs("proj/cache.tmp").is_file(),
-                "the ignored child file must be untouched"
-            );
-        }
-        "remote file over a directory fails" => {
-            let mut env = new_env("t6", true, vec!["collide/child.txt".to_string()]).await;
-            let _ = env
-                .seed_dir_row("collide", env.peer_version(1), env.peer)
-                .await;
-            let child = env
-                .seed_file(
-                    "collide/child.txt",
-                    b"junk",
-                    env.peer_version(1),
-                    env.peer,
-                    1_000,
-                    false,
-                )
-                .await;
-            env.put_row(child.clone(), None, true).await;
-            let remote = env.file(
-                "collide",
-                Kind::File,
-                Fields {
-                    size: 5,
-                    mtime_ns: 1_000,
-                    executable: false,
-                    hash: Some(hash(b"CCCCC")),
-                    deleted: false,
-                },
-                env.peer_version(2),
-                env.peer,
-            );
-            env.apply_batch(vec![remote]).await;
-            let tmp = env.actor.ctx.tmp_dir();
-            std::fs::create_dir_all(&tmp).expect("tmp");
-            let staged = tmp.join("staged-collide");
-            std::fs::write(&staged, b"CCCCC").expect("stage");
-            env.actor
-                .handle_pull_done(RelativePath::try_new("collide").expect("path"), staged)
-                .await;
-            assert!(
-                env.abs("collide").is_dir(),
-                "the directory must stay on disk"
-            );
-            assert_eq!(env.disk_bytes("collide/child.txt"), b"junk".to_vec());
-            let key = RelativePath::try_new("collide").expect("path");
-            let need = env.actor.needs.get(&key).expect("need kept for retry");
-            assert_eq!(need.row.state, needs::STATE_FAILED);
-            assert_eq!(
-                need.row.last_error.as_deref(),
-                Some("blocked by ignored content")
-            );
-            assert!(env.actor.item_errors.contains_key(&key));
-            std::fs::remove_dir_all(env.abs("collide")).expect("user removes the directory");
-            env.actor
-                .retry_failed(Some(&std::collections::HashSet::from([key.clone()])), true)
-                .await;
-            assert_eq!(
-                env.need_state("collide").as_deref(),
-                Some(needs::STATE_PULL),
-                "the row applies once the directory is gone"
-            );
-        }
-        "tmp sweep keeps matching parts" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let target = env.file(
-                "kept.txt",
-                Kind::File,
-                Fields {
-                    size: 4,
-                    mtime_ns: 1_000,
-                    executable: false,
-                    hash: Some(hash(b"KEEP")),
-                    deleted: false,
-                },
-                env.peer_version(1),
-                env.peer,
-            );
-            env.put_pull_need("kept.txt", target);
-            let tmp = env.actor.ctx.tmp_dir();
-            let parked = env.actor.ctx.parked_dir();
-            std::fs::create_dir_all(&tmp).expect("tmp");
-            let keep_part = commit::part_path(
-                &tmp,
-                &RelativePath::try_new("kept.txt").expect("path"),
-                &hash(b"KEEP"),
-            );
-            std::fs::write(&keep_part, b"KEEP").expect("matching part");
-            let junk = commit::part_path(
-                &tmp,
-                &RelativePath::try_new("gone.txt").expect("path"),
-                &hash(b"GONE"),
-            );
-            std::fs::write(&junk, b"GONE").expect("stale part");
-            commit::sweep_tmp(&tmp, &parked, &env.actor.needs).expect("sweep");
-            assert!(keep_part.exists(), "a part a need wants must survive");
-            assert!(!junk.exists(), "unmatched tmp files must be swept");
-        }
-        "exchange keeps a changed displaced file" => {
-            let env = new_env("t6", true, vec![]).await;
-            let target = env.abs("doc.txt");
-            std::fs::write(&target, b"old-content").expect("old");
-            let old_sig = super::sys::lstat(&target).expect("stat").sig();
-            std::fs::write(&target, b"newer-and-longer-content").expect("changed");
-            let tmp = env.actor.ctx.tmp_dir();
-            std::fs::create_dir_all(&tmp).expect("tmp");
-            let staged = tmp.join("staged-exchange");
-            std::fs::write(&staged, b"incoming").expect("stage");
-            let outcome = commit::commit_file(
-                &env.root,
-                &RelativePath::try_new("doc.txt").expect("path"),
-                &staged,
-                Some(old_sig),
-                None,
-                &|_| false,
-            )
-            .expect("commit");
-            assert!(
-                matches!(outcome.displaced, Displaced::Changed(..)),
-                "the displaced file changed after the check and must be kept as a copy"
-            );
-            assert_eq!(env.disk_bytes("doc.txt"), b"incoming".to_vec());
-            let kept = commit::displaced_path(&staged);
-            assert!(
-                !staged.exists() && kept.exists(),
-                "the displaced content must survive under the non-swept name"
-            );
-            assert_eq!(
-                std::fs::read(&kept).expect("displaced"),
-                b"newer-and-longer-content"
-            );
-        }
-        "copy name collision gets the next suffix" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let _ = env
-                .seed_file(
-                    "report.txt",
-                    b"ORIGINAL",
-                    env.peer_version(1),
-                    env.peer,
-                    1_000,
-                    false,
-                )
-                .await;
-            let loser_info = env.file(
-                "report.txt",
-                Kind::File,
-                Fields {
-                    size: 8,
-                    mtime_ns: 1_000,
-                    executable: false,
-                    hash: Some(hash(b"ORIGINAL")),
-                    deleted: false,
-                },
-                env.local_version(1),
-                env.device,
-            );
-            let taken = RelativePath::try_new("report.txt")
-                .expect("path")
-                .conflict_file_name(1_000, &env.device, &hash(b"ORIGINAL"), None)
-                .expect("copy name");
-            std::fs::write(env.abs(taken.as_str()), b"USER-FILE").expect("user file");
-            let copy_path =
-                commit::materialize_copy(env.root.clone(), loser_info, Some(env.abs("report.txt")))
-                    .await
-                    .expect("copy")
-                    .expect("copy path");
-            assert_ne!(copy_path, taken, "the taken name must not be reused");
-            assert!(
-                copy_path.as_str().ends_with("_2.txt"),
-                "the next suffix must be used: {copy_path}"
-            );
-            assert_eq!(
-                env.disk_bytes(taken.as_str()),
-                b"USER-FILE".to_vec(),
-                "the unrelated user file must be untouched"
-            );
-            assert_eq!(
-                env.disk_bytes(copy_path.as_str()),
-                b"ORIGINAL".to_vec(),
-                "the loser content must land at the copy name"
-            );
-        }
-        "equal row held while a truncated copy is pulled" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let long_path = format!("dir/{}.txt", "a".repeat(236));
-            let origin = RelativePath::try_new(&long_path).expect("path");
-            let trunc = origin.conflict_trunc().expect("trunc");
-            assert_ne!(trunc, origin, "the origin name must truncate");
-            let _ = env
-                .seed_file(
-                    &long_path,
-                    b"MERGED-CONTENT",
-                    env.peer_version(1),
-                    env.peer,
-                    1_000,
-                    false,
-                )
-                .await;
-            let copy_path = trunc
-                .conflict_file_name(999, &env.peer, &hash(b"LOSER"), None)
-                .expect("copy name");
-            let copy_target = env.file(
-                copy_path.as_str(),
-                Kind::File,
-                Fields {
-                    size: 5,
-                    mtime_ns: 999,
-                    executable: false,
-                    hash: Some(hash(b"LOSER")),
-                    deleted: false,
-                },
-                env.peer_version(1),
-                env.peer,
-            );
-            env.put_pull_need(copy_path.as_str(), copy_target);
-            let equal_row = env.file(
-                &long_path,
-                Kind::File,
-                Fields {
-                    size: 14,
-                    mtime_ns: 1_000,
-                    executable: false,
-                    hash: Some(hash(b"MERGED-CONTENT")),
-                    deleted: false,
-                },
-                env.peer_version(1),
-                env.peer,
-            );
-            env.apply_batch(vec![equal_row]).await;
-            assert_eq!(
-                env.need_state(&long_path).as_deref(),
-                Some(needs::STATE_BLOCKED),
-                "the equal row must be held as blocked until the copy is indexed"
-            );
-            let stored = env.stored_file(&long_path).await.expect("row");
-            assert_eq!(
-                stored.hash,
-                Some(hash(b"MERGED-CONTENT")),
-                "the origin row itself is unchanged by the hold"
-            );
-        }
-        "keep-theirs refused on ambiguous truncation" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let stem = "a".repeat(232);
-            let p1 = format!("pair/{stem}1.txt");
-            let p2 = format!("pair/{stem}2.txt");
-            assert_eq!(
-                RelativePath::try_new(&p1)
-                    .expect("path")
-                    .conflict_trunc()
-                    .expect("trunc"),
-                RelativePath::try_new(&p2)
-                    .expect("path")
-                    .conflict_trunc()
-                    .expect("trunc"),
-                "the two origins must truncate to the same name"
-            );
-            let _ = env
-                .seed_file(&p1, b"FIRST", env.peer_version(1), env.peer, 1_000, false)
-                .await;
-            let _ = env
-                .seed_file(&p2, b"SECOND", env.peer_version(1), env.peer, 1_000, false)
-                .await;
-            let trunc = RelativePath::try_new(&p1)
-                .expect("path")
-                .conflict_trunc()
-                .expect("trunc");
-            let copy_path = trunc
-                .conflict_file_name(999, &env.device, &hash(b"COPY"), None)
-                .expect("copy name");
-            let copy_text = copy_path.as_str().to_string();
-            std::fs::write(env.abs(copy_path.as_str()), b"COPY").expect("copy file");
-            let copy_row = env.file(
-                copy_path.as_str(),
-                Kind::File,
-                Fields {
-                    size: 4,
-                    mtime_ns: 999,
-                    executable: false,
-                    hash: Some(hash(b"COPY")),
-                    deleted: false,
-                },
-                env.local_version(1),
-                env.device,
-            );
-            env.put_row(copy_row, None, false).await;
-            env.actor
-                .handle_command(ApiCommand::ResolveConflict {
-                    copy_path,
-                    action: ResolveAction::KeepTheirs,
-                })
-                .await;
-            assert_eq!(env.disk_bytes(&p1), b"FIRST".to_vec());
-            assert_eq!(env.disk_bytes(&p2), b"SECOND".to_vec());
-            assert!(
-                env.abs(&copy_text).is_file(),
-                "the ambiguous copy must stay on disk"
-            );
-            let stored_copy = env.stored_file(&copy_text).await.expect("copy row");
-            assert!(
-                !stored_copy.deleted,
-                "the ambiguous copy row must not be tombstoned"
-            );
-        }
-        "holdoff defers a remote overwrite" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let _ = env
-                .seed_file("doc.txt", b"A", env.peer_version(1), env.peer, 1_000, false)
-                .await;
-            std::fs::write(env.abs("doc.txt"), b"LOCAL-EDIT").expect("unindexed edit");
-            super::sys::set_mtime(env.abs("doc.txt").as_path(), 2_000_000_000).expect("mtime");
-            env.actor
-                .options
-                .holdoff
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            let remote = env.file(
-                "doc.txt",
-                Kind::File,
-                Fields {
-                    size: 5,
-                    mtime_ns: 1_000,
-                    executable: false,
-                    hash: Some(hash(b"CCCCC")),
-                    deleted: false,
-                },
-                env.peer_version(2),
-                env.peer,
-            );
-            env.apply_batch(vec![remote.clone()]).await;
-            assert_eq!(
-                env.disk_bytes("doc.txt"),
-                b"LOCAL-EDIT".to_vec(),
-                "the disk must be untouched during the holdoff"
-            );
-            assert_eq!(
-                env.need_state("doc.txt").as_deref(),
-                Some(needs::STATE_FAILED),
-                "the row must come back as a failed need"
-            );
-            env.actor
-                .options
-                .holdoff
-                .store(false, std::sync::atomic::Ordering::SeqCst);
-            env.apply_batch(vec![remote]).await;
-            let stored = env.stored_file("doc.txt").await.expect("row");
-            assert_eq!(
-                stored.hash,
-                Some(hash(b"LOCAL-EDIT")),
-                "after the holdoff the local edit must be authored first"
-            );
-            assert!(stored.version.get(env.local_replica).is_some());
-            assert_eq!(env.disk_bytes("doc.txt"), b"LOCAL-EDIT".to_vec());
-        }
-        "exec-bit-only change applies in place" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let _ = env
-                .seed_file(
-                    "run.sh",
-                    b"#!/bin/sh\n",
-                    env.peer_version(1),
-                    env.peer,
-                    1_000,
-                    false,
-                )
-                .await;
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(env.abs("run.sh"), std::fs::Permissions::from_mode(0o644))
-                    .expect("mode");
-            }
-            let remote = env.file(
-                "run.sh",
-                Kind::File,
-                Fields {
-                    size: 10,
-                    mtime_ns: 1_000,
-                    executable: true,
-                    hash: Some(hash(b"#!/bin/sh\n")),
-                    deleted: false,
-                },
-                env.peer_version(2),
-                env.peer,
-            );
-            env.apply_batch(vec![remote]).await;
-            let stored = env.stored_file("run.sh").await.expect("row");
-            assert!(stored.executable, "the row must carry the exec bit");
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = std::fs::metadata(env.abs("run.sh"))
-                    .expect("stat")
-                    .permissions()
-                    .mode();
-                assert_ne!(mode & 0o111, 0, "the mode must change in place");
-            }
-            assert!(
-                env.need_state("run.sh").is_none(),
-                "no pull for an exec-only change"
-            );
-            assert_eq!(env.disk_bytes("run.sh"), b"#!/bin/sh\n".to_vec());
-        }
-        "displaced content a need wants is parked" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let _ = env
-                .seed_file(
-                    "victim.bin",
-                    b"WANTED-CONTENT",
-                    env.peer_version(1),
-                    env.peer,
-                    1_000,
-                    false,
-                )
-                .await;
-            let wanted = env.file(
-                "wanted.bin",
-                Kind::File,
-                Fields {
-                    size: 14,
-                    mtime_ns: 1_000,
-                    executable: false,
-                    hash: Some(hash(b"WANTED-CONTENT")),
-                    deleted: false,
-                },
-                env.peer_version(1),
-                env.peer,
-            );
-            env.put_pull_need("wanted.bin", wanted);
-            let tomb = env.file(
-                "victim.bin",
-                Kind::File,
-                Fields {
-                    size: 0,
-                    mtime_ns: 0,
-                    executable: false,
-                    hash: None,
-                    deleted: true,
-                },
-                env.peer_version(2),
-                env.peer,
-            );
-            env.apply_batch(vec![tomb]).await;
-            let parked = env
-                .actor
-                .ctx
-                .parked_dir()
-                .join(commit::hash_hex(&hash(b"WANTED-CONTENT")));
-            assert!(
-                parked.exists(),
-                "content a need wants must be parked under .synche/tmp/parked"
-            );
-            assert_eq!(
-                std::fs::read(&parked).expect("parked bytes"),
-                b"WANTED-CONTENT"
-            );
-            let stored = env.stored_file("victim.bin").await.expect("row");
-            assert!(stored.deleted, "the tombstone must still be written");
-            assert!(!env.abs("victim.bin").exists(), "the disk file is gone");
-        }
-        "changed target commits with an empty sig" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let file = env.file(
-                "doc.txt",
-                Kind::File,
-                Fields {
-                    size: 7,
-                    mtime_ns: 1_000,
-                    executable: false,
-                    hash: Some(hash(b"INCOMING")),
-                    deleted: false,
-                },
-                env.peer_version(2),
-                env.peer,
-            );
-            let staged_stat = crate::folder::sys::StatInfo {
-                dev: 1,
-                ino: 100,
-                size: 7,
-                mtime_ns: 1_000,
-                ctime_ns: 1_000,
-                mode: 0o100_644,
-            };
-            let final_stat = crate::folder::sys::StatInfo {
-                dev: 1,
-                ino: 100,
-                size: 7,
-                mtime_ns: 9_999,
-                ctime_ns: 1_000,
-                mode: 0o100_644,
-            };
-            let outcome = commit::CommitOutcome {
-                staged_stat,
-                final_stat: Some(final_stat),
-                displaced: Displaced::None,
-            };
-            let mut bs = BatchState::new();
-            let base = env.peer_version(2);
-            env.actor
-                .settle_commit(file, &outcome, &base, &mut bs)
-                .await;
-            let epoch = env.actor.ctx.status().epoch;
-            let index_id = env.row().await.index_id;
-            let batch = IndexBatch {
-                folder_id: FOLDER,
-                index_id,
-                files: vec![],
-                last_seq: 0,
-                epoch,
-            };
-            let _ = env
-                .actor
-                .commit_batch(Some((env.peer, &batch)), &mut bs)
-                .await;
-            assert!(
-                env.stored_sig("doc.txt").await.is_none(),
-                "a final stat that differs from the staging stat must leave local_sig empty"
-            );
-        }
-        "touched file with equal content is not re-authored" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let seeded = env
-                .seed_file(
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let _ = env
+                    .seed_file("doc.txt", b"A", env.peer_version(1), env.peer, 1_000, false)
+                    .await;
+                std::fs::write(env.abs("doc.txt"), b"BBBB").expect("stale disk edit");
+                super::sys::set_mtime(env.abs("doc.txt").as_path(), 2_000_000_000).expect("mtime");
+                let remote = env.file(
                     "doc.txt",
-                    b"SAME",
-                    env.peer_version(1),
-                    env.peer,
-                    1_000,
-                    false,
-                )
-                .await;
-            super::sys::set_mtime(env.abs("doc.txt").as_path(), 5_000_000_000).expect("mtime");
-            env.settle().await;
-            let stored = env.stored_file("doc.txt").await.expect("row");
-            assert_eq!(stored.version, seeded.version, "a touch must not author");
-            assert_eq!(stored.hash, seeded.hash);
-            let sig = env.stored_sig("doc.txt").await.expect("sig");
-            assert_eq!(
-                sig.mtime_ns, 5_000_000_000,
-                "the signature must be refreshed"
-            );
-        }
-        "dominated remote row creates no need" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let _ = env
-                .seed_file(
-                    "doc.txt",
-                    b"NEWER",
+                    Kind::File,
+                    Fields {
+                        size: 5,
+                        mtime_ns: 1_000,
+                        executable: false,
+                        hash: Some(hash(b"CCCCC")),
+                        deleted: false,
+                    },
                     env.peer_version(2),
                     env.peer,
-                    2_000,
-                    false,
-                )
-                .await;
-            let stale = env.file(
-                "doc.txt",
-                Kind::File,
-                Fields {
-                    size: 3,
-                    mtime_ns: 1_000,
-                    executable: false,
-                    hash: Some(hash(b"OLD")),
-                    deleted: false,
-                },
-                env.peer_version(1),
-                env.peer,
-            );
-            env.apply_batch(vec![stale]).await;
-            assert_eq!(env.need_state("doc.txt"), None);
-            assert_eq!(env.disk_bytes("doc.txt"), b"NEWER".to_vec());
-            let stored = env.stored_file("doc.txt").await.expect("row");
-            assert_eq!(stored.hash, Some(hash(b"NEWER")));
+                );
+                env.apply_batch(vec![remote]).await;
+                assert_eq!(
+                    env.disk_bytes("doc.txt"),
+                    b"BBBB".to_vec(),
+                    "the unindexed local content must not be silently overwritten"
+                );
+                let stored = env.stored_file("doc.txt").await.expect("row");
+                assert!(
+                    stored.version.get(env.local_replica).is_some(),
+                    "the local change must be authored on our axis: {:?}",
+                    stored.version
+                );
+                assert_eq!(stored.hash, Some(hash(b"BBBB")));
+            })
+            .await
         }
-        "serving requires a matching signature" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let _ = env
-                .seed_file(
-                    "doc.txt",
-                    b"SERVED",
+        "write under a symlinked ancestor is refused" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                tokio::fs::create_dir_all(env.abs("real"))
+                    .await
+                    .expect("real");
+                std::os::unix::fs::symlink("real", env.abs("link")).expect("symlink");
+                let remote = env.file(
+                    "link/sub",
+                    Kind::Dir,
+                    Fields {
+                        size: 0,
+                        mtime_ns: 0,
+                        executable: false,
+                        hash: None,
+                        deleted: false,
+                    },
                     env.peer_version(1),
                     env.peer,
-                    1_000,
-                    false,
+                );
+                env.apply_batch(vec![remote]).await;
+                assert_eq!(
+                    env.need_state("link/sub").as_deref(),
+                    Some(needs::STATE_FAILED),
+                    "the write must be refused as a failed need"
+                );
+                let link_target = std::fs::read_link(env.abs("link")).expect("link intact");
+                assert_eq!(link_target.to_string_lossy(), "real");
+                assert!(
+                    !env.abs("real/sub").exists(),
+                    "nothing may be created through the symlink"
+                );
+            })
+            .await
+        }
+        "directory tombstone keeps live children" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let _ = env
+                    .seed_dir_row("proj", env.peer_version(1), env.peer)
+                    .await;
+                let _ = env
+                    .seed_file(
+                        "proj/a.txt",
+                        b"keep",
+                        env.peer_version(1),
+                        env.peer,
+                        1_000,
+                        false,
+                    )
+                    .await;
+                let tomb = env.file(
+                    "proj",
+                    Kind::Dir,
+                    Fields {
+                        size: 0,
+                        mtime_ns: 0,
+                        executable: false,
+                        hash: None,
+                        deleted: true,
+                    },
+                    env.peer_version(2),
+                    env.peer,
+                );
+                env.apply_batch(vec![tomb]).await;
+                assert!(env.abs("proj").is_dir(), "the directory must stay on disk");
+                assert_eq!(env.disk_bytes("proj/a.txt"), b"keep".to_vec());
+                let stored = env.stored_file("proj").await.expect("row");
+                assert!(
+                    !stored.deleted,
+                    "the directory must be re-authored, not tombstoned"
+                );
+                assert!(stored.version.get(env.local_replica).is_some());
+                assert!(
+                    env.abs("proj/a.txt").is_file(),
+                    "the live child must survive"
+                );
+            })
+            .await
+        }
+        "directory tombstone over ignored children" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec!["cache/*".to_string()]).await;
+                let _ = env
+                    .seed_dir_row("proj", env.peer_version(1), env.peer)
+                    .await;
+                let child = env
+                    .seed_file(
+                        "proj/cache.tmp",
+                        b"junk",
+                        env.peer_version(1),
+                        env.peer,
+                        1_000,
+                        false,
+                    )
+                    .await;
+                env.put_row(child.clone(), None, true).await;
+                let tomb = env.file(
+                    "proj",
+                    Kind::Dir,
+                    Fields {
+                        size: 0,
+                        mtime_ns: 0,
+                        executable: false,
+                        hash: None,
+                        deleted: true,
+                    },
+                    env.peer_version(2),
+                    env.peer,
+                );
+                env.apply_batch(vec![tomb]).await;
+                assert!(
+                    env.abs("proj").is_dir(),
+                    "the directory must stay: it still holds ignored files"
+                );
+                assert_eq!(env.disk_bytes("proj/cache.tmp"), b"junk".to_vec());
+                let stored = env.stored_file("proj").await.expect("row");
+                assert!(
+                    stored.deleted,
+                    "with only ignored children the row tombstones"
+                );
+                assert!(
+                    env.abs("proj/cache.tmp").is_file(),
+                    "the ignored child file must be untouched"
+                );
+            })
+            .await
+        }
+        "remote file over a directory fails" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec!["collide/child.txt".to_string()]).await;
+                let _ = env
+                    .seed_dir_row("collide", env.peer_version(1), env.peer)
+                    .await;
+                let child = env
+                    .seed_file(
+                        "collide/child.txt",
+                        b"junk",
+                        env.peer_version(1),
+                        env.peer,
+                        1_000,
+                        false,
+                    )
+                    .await;
+                env.put_row(child.clone(), None, true).await;
+                let remote = env.file(
+                    "collide",
+                    Kind::File,
+                    Fields {
+                        size: 5,
+                        mtime_ns: 1_000,
+                        executable: false,
+                        hash: Some(hash(b"CCCCC")),
+                        deleted: false,
+                    },
+                    env.peer_version(2),
+                    env.peer,
+                );
+                env.apply_batch(vec![remote]).await;
+                let tmp = env.actor.ctx.tmp_dir();
+                std::fs::create_dir_all(&tmp).expect("tmp");
+                let staged = tmp.join("staged-collide");
+                std::fs::write(&staged, b"CCCCC").expect("stage");
+                env.actor
+                    .handle_pull_done(RelativePath::try_new("collide").expect("path"), staged)
+                    .await;
+                assert!(
+                    env.abs("collide").is_dir(),
+                    "the directory must stay on disk"
+                );
+                assert_eq!(env.disk_bytes("collide/child.txt"), b"junk".to_vec());
+                let key = RelativePath::try_new("collide").expect("path");
+                let need = env.actor.needs.get(&key).expect("need kept for retry");
+                assert_eq!(need.row.state, needs::STATE_FAILED);
+                assert_eq!(
+                    need.row.last_error.as_deref(),
+                    Some("blocked by ignored content")
+                );
+                assert!(env.actor.item_errors.contains_key(&key));
+                std::fs::remove_dir_all(env.abs("collide")).expect("user removes the directory");
+                env.actor
+                    .retry_failed(Some(&std::collections::HashSet::from([key.clone()])), true)
+                    .await;
+                assert_eq!(
+                    env.need_state("collide").as_deref(),
+                    Some(needs::STATE_PULL),
+                    "the row applies once the directory is gone"
+                );
+            })
+            .await
+        }
+        "tmp sweep keeps matching parts" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let target = env.file(
+                    "kept.txt",
+                    Kind::File,
+                    Fields {
+                        size: 4,
+                        mtime_ns: 1_000,
+                        executable: false,
+                        hash: Some(hash(b"KEEP")),
+                        deleted: false,
+                    },
+                    env.peer_version(1),
+                    env.peer,
+                );
+                env.put_pull_need("kept.txt", target);
+                let tmp = env.actor.ctx.tmp_dir();
+                let parked = env.actor.ctx.parked_dir();
+                std::fs::create_dir_all(&tmp).expect("tmp");
+                let keep_part = commit::part_path(
+                    &tmp,
+                    &RelativePath::try_new("kept.txt").expect("path"),
+                    &hash(b"KEEP"),
+                );
+                std::fs::write(&keep_part, b"KEEP").expect("matching part");
+                let junk = commit::part_path(
+                    &tmp,
+                    &RelativePath::try_new("gone.txt").expect("path"),
+                    &hash(b"GONE"),
+                );
+                std::fs::write(&junk, b"GONE").expect("stale part");
+                commit::sweep_tmp(&tmp, &parked, &env.actor.needs).expect("sweep");
+                assert!(keep_part.exists(), "a part a need wants must survive");
+                assert!(!junk.exists(), "unmatched tmp files must be swept");
+            })
+            .await
+        }
+        "exchange keeps a changed displaced file" => {
+            Box::pin(async move {
+                let env = new_env("t6", true, vec![]).await;
+                let target = env.abs("doc.txt");
+                std::fs::write(&target, b"old-content").expect("old");
+                let old_sig = super::sys::lstat(&target).expect("stat").sig();
+                std::fs::write(&target, b"newer-and-longer-content").expect("changed");
+                let tmp = env.actor.ctx.tmp_dir();
+                std::fs::create_dir_all(&tmp).expect("tmp");
+                let staged = tmp.join("staged-exchange");
+                std::fs::write(&staged, b"incoming").expect("stage");
+                let outcome = commit::commit_file(
+                    &env.root,
+                    &RelativePath::try_new("doc.txt").expect("path"),
+                    &staged,
+                    Some(old_sig),
+                    None,
+                    &|_| false,
                 )
-                .await;
-            let wanted = hash(b"SERVED");
-            let candidates = env
-                .store
-                .live_files_with_hash(FOLDER, &wanted, 16)
+                .expect("commit");
+                assert!(
+                    matches!(outcome.displaced, Displaced::Changed(..)),
+                    "the displaced file changed after the check and must be kept as a copy"
+                );
+                assert_eq!(env.disk_bytes("doc.txt"), b"incoming".to_vec());
+                let kept = commit::displaced_path(&staged);
+                assert!(
+                    !staged.exists() && kept.exists(),
+                    "the displaced content must survive under the non-swept name"
+                );
+                assert_eq!(
+                    std::fs::read(&kept).expect("displaced"),
+                    b"newer-and-longer-content"
+                );
+            })
+            .await
+        }
+        "copy name collision gets the next suffix" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let _ = env
+                    .seed_file(
+                        "report.txt",
+                        b"ORIGINAL",
+                        env.peer_version(1),
+                        env.peer,
+                        1_000,
+                        false,
+                    )
+                    .await;
+                let loser_info = env.file(
+                    "report.txt",
+                    Kind::File,
+                    Fields {
+                        size: 8,
+                        mtime_ns: 1_000,
+                        executable: false,
+                        hash: Some(hash(b"ORIGINAL")),
+                        deleted: false,
+                    },
+                    env.local_version(1),
+                    env.device,
+                );
+                let taken = RelativePath::try_new("report.txt")
+                    .expect("path")
+                    .conflict_file_name(1_000, &env.device, &hash(b"ORIGINAL"), None)
+                    .expect("copy name");
+                std::fs::write(env.abs(taken.as_str()), b"USER-FILE").expect("user file");
+                let copy_path = commit::materialize_copy(
+                    env.root.clone(),
+                    loser_info,
+                    Some(env.abs("report.txt")),
+                )
                 .await
-                .expect("candidates");
-            let root = env.root.clone();
-            assert!(serve::open_servable(&root, &wanted, &candidates).is_some());
-            std::fs::write(env.abs("doc.txt"), b"SERVED-AND-MORE").expect("rewrite");
-            assert!(
-                serve::open_servable(&root, &wanted, &candidates).is_none(),
-                "a file that no longer matches its signature must not be served"
-            );
-            std::fs::remove_file(env.abs("doc.txt")).expect("remove");
-            std::fs::write(env.abs("elsewhere.txt"), b"SERVED").expect("other");
-            std::os::unix::fs::symlink(env.abs("elsewhere.txt"), env.abs("doc.txt"))
-                .expect("symlink");
-            assert!(
-                serve::open_servable(&root, &wanted, &candidates).is_none(),
-                "a symlink must not be followed"
-            );
-            std::fs::create_dir_all(env.abs("real")).expect("real dir");
-            std::fs::write(env.abs("real/x.txt"), b"VIA-LINK").expect("real file");
-            std::os::unix::fs::symlink(env.abs("real"), env.abs("link")).expect("dir symlink");
-            let real_sig = super::sys::lstat(&env.abs("real/x.txt"))
-                .expect("stat")
-                .sig();
-            let through_link = vec![(
-                RelativePath::try_new("link/x.txt").expect("path"),
-                Some(real_sig),
-                8,
-            )];
-            assert!(
-                serve::open_servable(&root, &hash(b"VIA-LINK"), &through_link).is_none(),
-                "a symlinked ancestor must not be traversed"
-            );
-            let parked = env.actor.ctx.parked_dir();
-            std::fs::create_dir_all(&parked).expect("parked dir");
-            std::fs::write(parked.join(commit::hash_hex(&wanted)), b"SERVED").expect("park");
-            assert!(
-                serve::open_servable(&root, &wanted, &candidates).is_some(),
-                "a parked file with the hash must be served"
-            );
+                .expect("copy")
+                .expect("copy path");
+                assert_ne!(copy_path, taken, "the taken name must not be reused");
+                assert!(
+                    copy_path.as_str().ends_with("_2.txt"),
+                    "the next suffix must be used: {copy_path}"
+                );
+                assert_eq!(
+                    env.disk_bytes(taken.as_str()),
+                    b"USER-FILE".to_vec(),
+                    "the unrelated user file must be untouched"
+                );
+                assert_eq!(
+                    env.disk_bytes(copy_path.as_str()),
+                    b"ORIGINAL".to_vec(),
+                    "the loser content must land at the copy name"
+                );
+            })
+            .await
         }
-        "exchange keeps a same-size rewrite" => {
-            let env = new_env("t6", true, vec![]).await;
-            let target = env.abs("doc.txt");
-            std::fs::write(&target, b"old-content").expect("old");
-            super::sys::set_mtime(&target, 1_000_000_000).expect("mtime");
-            let old_sig = super::sys::lstat(&target).expect("stat").sig();
-            std::fs::write(&target, b"NEW-CONTENT").expect("same size rewrite");
-            super::sys::set_mtime(&target, 2_000_000_000).expect("mtime");
-            let tmp = env.actor.ctx.tmp_dir();
-            std::fs::create_dir_all(&tmp).expect("tmp");
-            let staged = tmp.join("staged-exchange");
-            std::fs::write(&staged, b"incoming").expect("stage");
-            let outcome = commit::commit_file(
-                &env.root,
-                &RelativePath::try_new("doc.txt").expect("path"),
-                &staged,
-                Some(old_sig),
-                None,
-                &|_| false,
-            )
-            .expect("commit");
-            assert!(
-                matches!(outcome.displaced, Displaced::Changed(..)),
-                "an in-place rewrite of the same size must be detected"
-            );
+        "equal row held while a truncated copy is pulled" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let long_path = format!("dir/{}.txt", "a".repeat(236));
+                let origin = RelativePath::try_new(&long_path).expect("path");
+                let trunc = origin.conflict_trunc().expect("trunc");
+                assert_ne!(trunc, origin, "the origin name must truncate");
+                let _ = env
+                    .seed_file(
+                        &long_path,
+                        b"MERGED-CONTENT",
+                        env.peer_version(1),
+                        env.peer,
+                        1_000,
+                        false,
+                    )
+                    .await;
+                let copy_path = trunc
+                    .conflict_file_name(999, &env.peer, &hash(b"LOSER"), None)
+                    .expect("copy name");
+                let copy_target = env.file(
+                    copy_path.as_str(),
+                    Kind::File,
+                    Fields {
+                        size: 5,
+                        mtime_ns: 999,
+                        executable: false,
+                        hash: Some(hash(b"LOSER")),
+                        deleted: false,
+                    },
+                    env.peer_version(1),
+                    env.peer,
+                );
+                env.put_pull_need(copy_path.as_str(), copy_target);
+                let equal_row = env.file(
+                    &long_path,
+                    Kind::File,
+                    Fields {
+                        size: 14,
+                        mtime_ns: 1_000,
+                        executable: false,
+                        hash: Some(hash(b"MERGED-CONTENT")),
+                        deleted: false,
+                    },
+                    env.peer_version(1),
+                    env.peer,
+                );
+                env.apply_batch(vec![equal_row]).await;
+                assert_eq!(
+                    env.need_state(&long_path).as_deref(),
+                    Some(needs::STATE_BLOCKED),
+                    "the equal row must be held as blocked until the copy is indexed"
+                );
+                let stored = env.stored_file(&long_path).await.expect("row");
+                assert_eq!(
+                    stored.hash,
+                    Some(hash(b"MERGED-CONTENT")),
+                    "the origin row itself is unchanged by the hold"
+                );
+            })
+            .await
         }
-        "overwrite parks displaced content a need wants" => {
-            let env = new_env("t6", true, vec![]).await;
-            let target = env.abs("doc.txt");
-            std::fs::write(&target, b"WANTED").expect("old");
-            let sig = super::sys::lstat(&target).expect("stat").sig();
-            let wanted = hash(b"WANTED");
-            let tmp = env.actor.ctx.tmp_dir();
-            std::fs::create_dir_all(&tmp).expect("tmp");
-            let staged = tmp.join("staged-exchange");
-            std::fs::write(&staged, b"incoming").expect("stage");
-            let outcome = commit::commit_file(
-                &env.root,
-                &RelativePath::try_new("doc.txt").expect("path"),
-                &staged,
-                Some(sig),
-                Some(wanted),
-                &|h| *h == wanted,
-            )
-            .expect("commit");
-            assert!(matches!(outcome.displaced, Displaced::Parked(_)));
-            assert_eq!(
-                std::fs::read(env.actor.ctx.parked_dir().join(commit::hash_hex(&wanted)))
-                    .expect("parked"),
-                b"WANTED"
-            );
-            assert_eq!(env.disk_bytes("doc.txt"), b"incoming".to_vec());
+        "keep-theirs refused on ambiguous truncation" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let stem = "a".repeat(232);
+                let p1 = format!("pair/{stem}1.txt");
+                let p2 = format!("pair/{stem}2.txt");
+                assert_eq!(
+                    RelativePath::try_new(&p1)
+                        .expect("path")
+                        .conflict_trunc()
+                        .expect("trunc"),
+                    RelativePath::try_new(&p2)
+                        .expect("path")
+                        .conflict_trunc()
+                        .expect("trunc"),
+                    "the two origins must truncate to the same name"
+                );
+                let _ = env
+                    .seed_file(&p1, b"FIRST", env.peer_version(1), env.peer, 1_000, false)
+                    .await;
+                let _ = env
+                    .seed_file(&p2, b"SECOND", env.peer_version(1), env.peer, 1_000, false)
+                    .await;
+                let trunc = RelativePath::try_new(&p1)
+                    .expect("path")
+                    .conflict_trunc()
+                    .expect("trunc");
+                let copy_path = trunc
+                    .conflict_file_name(999, &env.device, &hash(b"COPY"), None)
+                    .expect("copy name");
+                let copy_text = copy_path.as_str().to_string();
+                std::fs::write(env.abs(copy_path.as_str()), b"COPY").expect("copy file");
+                let copy_row = env.file(
+                    copy_path.as_str(),
+                    Kind::File,
+                    Fields {
+                        size: 4,
+                        mtime_ns: 999,
+                        executable: false,
+                        hash: Some(hash(b"COPY")),
+                        deleted: false,
+                    },
+                    env.local_version(1),
+                    env.device,
+                );
+                env.put_row(copy_row, None, false).await;
+                env.actor
+                    .handle_command(ApiCommand::ResolveConflict {
+                        copy_path,
+                        action: ResolveAction::KeepTheirs,
+                    })
+                    .await;
+                assert_eq!(env.disk_bytes(&p1), b"FIRST".to_vec());
+                assert_eq!(env.disk_bytes(&p2), b"SECOND".to_vec());
+                assert!(
+                    env.abs(&copy_text).is_file(),
+                    "the ambiguous copy must stay on disk"
+                );
+                let stored_copy = env.stored_file(&copy_text).await.expect("copy row");
+                assert!(
+                    !stored_copy.deleted,
+                    "the ambiguous copy row must not be tombstoned"
+                );
+            })
+            .await
         }
-        "stale epoch batch records no progress" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let epoch = env.actor.ctx.status().epoch;
-            let index_id = env.row().await.index_id;
-            for (batch_epoch, expect_progress) in [(epoch + 1, false), (epoch, true)] {
+        "holdoff defers a remote overwrite" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let _ = env
+                    .seed_file("doc.txt", b"A", env.peer_version(1), env.peer, 1_000, false)
+                    .await;
+                std::fs::write(env.abs("doc.txt"), b"LOCAL-EDIT").expect("unindexed edit");
+                super::sys::set_mtime(env.abs("doc.txt").as_path(), 2_000_000_000).expect("mtime");
+                env.actor
+                    .options
+                    .holdoff
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let remote = env.file(
+                    "doc.txt",
+                    Kind::File,
+                    Fields {
+                        size: 5,
+                        mtime_ns: 1_000,
+                        executable: false,
+                        hash: Some(hash(b"CCCCC")),
+                        deleted: false,
+                    },
+                    env.peer_version(2),
+                    env.peer,
+                );
+                env.apply_batch(vec![remote.clone()]).await;
+                assert_eq!(
+                    env.disk_bytes("doc.txt"),
+                    b"LOCAL-EDIT".to_vec(),
+                    "the disk must be untouched during the holdoff"
+                );
+                assert_eq!(
+                    env.need_state("doc.txt").as_deref(),
+                    Some(needs::STATE_FAILED),
+                    "the row must come back as a failed need"
+                );
+                env.actor
+                    .options
+                    .holdoff
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+                env.apply_batch(vec![remote]).await;
+                let stored = env.stored_file("doc.txt").await.expect("row");
+                assert_eq!(
+                    stored.hash,
+                    Some(hash(b"LOCAL-EDIT")),
+                    "after the holdoff the local edit must be authored first"
+                );
+                assert!(stored.version.get(env.local_replica).is_some());
+                assert_eq!(env.disk_bytes("doc.txt"), b"LOCAL-EDIT".to_vec());
+            })
+            .await
+        }
+        "exec-bit-only change applies in place" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let _ = env
+                    .seed_file(
+                        "run.sh",
+                        b"#!/bin/sh\n",
+                        env.peer_version(1),
+                        env.peer,
+                        1_000,
+                        false,
+                    )
+                    .await;
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(
+                        env.abs("run.sh"),
+                        std::fs::Permissions::from_mode(0o644),
+                    )
+                    .expect("mode");
+                }
+                let remote = env.file(
+                    "run.sh",
+                    Kind::File,
+                    Fields {
+                        size: 10,
+                        mtime_ns: 1_000,
+                        executable: true,
+                        hash: Some(hash(b"#!/bin/sh\n")),
+                        deleted: false,
+                    },
+                    env.peer_version(2),
+                    env.peer,
+                );
+                env.apply_batch(vec![remote]).await;
+                let stored = env.stored_file("run.sh").await.expect("row");
+                assert!(stored.executable, "the row must carry the exec bit");
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mode = std::fs::metadata(env.abs("run.sh"))
+                        .expect("stat")
+                        .permissions()
+                        .mode();
+                    assert_ne!(mode & 0o111, 0, "the mode must change in place");
+                }
+                assert!(
+                    env.need_state("run.sh").is_none(),
+                    "no pull for an exec-only change"
+                );
+                assert_eq!(env.disk_bytes("run.sh"), b"#!/bin/sh\n".to_vec());
+            })
+            .await
+        }
+        "displaced content a need wants is parked" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let _ = env
+                    .seed_file(
+                        "victim.bin",
+                        b"WANTED-CONTENT",
+                        env.peer_version(1),
+                        env.peer,
+                        1_000,
+                        false,
+                    )
+                    .await;
+                let wanted = env.file(
+                    "wanted.bin",
+                    Kind::File,
+                    Fields {
+                        size: 14,
+                        mtime_ns: 1_000,
+                        executable: false,
+                        hash: Some(hash(b"WANTED-CONTENT")),
+                        deleted: false,
+                    },
+                    env.peer_version(1),
+                    env.peer,
+                );
+                env.put_pull_need("wanted.bin", wanted);
+                let tomb = env.file(
+                    "victim.bin",
+                    Kind::File,
+                    Fields {
+                        size: 0,
+                        mtime_ns: 0,
+                        executable: false,
+                        hash: None,
+                        deleted: true,
+                    },
+                    env.peer_version(2),
+                    env.peer,
+                );
+                env.apply_batch(vec![tomb]).await;
+                let parked = env
+                    .actor
+                    .ctx
+                    .parked_dir()
+                    .join(commit::hash_hex(&hash(b"WANTED-CONTENT")));
+                assert!(
+                    parked.exists(),
+                    "content a need wants must be parked under .synche/tmp/parked"
+                );
+                assert_eq!(
+                    std::fs::read(&parked).expect("parked bytes"),
+                    b"WANTED-CONTENT"
+                );
+                let stored = env.stored_file("victim.bin").await.expect("row");
+                assert!(stored.deleted, "the tombstone must still be written");
+                assert!(!env.abs("victim.bin").exists(), "the disk file is gone");
+            })
+            .await
+        }
+        "changed target commits with an empty sig" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let file = env.file(
+                    "doc.txt",
+                    Kind::File,
+                    Fields {
+                        size: 7,
+                        mtime_ns: 1_000,
+                        executable: false,
+                        hash: Some(hash(b"INCOMING")),
+                        deleted: false,
+                    },
+                    env.peer_version(2),
+                    env.peer,
+                );
+                let staged_stat = crate::folder::sys::StatInfo {
+                    dev: 1,
+                    ino: 100,
+                    size: 7,
+                    mtime_ns: 1_000,
+                    ctime_ns: 1_000,
+                    mode: 0o100_644,
+                };
+                let final_stat = crate::folder::sys::StatInfo {
+                    dev: 1,
+                    ino: 100,
+                    size: 7,
+                    mtime_ns: 9_999,
+                    ctime_ns: 1_000,
+                    mode: 0o100_644,
+                };
+                let outcome = commit::CommitOutcome {
+                    staged_stat,
+                    final_stat: Some(final_stat),
+                    displaced: Displaced::None,
+                };
+                let mut bs = BatchState::new();
+                let base = env.peer_version(2);
+                env.actor
+                    .settle_commit(file, &outcome, &base, &mut bs)
+                    .await;
+                let epoch = env.actor.ctx.status().epoch;
+                let index_id = env.row().await.index_id;
                 let batch = IndexBatch {
                     folder_id: FOLDER,
                     index_id,
-                    files: Vec::new(),
-                    last_seq: 5,
-                    epoch: batch_epoch,
+                    files: vec![],
+                    last_seq: 0,
+                    epoch,
                 };
-                env.actor.apply_batch(env.peer, batch).await;
-                let progress = env
-                    .store
-                    .progress_for(FOLDER, &env.peer)
-                    .await
-                    .expect("progress");
-                assert_eq!(
-                    progress.is_some(),
-                    expect_progress,
-                    "progress must follow the session epoch (batch epoch {batch_epoch})"
+                let _ = env
+                    .actor
+                    .commit_batch(Some((env.peer, &batch)), &mut bs)
+                    .await;
+                assert!(
+                    env.stored_sig("doc.txt").await.is_none(),
+                    "a final stat that differs from the staging stat must leave local_sig empty"
                 );
-            }
+            })
+            .await
         }
-        "case collision detection" => {
-            let dirs = TempDir::new().expect("temp dir");
-            let dir = dirs.path().to_path_buf();
-            std::fs::write(dir.join("Doc.TXT"), b"existing").expect("existing");
-            assert!(
-                commit::case_collides(&dir, "doc.txt"),
-                "a case-variant name must be reported as a collision"
-            );
-            assert!(
-                !commit::case_collides(&dir, "Doc.TXT"),
-                "the exact name is not a collision"
-            );
-            assert!(
-                !commit::case_collides(&dir, "unrelated.txt"),
-                "unrelated names are not collisions"
-            );
-            let env = new_env("t6", true, vec![]).await;
-            std::fs::write(env.abs("OTHER.TXT"), b"other").expect("other case");
-            let staged_dir = env.actor.ctx.tmp_dir();
-            std::fs::create_dir_all(&staged_dir).expect("tmp");
-            let staged_file = staged_dir.join("staged-case");
-            std::fs::write(&staged_file, b"incoming").expect("stage");
-            let outcome = commit::commit_file(
-                &env.root,
-                &RelativePath::try_new("other.txt").expect("path"),
-                &staged_file,
-                None,
-                None,
-                &|_| false,
-            );
-            assert!(
-                outcome.is_ok(),
-                "on a case-sensitive filesystem no false collision may fire"
-            );
-            assert_eq!(env.disk_bytes("other.txt"), b"incoming".to_vec());
-            assert_eq!(env.disk_bytes("OTHER.TXT"), b"other".to_vec());
-        }
-        "late pull keeps an unscanned local edit" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let _ = env
-                .seed_file("doc.txt", b"A", env.peer_version(1), env.peer, 1_000, false)
-                .await;
-            let remote = env.file(
-                "doc.txt",
-                Kind::File,
-                fld(1, Some(hash(b"B")), false),
-                env.peer_version(2),
-                env.peer,
-            );
-            env.apply_batch(vec![remote]).await;
-            assert_eq!(
-                env.need_state("doc.txt").as_deref(),
-                Some(needs::STATE_PULL)
-            );
-            std::fs::write(env.abs("doc.txt"), b"LOCAL-EDIT").expect("local edit");
-            let tmp = env.actor.ctx.tmp_dir();
-            std::fs::create_dir_all(&tmp).expect("tmp");
-            let staged = tmp.join("pulled.part");
-            std::fs::write(&staged, b"B").expect("stage");
-            env.actor
-                .handle_pull_done(RelativePath::try_new("doc.txt").expect("path"), staged)
-                .await;
-            assert!(
-                survives(&env, b"LOCAL-EDIT"),
-                "the unscanned local edit must survive on disk or as a copy"
-            );
-            let stored = env.stored_file("doc.txt").await.expect("row");
-            assert!(
-                stored.version.get(env.local_replica).is_some(),
-                "the local edit must be authored: {:?}",
-                stored.version
-            );
-        }
-        "stale pull target is re-compared before commit" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let _ = env
-                .seed_file("doc.txt", b"A", env.peer_version(1), env.peer, 1_000, false)
-                .await;
-            std::fs::write(env.abs("doc.txt"), b"LOCAL-EDIT").expect("local edit");
-            env.settle().await;
-            let remote = env.file(
-                "doc.txt",
-                Kind::File,
-                fld(1, Some(hash(b"B")), false),
-                env.peer_version(2),
-                env.peer,
-            );
-            env.put_pull_need("doc.txt", remote);
-            let tmp = env.actor.ctx.tmp_dir();
-            std::fs::create_dir_all(&tmp).expect("tmp");
-            let staged = tmp.join("pulled.part");
-            std::fs::write(&staged, b"B").expect("stage");
-            env.actor
-                .handle_pull_done(RelativePath::try_new("doc.txt").expect("path"), staged)
-                .await;
-            assert!(
-                survives(&env, b"LOCAL-EDIT"),
-                "a pull whose target no longer dominates must not discard the local edit"
-            );
-            let stored = env.stored_file("doc.txt").await.expect("row");
-            assert!(
-                stored.version.get(env.local_replica).is_some(),
-                "the version must not regress: {:?}",
-                stored.version
-            );
-        }
-        "same-size rewrite with a restored mtime is kept by a pull" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let _ = env
-                .seed_file("doc.txt", b"A", env.peer_version(1), env.peer, 1_000, false)
-                .await;
-            let remote = env.file(
-                "doc.txt",
-                Kind::File,
-                fld(1, Some(hash(b"B")), false),
-                env.peer_version(2),
-                env.peer,
-            );
-            env.apply_batch(vec![remote]).await;
-            std::fs::write(env.abs("doc.txt"), b"L").expect("same-size rewrite");
-            super::sys::set_mtime(env.abs("doc.txt").as_path(), 1_000).expect("restore mtime");
-            let tmp = env.actor.ctx.tmp_dir();
-            std::fs::create_dir_all(&tmp).expect("tmp");
-            let staged = tmp.join("pulled.part");
-            std::fs::write(&staged, b"B").expect("stage");
-            env.actor
-                .handle_pull_done(RelativePath::try_new("doc.txt").expect("path"), staged)
-                .await;
-            assert!(
-                survives(&env, b"L"),
-                "a same-size rewrite with a restored mtime must not be overwritten"
-            );
-        }
-        "tombstone through a symlinked ancestor fails" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let outside = env.root.parent().expect("parent").join("outside");
-            std::fs::create_dir_all(&outside).expect("outside");
-            std::fs::write(outside.join("secret.txt"), b"SECRET").expect("secret");
-            std::os::unix::fs::symlink(&outside, env.abs("link")).expect("symlink");
-            let tombstone = env.file(
-                "link/secret.txt",
-                Kind::File,
-                fld(0, None, true),
-                env.peer_version(1),
-                env.peer,
-            );
-            env.apply_batch(vec![tombstone]).await;
-            assert!(
-                outside.join("secret.txt").exists(),
-                "a file outside the folder must not be deleted"
-            );
-            assert_eq!(
-                env.need_state("link/secret.txt").as_deref(),
-                Some(needs::STATE_FAILED)
-            );
-        }
-        "paused folder drops a finished pull" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let _ = env
-                .seed_file("doc.txt", b"A", env.peer_version(1), env.peer, 1_000, false)
-                .await;
-            let remote = env.file(
-                "doc.txt",
-                Kind::File,
-                fld(1, Some(hash(b"B")), false),
-                env.peer_version(2),
-                env.peer,
-            );
-            env.apply_batch(vec![remote]).await;
-            let staged = env.root.parent().expect("parent").join("staged.part");
-            std::fs::write(&staged, b"B").expect("stage");
-            env.actor.pause("root missing").await;
-            env.actor
-                .handle_pull_done(RelativePath::try_new("doc.txt").expect("path"), staged)
-                .await;
-            assert_eq!(env.disk_bytes("doc.txt"), b"A".to_vec());
-            let stored = env.stored_file("doc.txt").await.expect("row");
-            assert_eq!(stored.hash, Some(hash(b"A")));
-            assert_eq!(
-                env.need_state("doc.txt").as_deref(),
-                Some(needs::STATE_PULL),
-                "the need must stay armed for the resume"
-            );
-        }
-        "paused folder refuses conflict resolution" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let origin = RelativePath::try_new("doc.txt").expect("path");
-            let copy = origin
-                .conflict_file_name(999, &env.device, &hash(b"COPY"), None)
-                .expect("copy name");
-            let _ = env
-                .seed_file(
-                    "doc.txt",
-                    b"ORIG",
-                    env.peer_version(1),
-                    env.peer,
-                    1_000,
-                    false,
-                )
-                .await;
-            let _ = env
-                .seed_file(
-                    copy.as_str(),
-                    b"COPY",
-                    env.local_version(1),
-                    env.device,
-                    999,
-                    false,
-                )
-                .await;
-            env.actor.pause("unmounted").await;
-            env.actor
-                .handle_command(ApiCommand::ResolveConflict {
-                    copy_path: copy.clone(),
-                    action: ResolveAction::KeepMine,
-                })
-                .await;
-            assert!(env.abs(copy.as_str()).is_file());
-            assert!(!env.stored_file(copy.as_str()).await.expect("row").deleted);
-        }
-        "keep-theirs refuses when the origin changed on disk" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let origin = RelativePath::try_new("doc.txt").expect("path");
-            let copy = origin
-                .conflict_file_name(999, &env.device, &hash(b"COPY"), None)
-                .expect("copy name");
-            let _ = env
-                .seed_file(
-                    "doc.txt",
-                    b"ORIG",
-                    env.peer_version(1),
-                    env.peer,
-                    1_000,
-                    false,
-                )
-                .await;
-            let _ = env
-                .seed_file(
-                    copy.as_str(),
-                    b"COPY",
-                    env.local_version(1),
-                    env.device,
-                    999,
-                    false,
-                )
-                .await;
-            std::fs::write(env.abs("doc.txt"), b"EDITED-SINCE").expect("edit origin");
-            env.actor
-                .handle_command(ApiCommand::ResolveConflict {
-                    copy_path: copy.clone(),
-                    action: ResolveAction::KeepTheirs,
-                })
-                .await;
-            assert_eq!(
-                env.disk_bytes("doc.txt"),
-                b"EDITED-SINCE".to_vec(),
-                "an origin edited since the last scan must not be overwritten"
-            );
-            assert!(env.abs(copy.as_str()).is_file());
-        }
-        "outbound pages a large index without stalling" => {
-            use crate::net::session::FolderExchange;
-            let mut env = new_env("t6", true, vec![]).await;
-            let mut writes = Vec::new();
-            for i in 0..5_001u64 {
-                writes.push(FileWrite {
-                    file: env.file(
-                        &format!("f{i}"),
-                        Kind::File,
-                        fld(1, Some(hash(b"x")), false),
+        "touched file with equal content is not re-authored" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let seeded = env
+                    .seed_file(
+                        "doc.txt",
+                        b"SAME",
                         env.peer_version(1),
                         env.peer,
-                    ),
-                    local_sig: None,
-                    ignored: Some(false),
-                });
-            }
-            let seqs = env.actor.alloc_seqs(writes.len());
-            let mut tx = env.store.begin_folder_tx(FOLDER).await.expect("tx");
-            tx.put_files(&writes, &seqs, 0).await.expect("put");
-            tx.commit().await.expect("commit");
-            let registry = FolderRegistry::new();
-            registry.register(env.actor.ctx.clone());
-            let exchange = serve::LocalFolderExchange {
-                registry,
-                store: env.store.clone(),
-                trust: env.actor.trust.clone(),
-            };
-            let entry = crate::net::messages::FolderState {
-                folder_id: FOLDER,
-                shared: true,
-                name_hint: "t6".into(),
-                index_id: 0,
-                max_seq: 0,
-                progress: None,
-                vouches: vec![],
-                epoch: 0,
-                restart: false,
-                paused: false,
-            };
-            let mut rx = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                exchange.outbound(&env.peer, &entry, false),
-            )
+                        1_000,
+                        false,
+                    )
+                    .await;
+                super::sys::set_mtime(env.abs("doc.txt").as_path(), 5_000_000_000).expect("mtime");
+                env.settle().await;
+                let stored = env.stored_file("doc.txt").await.expect("row");
+                assert_eq!(stored.version, seeded.version, "a touch must not author");
+                assert_eq!(stored.hash, seeded.hash);
+                let sig = env.stored_sig("doc.txt").await.expect("sig");
+                assert_eq!(
+                    sig.mtime_ns, 5_000_000_000,
+                    "the signature must be refreshed"
+                );
+            })
             .await
-            .expect("outbound must return its receiver at once");
-            let mut total = 0usize;
-            let drained = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                while let Some(batch) = rx.recv().await {
-                    total += batch.files.len();
+        }
+        "dominated remote row creates no need" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let _ = env
+                    .seed_file(
+                        "doc.txt",
+                        b"NEWER",
+                        env.peer_version(2),
+                        env.peer,
+                        2_000,
+                        false,
+                    )
+                    .await;
+                let stale = env.file(
+                    "doc.txt",
+                    Kind::File,
+                    Fields {
+                        size: 3,
+                        mtime_ns: 1_000,
+                        executable: false,
+                        hash: Some(hash(b"OLD")),
+                        deleted: false,
+                    },
+                    env.peer_version(1),
+                    env.peer,
+                );
+                env.apply_batch(vec![stale]).await;
+                assert_eq!(env.need_state("doc.txt"), None);
+                assert_eq!(env.disk_bytes("doc.txt"), b"NEWER".to_vec());
+                let stored = env.stored_file("doc.txt").await.expect("row");
+                assert_eq!(stored.hash, Some(hash(b"NEWER")));
+            })
+            .await
+        }
+        "serving requires a matching signature" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let _ = env
+                    .seed_file(
+                        "doc.txt",
+                        b"SERVED",
+                        env.peer_version(1),
+                        env.peer,
+                        1_000,
+                        false,
+                    )
+                    .await;
+                let wanted = hash(b"SERVED");
+                let candidates = env
+                    .store
+                    .live_files_with_hash(FOLDER, &wanted, 16)
+                    .await
+                    .expect("candidates");
+                let root = env.root.clone();
+                assert!(serve::open_servable(&root, &wanted, &candidates).is_some());
+                std::fs::write(env.abs("doc.txt"), b"SERVED-AND-MORE").expect("rewrite");
+                assert!(
+                    serve::open_servable(&root, &wanted, &candidates).is_none(),
+                    "a file that no longer matches its signature must not be served"
+                );
+                std::fs::remove_file(env.abs("doc.txt")).expect("remove");
+                std::fs::write(env.abs("elsewhere.txt"), b"SERVED").expect("other");
+                std::os::unix::fs::symlink(env.abs("elsewhere.txt"), env.abs("doc.txt"))
+                    .expect("symlink");
+                assert!(
+                    serve::open_servable(&root, &wanted, &candidates).is_none(),
+                    "a symlink must not be followed"
+                );
+                std::fs::create_dir_all(env.abs("real")).expect("real dir");
+                std::fs::write(env.abs("real/x.txt"), b"VIA-LINK").expect("real file");
+                std::os::unix::fs::symlink(env.abs("real"), env.abs("link")).expect("dir symlink");
+                let real_sig = super::sys::lstat(&env.abs("real/x.txt"))
+                    .expect("stat")
+                    .sig();
+                let through_link = vec![(
+                    RelativePath::try_new("link/x.txt").expect("path"),
+                    Some(real_sig),
+                    8,
+                )];
+                assert!(
+                    serve::open_servable(&root, &hash(b"VIA-LINK"), &through_link).is_none(),
+                    "a symlinked ancestor must not be traversed"
+                );
+                let parked = env.actor.ctx.parked_dir();
+                std::fs::create_dir_all(&parked).expect("parked dir");
+                std::fs::write(parked.join(commit::hash_hex(&wanted)), b"SERVED").expect("park");
+                assert!(
+                    serve::open_servable(&root, &wanted, &candidates).is_some(),
+                    "a parked file with the hash must be served"
+                );
+            })
+            .await
+        }
+        "exchange keeps a same-size rewrite" => {
+            Box::pin(async move {
+                let env = new_env("t6", true, vec![]).await;
+                let target = env.abs("doc.txt");
+                std::fs::write(&target, b"old-content").expect("old");
+                super::sys::set_mtime(&target, 1_000_000_000).expect("mtime");
+                let old_sig = super::sys::lstat(&target).expect("stat").sig();
+                std::fs::write(&target, b"NEW-CONTENT").expect("same size rewrite");
+                super::sys::set_mtime(&target, 2_000_000_000).expect("mtime");
+                let tmp = env.actor.ctx.tmp_dir();
+                std::fs::create_dir_all(&tmp).expect("tmp");
+                let staged = tmp.join("staged-exchange");
+                std::fs::write(&staged, b"incoming").expect("stage");
+                let outcome = commit::commit_file(
+                    &env.root,
+                    &RelativePath::try_new("doc.txt").expect("path"),
+                    &staged,
+                    Some(old_sig),
+                    None,
+                    &|_| false,
+                )
+                .expect("commit");
+                assert!(
+                    matches!(outcome.displaced, Displaced::Changed(..)),
+                    "an in-place rewrite of the same size must be detected"
+                );
+            })
+            .await
+        }
+        "overwrite parks displaced content a need wants" => {
+            Box::pin(async move {
+                let env = new_env("t6", true, vec![]).await;
+                let target = env.abs("doc.txt");
+                std::fs::write(&target, b"WANTED").expect("old");
+                let sig = super::sys::lstat(&target).expect("stat").sig();
+                let wanted = hash(b"WANTED");
+                let tmp = env.actor.ctx.tmp_dir();
+                std::fs::create_dir_all(&tmp).expect("tmp");
+                let staged = tmp.join("staged-exchange");
+                std::fs::write(&staged, b"incoming").expect("stage");
+                let outcome = commit::commit_file(
+                    &env.root,
+                    &RelativePath::try_new("doc.txt").expect("path"),
+                    &staged,
+                    Some(sig),
+                    Some(wanted),
+                    &|h| *h == wanted,
+                )
+                .expect("commit");
+                assert!(matches!(outcome.displaced, Displaced::Parked(_)));
+                assert_eq!(
+                    std::fs::read(env.actor.ctx.parked_dir().join(commit::hash_hex(&wanted)))
+                        .expect("parked"),
+                    b"WANTED"
+                );
+                assert_eq!(env.disk_bytes("doc.txt"), b"incoming".to_vec());
+            })
+            .await
+        }
+        "stale epoch batch records no progress" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let epoch = env.actor.ctx.status().epoch;
+                let index_id = env.row().await.index_id;
+                for (batch_epoch, expect_progress) in [(epoch + 1, false), (epoch, true)] {
+                    let batch = IndexBatch {
+                        folder_id: FOLDER,
+                        index_id,
+                        files: Vec::new(),
+                        last_seq: 5,
+                        epoch: batch_epoch,
+                    };
+                    env.actor.apply_batch(env.peer, batch).await;
+                    let progress = env
+                        .store
+                        .progress_for(FOLDER, &env.peer)
+                        .await
+                        .expect("progress");
+                    assert_eq!(
+                        progress.is_some(),
+                        expect_progress,
+                        "progress must follow the session epoch (batch epoch {batch_epoch})"
+                    );
                 }
             })
-            .await;
-            assert!(drained.is_ok(), "the producer must finish");
-            assert_eq!(total, 5_001);
+            .await
+        }
+        "case collision detection" => {
+            Box::pin(async move {
+                let dirs = TempDir::new().expect("temp dir");
+                let dir = dirs.path().to_path_buf();
+                std::fs::write(dir.join("Doc.TXT"), b"existing").expect("existing");
+                assert!(
+                    commit::case_collides(&dir, "doc.txt"),
+                    "a case-variant name must be reported as a collision"
+                );
+                assert!(
+                    !commit::case_collides(&dir, "Doc.TXT"),
+                    "the exact name is not a collision"
+                );
+                assert!(
+                    !commit::case_collides(&dir, "unrelated.txt"),
+                    "unrelated names are not collisions"
+                );
+                let env = new_env("t6", true, vec![]).await;
+                std::fs::write(env.abs("OTHER.TXT"), b"other").expect("other case");
+                let staged_dir = env.actor.ctx.tmp_dir();
+                std::fs::create_dir_all(&staged_dir).expect("tmp");
+                let staged_file = staged_dir.join("staged-case");
+                std::fs::write(&staged_file, b"incoming").expect("stage");
+                let outcome = commit::commit_file(
+                    &env.root,
+                    &RelativePath::try_new("other.txt").expect("path"),
+                    &staged_file,
+                    None,
+                    None,
+                    &|_| false,
+                );
+                assert!(
+                    outcome.is_ok(),
+                    "on a case-sensitive filesystem no false collision may fire"
+                );
+                assert_eq!(env.disk_bytes("other.txt"), b"incoming".to_vec());
+                assert_eq!(env.disk_bytes("OTHER.TXT"), b"other".to_vec());
+            })
+            .await
+        }
+        "late pull keeps an unscanned local edit" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let _ = env
+                    .seed_file("doc.txt", b"A", env.peer_version(1), env.peer, 1_000, false)
+                    .await;
+                let remote = env.file(
+                    "doc.txt",
+                    Kind::File,
+                    fld(1, Some(hash(b"B")), false),
+                    env.peer_version(2),
+                    env.peer,
+                );
+                env.apply_batch(vec![remote]).await;
+                assert_eq!(
+                    env.need_state("doc.txt").as_deref(),
+                    Some(needs::STATE_PULL)
+                );
+                std::fs::write(env.abs("doc.txt"), b"LOCAL-EDIT").expect("local edit");
+                let tmp = env.actor.ctx.tmp_dir();
+                std::fs::create_dir_all(&tmp).expect("tmp");
+                let staged = tmp.join("pulled.part");
+                std::fs::write(&staged, b"B").expect("stage");
+                env.actor
+                    .handle_pull_done(RelativePath::try_new("doc.txt").expect("path"), staged)
+                    .await;
+                assert!(
+                    survives(&env, b"LOCAL-EDIT"),
+                    "the unscanned local edit must survive on disk or as a copy"
+                );
+                let stored = env.stored_file("doc.txt").await.expect("row");
+                assert!(
+                    stored.version.get(env.local_replica).is_some(),
+                    "the local edit must be authored: {:?}",
+                    stored.version
+                );
+            })
+            .await
+        }
+        "stale pull target is re-compared before commit" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let _ = env
+                    .seed_file("doc.txt", b"A", env.peer_version(1), env.peer, 1_000, false)
+                    .await;
+                std::fs::write(env.abs("doc.txt"), b"LOCAL-EDIT").expect("local edit");
+                env.settle().await;
+                let remote = env.file(
+                    "doc.txt",
+                    Kind::File,
+                    fld(1, Some(hash(b"B")), false),
+                    env.peer_version(2),
+                    env.peer,
+                );
+                env.put_pull_need("doc.txt", remote);
+                let tmp = env.actor.ctx.tmp_dir();
+                std::fs::create_dir_all(&tmp).expect("tmp");
+                let staged = tmp.join("pulled.part");
+                std::fs::write(&staged, b"B").expect("stage");
+                env.actor
+                    .handle_pull_done(RelativePath::try_new("doc.txt").expect("path"), staged)
+                    .await;
+                assert!(
+                    survives(&env, b"LOCAL-EDIT"),
+                    "a pull whose target no longer dominates must not discard the local edit"
+                );
+                let stored = env.stored_file("doc.txt").await.expect("row");
+                assert!(
+                    stored.version.get(env.local_replica).is_some(),
+                    "the version must not regress: {:?}",
+                    stored.version
+                );
+            })
+            .await
+        }
+        "same-size rewrite with a restored mtime is kept by a pull" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let _ = env
+                    .seed_file("doc.txt", b"A", env.peer_version(1), env.peer, 1_000, false)
+                    .await;
+                let remote = env.file(
+                    "doc.txt",
+                    Kind::File,
+                    fld(1, Some(hash(b"B")), false),
+                    env.peer_version(2),
+                    env.peer,
+                );
+                env.apply_batch(vec![remote]).await;
+                std::fs::write(env.abs("doc.txt"), b"L").expect("same-size rewrite");
+                super::sys::set_mtime(env.abs("doc.txt").as_path(), 1_000).expect("restore mtime");
+                let tmp = env.actor.ctx.tmp_dir();
+                std::fs::create_dir_all(&tmp).expect("tmp");
+                let staged = tmp.join("pulled.part");
+                std::fs::write(&staged, b"B").expect("stage");
+                env.actor
+                    .handle_pull_done(RelativePath::try_new("doc.txt").expect("path"), staged)
+                    .await;
+                assert!(
+                    survives(&env, b"L"),
+                    "a same-size rewrite with a restored mtime must not be overwritten"
+                );
+            })
+            .await
+        }
+        "tombstone through a symlinked ancestor fails" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let outside = env.root.parent().expect("parent").join("outside");
+                std::fs::create_dir_all(&outside).expect("outside");
+                std::fs::write(outside.join("secret.txt"), b"SECRET").expect("secret");
+                std::os::unix::fs::symlink(&outside, env.abs("link")).expect("symlink");
+                let tombstone = env.file(
+                    "link/secret.txt",
+                    Kind::File,
+                    fld(0, None, true),
+                    env.peer_version(1),
+                    env.peer,
+                );
+                env.apply_batch(vec![tombstone]).await;
+                assert!(
+                    outside.join("secret.txt").exists(),
+                    "a file outside the folder must not be deleted"
+                );
+                assert_eq!(
+                    env.need_state("link/secret.txt").as_deref(),
+                    Some(needs::STATE_FAILED)
+                );
+            })
+            .await
+        }
+        "paused folder drops a finished pull" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let _ = env
+                    .seed_file("doc.txt", b"A", env.peer_version(1), env.peer, 1_000, false)
+                    .await;
+                let remote = env.file(
+                    "doc.txt",
+                    Kind::File,
+                    fld(1, Some(hash(b"B")), false),
+                    env.peer_version(2),
+                    env.peer,
+                );
+                env.apply_batch(vec![remote]).await;
+                let staged = env.root.parent().expect("parent").join("staged.part");
+                std::fs::write(&staged, b"B").expect("stage");
+                env.actor.pause("root missing").await;
+                env.actor
+                    .handle_pull_done(RelativePath::try_new("doc.txt").expect("path"), staged)
+                    .await;
+                assert_eq!(env.disk_bytes("doc.txt"), b"A".to_vec());
+                let stored = env.stored_file("doc.txt").await.expect("row");
+                assert_eq!(stored.hash, Some(hash(b"A")));
+                assert_eq!(
+                    env.need_state("doc.txt").as_deref(),
+                    Some(needs::STATE_PULL),
+                    "the need must stay armed for the resume"
+                );
+            })
+            .await
+        }
+        "paused folder refuses conflict resolution" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let origin = RelativePath::try_new("doc.txt").expect("path");
+                let copy = origin
+                    .conflict_file_name(999, &env.device, &hash(b"COPY"), None)
+                    .expect("copy name");
+                let _ = env
+                    .seed_file(
+                        "doc.txt",
+                        b"ORIG",
+                        env.peer_version(1),
+                        env.peer,
+                        1_000,
+                        false,
+                    )
+                    .await;
+                let _ = env
+                    .seed_file(
+                        copy.as_str(),
+                        b"COPY",
+                        env.local_version(1),
+                        env.device,
+                        999,
+                        false,
+                    )
+                    .await;
+                env.actor.pause("unmounted").await;
+                env.actor
+                    .handle_command(ApiCommand::ResolveConflict {
+                        copy_path: copy.clone(),
+                        action: ResolveAction::KeepMine,
+                    })
+                    .await;
+                assert!(env.abs(copy.as_str()).is_file());
+                assert!(!env.stored_file(copy.as_str()).await.expect("row").deleted);
+            })
+            .await
+        }
+        "keep-theirs refuses when the origin changed on disk" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let origin = RelativePath::try_new("doc.txt").expect("path");
+                let copy = origin
+                    .conflict_file_name(999, &env.device, &hash(b"COPY"), None)
+                    .expect("copy name");
+                let _ = env
+                    .seed_file(
+                        "doc.txt",
+                        b"ORIG",
+                        env.peer_version(1),
+                        env.peer,
+                        1_000,
+                        false,
+                    )
+                    .await;
+                let _ = env
+                    .seed_file(
+                        copy.as_str(),
+                        b"COPY",
+                        env.local_version(1),
+                        env.device,
+                        999,
+                        false,
+                    )
+                    .await;
+                std::fs::write(env.abs("doc.txt"), b"EDITED-SINCE").expect("edit origin");
+                env.actor
+                    .handle_command(ApiCommand::ResolveConflict {
+                        copy_path: copy.clone(),
+                        action: ResolveAction::KeepTheirs,
+                    })
+                    .await;
+                assert_eq!(
+                    env.disk_bytes("doc.txt"),
+                    b"EDITED-SINCE".to_vec(),
+                    "an origin edited since the last scan must not be overwritten"
+                );
+                assert!(env.abs(copy.as_str()).is_file());
+            })
+            .await
+        }
+        "outbound pages a large index without stalling" => {
+            Box::pin(async move {
+                use crate::net::session::FolderExchange;
+                let mut env = new_env("t6", true, vec![]).await;
+                let mut writes = Vec::new();
+                for i in 0..5_001u64 {
+                    writes.push(FileWrite {
+                        file: env.file(
+                            &format!("f{i}"),
+                            Kind::File,
+                            fld(1, Some(hash(b"x")), false),
+                            env.peer_version(1),
+                            env.peer,
+                        ),
+                        local_sig: None,
+                        ignored: Some(false),
+                    });
+                }
+                let seqs = env.actor.alloc_seqs(writes.len());
+                let mut tx = env.store.begin_folder_tx(FOLDER).await.expect("tx");
+                tx.put_files(&writes, &seqs, 0).await.expect("put");
+                tx.commit().await.expect("commit");
+                let registry = FolderRegistry::new();
+                registry.register(env.actor.ctx.clone());
+                let exchange = serve::LocalFolderExchange {
+                    registry,
+                    store: env.store.clone(),
+                    trust: env.actor.trust.clone(),
+                };
+                let entry = crate::net::messages::FolderState {
+                    folder_id: FOLDER,
+                    shared: true,
+                    name_hint: "t6".into(),
+                    index_id: 0,
+                    max_seq: 0,
+                    progress: None,
+                    vouches: vec![],
+                    epoch: 0,
+                    restart: false,
+                    paused: false,
+                };
+                let mut rx = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    exchange.outbound(&env.peer, &entry, false),
+                )
+                .await
+                .expect("outbound must return its receiver at once");
+                let mut total = 0usize;
+                let drained = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    while let Some(batch) = rx.recv().await {
+                        total += batch.files.len();
+                    }
+                })
+                .await;
+                assert!(drained.is_ok(), "the producer must finish");
+                assert_eq!(total, 5_001);
+            })
+            .await
         }
         "forward batch waits for a full mailbox" => {
-            use crate::net::session::FolderExchange;
-            let env = new_env("t6", true, vec![]).await;
-            let registry = FolderRegistry::new();
-            let (tx, mut rx) = mpsc::channel::<FolderMsg>(1);
-            registry.register_sender(FOLDER, tx.clone());
-            tx.send(FolderMsg::Wake).await.expect("fill");
-            let exchange = serve::LocalFolderExchange {
-                registry,
-                store: env.store.clone(),
-                trust: env.actor.trust.clone(),
-            };
-            let batch = IndexBatch {
-                folder_id: FOLDER,
-                index_id: 1,
-                files: vec![],
-                last_seq: 0,
-                epoch: 0,
-            };
-            let peer = env.peer;
-            let forward = tokio::spawn(async move { exchange.forward_batch(&peer, batch).await });
-            tokio::task::yield_now().await;
-            assert!(matches!(rx.recv().await, Some(FolderMsg::Wake)));
-            let next = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
-                .await
-                .expect("the batch must arrive once the mailbox drains");
-            let Some(FolderMsg::RemoteBatch(_, _, done)) = next else {
-                panic!("the batch must arrive");
-            };
-            done.send(3).expect("reply");
-            assert_eq!(forward.await.expect("forward"), 3);
-        }
-        "watch starts from the real index id" => {
-            use crate::net::session::FolderExchange;
-            let env = new_env("t6", true, vec![]).await;
-            env.actor.ctx.set_shared(env.peer, true);
-            let registry = FolderRegistry::new();
-            registry.register(env.actor.ctx.clone());
-            let exchange = serve::LocalFolderExchange {
-                registry,
-                store: env.store.clone(),
-                trust: env.actor.trust.clone(),
-            };
-            let baseline = Arc::strong_count(&env.actor.ctx);
-            let rx = exchange.watch(&env.peer, FOLDER).expect("watch");
-            let expected = env.row().await.index_id;
-            assert_ne!(expected, 0);
-            assert_eq!(rx.borrow().index_id, expected);
-            drop(rx);
-            tokio::time::timeout(std::time::Duration::from_secs(2), async {
-                while Arc::strong_count(&env.actor.ctx) > baseline {
-                    tokio::task::yield_now().await;
-                }
+            Box::pin(async move {
+                use crate::net::session::FolderExchange;
+                let env = new_env("t6", true, vec![]).await;
+                let registry = FolderRegistry::new();
+                let (tx, mut rx) = mpsc::channel::<FolderMsg>(1);
+                registry.register_sender(FOLDER, tx.clone());
+                tx.send(FolderMsg::Wake).await.expect("fill");
+                let exchange = serve::LocalFolderExchange {
+                    registry,
+                    store: env.store.clone(),
+                    trust: env.actor.trust.clone(),
+                };
+                let batch = IndexBatch {
+                    folder_id: FOLDER,
+                    index_id: 1,
+                    files: vec![],
+                    last_seq: 0,
+                    epoch: 0,
+                };
+                let peer = env.peer;
+                let forward =
+                    tokio::spawn(async move { exchange.forward_batch(&peer, batch).await });
+                tokio::task::yield_now().await;
+                assert!(matches!(rx.recv().await, Some(FolderMsg::Wake)));
+                let next = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+                    .await
+                    .expect("the batch must arrive once the mailbox drains");
+                let Some(FolderMsg::RemoteBatch(_, _, done)) = next else {
+                    panic!("the batch must arrive");
+                };
+                done.send(3).expect("reply");
+                assert_eq!(forward.await.expect("forward"), 3);
             })
             .await
-            .expect("a dropped watch receiver ends its forwarding task");
+        }
+        "watch starts from the real index id" => {
+            Box::pin(async move {
+                use crate::net::session::FolderExchange;
+                let env = new_env("t6", true, vec![]).await;
+                env.actor.ctx.set_shared(env.peer, true);
+                let registry = FolderRegistry::new();
+                registry.register(env.actor.ctx.clone());
+                let exchange = serve::LocalFolderExchange {
+                    registry,
+                    store: env.store.clone(),
+                    trust: env.actor.trust.clone(),
+                };
+                let baseline = Arc::strong_count(&env.actor.ctx);
+                let rx = exchange.watch(&env.peer, FOLDER).expect("watch");
+                let expected = env.row().await.index_id;
+                assert_ne!(expected, 0);
+                assert_eq!(rx.borrow().index_id, expected);
+                drop(rx);
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    while Arc::strong_count(&env.actor.ctx) > baseline {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .expect("a dropped watch receiver ends its forwarding task");
+            })
+            .await
         }
         "hostile rows are counted as violations" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let hashless = env.file(
-                "doc.txt",
-                Kind::File,
-                fld(1, None, false),
-                env.peer_version(1),
-                env.peer,
-            );
-            assert_eq!(env.apply_batch(vec![hashless]).await, 1);
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let hashless = env.file(
+                    "doc.txt",
+                    Kind::File,
+                    fld(1, None, false),
+                    env.peer_version(1),
+                    env.peer,
+                );
+                assert_eq!(env.apply_batch(vec![hashless]).await, 1);
+            })
+            .await
         }
         "commit onto an absent target refuses an appeared file" => {
-            let env = new_env("t6", true, vec![]).await;
-            std::fs::write(env.abs("doc.txt"), b"APPEARED").expect("appeared");
-            let tmp = env.actor.ctx.tmp_dir();
-            std::fs::create_dir_all(&tmp).expect("tmp");
-            let staged = tmp.join("staged-new");
-            std::fs::write(&staged, b"incoming").expect("stage");
-            let Err(error) = commit::commit_file(
-                &env.root,
-                &RelativePath::try_new("doc.txt").expect("path"),
-                &staged,
-                None,
-                None,
-                &|_| false,
-            ) else {
-                panic!("an appeared target must not be replaced");
-            };
-            assert!(commit::is_target_moved(&error));
-            assert_eq!(env.disk_bytes("doc.txt"), b"APPEARED".to_vec());
+            Box::pin(async move {
+                let env = new_env("t6", true, vec![]).await;
+                std::fs::write(env.abs("doc.txt"), b"APPEARED").expect("appeared");
+                let tmp = env.actor.ctx.tmp_dir();
+                std::fs::create_dir_all(&tmp).expect("tmp");
+                let staged = tmp.join("staged-new");
+                std::fs::write(&staged, b"incoming").expect("stage");
+                let Err(error) = commit::commit_file(
+                    &env.root,
+                    &RelativePath::try_new("doc.txt").expect("path"),
+                    &staged,
+                    None,
+                    None,
+                    &|_| false,
+                ) else {
+                    panic!("an appeared target must not be replaced");
+                };
+                assert!(commit::is_target_moved(&error));
+                assert_eq!(env.disk_bytes("doc.txt"), b"APPEARED".to_vec());
+            })
+            .await
         }
         "changed displaced content is kept as a copy or quarantined" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let tmp = env.actor.ctx.tmp_dir();
-            std::fs::create_dir_all(&tmp).expect("tmp");
-            let displaced = tmp.join("displaced-file");
-            std::fs::write(&displaced, b"DISPLACED").expect("displaced");
-            let origin = RelativePath::try_new("doc.txt").expect("path");
-            let base = env.peer_version(1);
-            let mut bs = BatchState::new();
-            env.actor
-                .keep_displaced(&displaced, &origin, &base, &mut bs)
-                .await;
-            env.actor.flush(&mut bs).await;
-            assert!(!displaced.exists(), "the displaced file must leave tmp");
-            assert!(
-                survives(&env, b"DISPLACED"),
-                "the displaced content must be kept as a conflict copy"
-            );
-            let odd = tmp.join("displaced-dir");
-            std::fs::create_dir_all(odd.join("inner")).expect("dir");
-            let mut bs = BatchState::new();
-            env.actor
-                .keep_displaced(&odd, &origin, &base, &mut bs)
-                .await;
-            assert!(
-                !odd.exists(),
-                "a displaced entry that cannot be a copy leaves tmp"
-            );
-            assert!(env.abs(".synche/displaced").is_dir());
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let tmp = env.actor.ctx.tmp_dir();
+                std::fs::create_dir_all(&tmp).expect("tmp");
+                let displaced = tmp.join("displaced-file");
+                std::fs::write(&displaced, b"DISPLACED").expect("displaced");
+                let origin = RelativePath::try_new("doc.txt").expect("path");
+                let base = env.peer_version(1);
+                let mut bs = BatchState::new();
+                env.actor
+                    .keep_displaced(&displaced, &origin, &base, &mut bs)
+                    .await;
+                env.actor.flush(&mut bs).await;
+                assert!(!displaced.exists(), "the displaced file must leave tmp");
+                assert!(
+                    survives(&env, b"DISPLACED"),
+                    "the displaced content must be kept as a conflict copy"
+                );
+                let odd = tmp.join("displaced-dir");
+                std::fs::create_dir_all(odd.join("inner")).expect("dir");
+                let mut bs = BatchState::new();
+                env.actor
+                    .keep_displaced(&odd, &origin, &base, &mut bs)
+                    .await;
+                assert!(
+                    !odd.exists(),
+                    "a displaced entry that cannot be a copy leaves tmp"
+                );
+                assert!(env.abs(".synche/displaced").is_dir());
+            })
+            .await
         }
         "symlink loser leaves a copy" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            std::os::unix::fs::symlink("local-target", env.abs("ln")).expect("symlink");
-            env.settle().await;
-            let local = env.stored_file("ln").await.expect("row");
-            assert_eq!(local.kind, Kind::Symlink);
-            let mut remote = env.file(
-                "ln",
-                Kind::File,
-                fld(3, Some(hash(b"abc")), false),
-                env.peer_version(1),
-                env.peer,
-            );
-            remote.mtime_ns = i64::MAX;
-            env.apply_batch(vec![remote]).await;
-            let copies: Vec<_> = std::fs::read_dir(&env.root)
-                .expect("dir")
-                .filter_map(Result::ok)
-                .filter(|entry| entry.file_name().to_string_lossy().contains("_CONFLICT_"))
-                .collect();
-            assert!(
-                copies.iter().any(|entry| std::fs::read_link(entry.path())
-                    .is_ok_and(|target| target == std::path::Path::new("local-target"))),
-                "the displaced symlink must be kept as a symlink copy"
-            );
-        }
-        "local directory winning a conflict writes the merged row" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            tokio::fs::create_dir_all(env.abs("box"))
-                .await
-                .expect("dir");
-            env.settle().await;
-            let local = env.stored_file("box").await.expect("row");
-            let mut remote = env.file(
-                "box",
-                Kind::Symlink,
-                fld(0, None, false),
-                env.peer_version(1),
-                env.peer,
-            );
-            remote.symlink_target = Some("elsewhere".to_string());
-            env.apply_batch(vec![remote]).await;
-            let stored = env.stored_file("box").await.expect("row");
-            assert!(env.abs("box").is_dir(), "the local directory stays");
-            assert_eq!(stored.kind, Kind::Dir);
-            assert!(
-                std::fs::read_dir(&env.root)
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                std::os::unix::fs::symlink("local-target", env.abs("ln")).expect("symlink");
+                env.settle().await;
+                let local = env.stored_file("ln").await.expect("row");
+                assert_eq!(local.kind, Kind::Symlink);
+                let mut remote = env.file(
+                    "ln",
+                    Kind::File,
+                    fld(3, Some(hash(b"abc")), false),
+                    env.peer_version(1),
+                    env.peer,
+                );
+                remote.mtime_ns = i64::MAX;
+                env.apply_batch(vec![remote]).await;
+                let copies: Vec<_> = std::fs::read_dir(&env.root)
                     .expect("dir")
                     .filter_map(Result::ok)
-                    .any(|entry| entry.file_name().to_string_lossy().contains("_CONFLICT_")),
-                "the losing symlink must be kept as a copy"
-            );
-            assert!(
-                stored.version.get(env.peer_replica).is_some(),
-                "the merged row must dominate the peer's claim: {:?} vs {:?}",
-                stored.version,
-                local.version
-            );
+                    .filter(|entry| entry.file_name().to_string_lossy().contains("_CONFLICT_"))
+                    .collect();
+                assert!(
+                    copies.iter().any(|entry| std::fs::read_link(entry.path())
+                        .is_ok_and(|target| target == std::path::Path::new("local-target"))),
+                    "the displaced symlink must be kept as a symlink copy"
+                );
+            })
+            .await
+        }
+        "local directory winning a conflict writes the merged row" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                tokio::fs::create_dir_all(env.abs("box"))
+                    .await
+                    .expect("dir");
+                env.settle().await;
+                let local = env.stored_file("box").await.expect("row");
+                let mut remote = env.file(
+                    "box",
+                    Kind::Symlink,
+                    fld(0, None, false),
+                    env.peer_version(1),
+                    env.peer,
+                );
+                remote.symlink_target = Some("elsewhere".to_string());
+                env.apply_batch(vec![remote]).await;
+                let stored = env.stored_file("box").await.expect("row");
+                assert!(env.abs("box").is_dir(), "the local directory stays");
+                assert_eq!(stored.kind, Kind::Dir);
+                assert!(
+                    std::fs::read_dir(&env.root)
+                        .expect("dir")
+                        .filter_map(Result::ok)
+                        .any(|entry| entry.file_name().to_string_lossy().contains("_CONFLICT_")),
+                    "the losing symlink must be kept as a copy"
+                );
+                assert!(
+                    stored.version.get(env.peer_replica).is_some(),
+                    "the merged row must dominate the peer's claim: {:?} vs {:?}",
+                    stored.version,
+                    local.version
+                );
+            })
+            .await
         }
         "ancestor swapped for a symlink before a pull commit" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let _ = env.seed_dir_row("sub", env.peer_version(1), env.peer).await;
-            let _ = env
-                .seed_file(
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let _ = env.seed_dir_row("sub", env.peer_version(1), env.peer).await;
+                let _ = env
+                    .seed_file(
+                        "sub/a.txt",
+                        b"OLD",
+                        env.peer_version(1),
+                        env.peer,
+                        1_000,
+                        false,
+                    )
+                    .await;
+                let remote = env.file(
                     "sub/a.txt",
-                    b"OLD",
-                    env.peer_version(1),
+                    Kind::File,
+                    fld(3, Some(hash(b"NEW")), false),
+                    env.peer_version(2),
                     env.peer,
-                    1_000,
-                    false,
-                )
-                .await;
-            let remote = env.file(
-                "sub/a.txt",
-                Kind::File,
-                fld(3, Some(hash(b"NEW")), false),
-                env.peer_version(2),
-                env.peer,
-            );
-            env.apply_batch(vec![remote]).await;
-            let root = env.root.clone();
-            env.actor.hook = Some(Arc::new(move |point| {
-                if point == "before_commit" {
-                    std::fs::rename(root.join("sub"), root.join("sub.real")).expect("move aside");
-                    std::os::unix::fs::symlink("sub.real", root.join("sub")).expect("swap");
-                }
-            }));
-            let staged = env.root.parent().expect("parent").join("staged-t6.part");
-            std::fs::write(&staged, b"NEW").expect("stage");
-            env.actor
-                .handle_pull_done(RelativePath::try_new("sub/a.txt").expect("path"), staged)
-                .await;
-            assert_eq!(
-                std::fs::read(env.abs("sub.real/a.txt")).expect("kept"),
-                b"OLD".to_vec(),
-                "nothing may be written through the swapped ancestor"
-            );
+                );
+                env.apply_batch(vec![remote]).await;
+                let root = env.root.clone();
+                env.actor.hook = Some(Arc::new(move |point| {
+                    if point == "before_commit" {
+                        std::fs::rename(root.join("sub"), root.join("sub.real"))
+                            .expect("move aside");
+                        std::os::unix::fs::symlink("sub.real", root.join("sub")).expect("swap");
+                    }
+                }));
+                let staged = env.root.parent().expect("parent").join("staged-t6.part");
+                std::fs::write(&staged, b"NEW").expect("stage");
+                env.actor
+                    .handle_pull_done(RelativePath::try_new("sub/a.txt").expect("path"), staged)
+                    .await;
+                assert_eq!(
+                    std::fs::read(env.abs("sub.real/a.txt")).expect("kept"),
+                    b"OLD".to_vec(),
+                    "nothing may be written through the swapped ancestor"
+                );
+            })
+            .await
         }
         "tombstone through an ancestor swapped for a symlink" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let _ = env.seed_dir_row("sub", env.peer_version(1), env.peer).await;
-            let _ = env
-                .seed_file(
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let _ = env.seed_dir_row("sub", env.peer_version(1), env.peer).await;
+                let _ = env
+                    .seed_file(
+                        "sub/a.txt",
+                        b"KEEP",
+                        env.peer_version(1),
+                        env.peer,
+                        1_000,
+                        false,
+                    )
+                    .await;
+                let root = env.root.clone();
+                env.actor.hook = Some(Arc::new(move |point| {
+                    if point == "before_delete" {
+                        std::fs::rename(root.join("sub"), root.join("sub.real"))
+                            .expect("move aside");
+                        std::os::unix::fs::symlink("sub.real", root.join("sub")).expect("swap");
+                    }
+                }));
+                let tomb = env.file(
                     "sub/a.txt",
-                    b"KEEP",
-                    env.peer_version(1),
+                    Kind::File,
+                    fld(0, None, true),
+                    env.peer_version(2),
                     env.peer,
-                    1_000,
-                    false,
-                )
-                .await;
-            let root = env.root.clone();
-            env.actor.hook = Some(Arc::new(move |point| {
-                if point == "before_delete" {
-                    std::fs::rename(root.join("sub"), root.join("sub.real")).expect("move aside");
-                    std::os::unix::fs::symlink("sub.real", root.join("sub")).expect("swap");
-                }
-            }));
-            let tomb = env.file(
-                "sub/a.txt",
-                Kind::File,
-                fld(0, None, true),
-                env.peer_version(2),
-                env.peer,
-            );
-            env.apply_batch(vec![tomb]).await;
-            assert_eq!(
-                std::fs::read(env.abs("sub.real/a.txt")).expect("kept"),
-                b"KEEP".to_vec(),
-                "nothing may be deleted through the swapped ancestor"
-            );
+                );
+                env.apply_batch(vec![tomb]).await;
+                assert_eq!(
+                    std::fs::read(env.abs("sub.real/a.txt")).expect("kept"),
+                    b"KEEP".to_vec(),
+                    "nothing may be deleted through the swapped ancestor"
+                );
+            })
+            .await
         }
         "tombstone commit keeps a file rewritten after the recheck" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let _ = env
-                .seed_file(
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let _ = env
+                    .seed_file(
+                        "doc.txt",
+                        b"OLD",
+                        env.peer_version(1),
+                        env.peer,
+                        1_000,
+                        false,
+                    )
+                    .await;
+                let path = env.abs("doc.txt");
+                env.actor.hook = Some(Arc::new(move |point| {
+                    if point == "before_delete" {
+                        std::fs::write(&path, b"REWRITTEN-AFTER-RECHECK").expect("rewrite");
+                    }
+                }));
+                let tomb = env.file(
                     "doc.txt",
-                    b"OLD",
-                    env.peer_version(1),
+                    Kind::File,
+                    fld(0, None, true),
+                    env.peer_version(2),
                     env.peer,
-                    1_000,
-                    false,
-                )
-                .await;
-            let path = env.abs("doc.txt");
-            env.actor.hook = Some(Arc::new(move |point| {
-                if point == "before_delete" {
-                    std::fs::write(&path, b"REWRITTEN-AFTER-RECHECK").expect("rewrite");
-                }
-            }));
-            let tomb = env.file(
-                "doc.txt",
-                Kind::File,
-                fld(0, None, true),
-                env.peer_version(2),
-                env.peer,
-            );
-            env.apply_batch(vec![tomb]).await;
-            assert!(!env.abs("doc.txt").exists());
-            assert!(
-                survives(&env, b"REWRITTEN-AFTER-RECHECK"),
-                "the rewritten content must be kept as a copy"
-            );
-            assert!(env.stored_file("doc.txt").await.expect("row").deleted);
+                );
+                env.apply_batch(vec![tomb]).await;
+                assert!(!env.abs("doc.txt").exists());
+                assert!(
+                    survives(&env, b"REWRITTEN-AFTER-RECHECK"),
+                    "the rewritten content must be kept as a copy"
+                );
+                assert!(env.stored_file("doc.txt").await.expect("row").deleted);
+            })
+            .await
         }
         "directory over a file keeps a file rewritten after the recheck" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let _ = env
-                .seed_file("node", b"OLD", env.peer_version(1), env.peer, 1_000, false)
-                .await;
-            let path = env.abs("node");
-            env.actor.hook = Some(Arc::new(move |point| {
-                if point == "before_delete" {
-                    std::fs::write(&path, b"REWRITTEN-AFTER-RECHECK").expect("rewrite");
-                }
-            }));
-            let dir = env.file(
-                "node",
-                Kind::Dir,
-                fld(0, None, false),
-                env.peer_version(2),
-                env.peer,
-            );
-            env.apply_batch(vec![dir]).await;
-            assert!(env.abs("node").is_dir());
-            assert!(
-                survives(&env, b"REWRITTEN-AFTER-RECHECK"),
-                "the rewritten content must be kept as a copy"
-            );
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let _ = env
+                    .seed_file("node", b"OLD", env.peer_version(1), env.peer, 1_000, false)
+                    .await;
+                let path = env.abs("node");
+                env.actor.hook = Some(Arc::new(move |point| {
+                    if point == "before_delete" {
+                        std::fs::write(&path, b"REWRITTEN-AFTER-RECHECK").expect("rewrite");
+                    }
+                }));
+                let dir = env.file(
+                    "node",
+                    Kind::Dir,
+                    fld(0, None, false),
+                    env.peer_version(2),
+                    env.peer,
+                );
+                env.apply_batch(vec![dir]).await;
+                assert!(env.abs("node").is_dir());
+                assert!(
+                    survives(&env, b"REWRITTEN-AFTER-RECHECK"),
+                    "the rewritten content must be kept as a copy"
+                );
+            })
+            .await
         }
         "paused folder drops a remote batch" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let _ = env
-                .seed_file(
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let _ = env
+                    .seed_file(
+                        "keep.txt",
+                        b"KEEP",
+                        env.peer_version(1),
+                        env.peer,
+                        1_000,
+                        false,
+                    )
+                    .await;
+                env.actor.pause("root missing").await;
+                let tomb = env.file(
                     "keep.txt",
-                    b"KEEP",
+                    Kind::File,
+                    fld(0, None, true),
+                    env.peer_version(2),
+                    env.peer,
+                );
+                let fresh = env.file(
+                    "fresh",
+                    Kind::Dir,
+                    fld(0, None, false),
                     env.peer_version(1),
                     env.peer,
-                    1_000,
-                    false,
-                )
-                .await;
-            env.actor.pause("root missing").await;
-            let tomb = env.file(
-                "keep.txt",
-                Kind::File,
-                fld(0, None, true),
-                env.peer_version(2),
-                env.peer,
-            );
-            let fresh = env.file(
-                "fresh",
-                Kind::Dir,
-                fld(0, None, false),
-                env.peer_version(1),
-                env.peer,
-            );
-            let mut hostile = env.file(
-                "bad.txt",
-                Kind::File,
-                fld(1, None, false),
-                env.peer_version(1),
-                env.peer,
-            );
-            hostile.seq = 9;
-            assert_eq!(env.apply_batch(vec![tomb, fresh, hostile]).await, 0);
-            assert_eq!(env.disk_bytes("keep.txt"), b"KEEP".to_vec());
-            assert!(!env.abs("fresh").exists());
-            assert!(!env.stored_file("keep.txt").await.expect("row").deleted);
-            assert!(env.stored_file("fresh").await.is_none());
-            assert!(
-                env.store
-                    .progress_for(FOLDER, &env.peer)
-                    .await
-                    .expect("progress")
-                    .is_none(),
-                "a dropped batch records no progress"
-            );
+                );
+                let mut hostile = env.file(
+                    "bad.txt",
+                    Kind::File,
+                    fld(1, None, false),
+                    env.peer_version(1),
+                    env.peer,
+                );
+                hostile.seq = 9;
+                assert_eq!(env.apply_batch(vec![tomb, fresh, hostile]).await, 0);
+                assert_eq!(env.disk_bytes("keep.txt"), b"KEEP".to_vec());
+                assert!(!env.abs("fresh").exists());
+                assert!(!env.stored_file("keep.txt").await.expect("row").deleted);
+                assert!(env.stored_file("fresh").await.is_none());
+                assert!(
+                    env.store
+                        .progress_for(FOLDER, &env.peer)
+                        .await
+                        .expect("progress")
+                        .is_none(),
+                    "a dropped batch records no progress"
+                );
+            })
+            .await
         }
         "tmp sweep quarantines displaced content and expires links" => {
-            let env = new_env("t6", true, vec![]).await;
-            let tmp = env.actor.ctx.tmp_dir();
-            let parked = env.actor.ctx.parked_dir();
-            std::fs::create_dir_all(&tmp).expect("tmp");
-            std::fs::write(tmp.join("doc.txt.1-1.del.displaced"), b"PRECIOUS").expect("displaced");
-            let stale_link = commit::part_path(
-                &tmp,
-                &RelativePath::try_new("gone.lnk").expect("path"),
-                &hash(b"GONE"),
-            )
-            .with_extension("part.link");
-            std::os::unix::fs::symlink("target", &stale_link).expect("stale link");
-            commit::sweep_tmp(&tmp, &parked, &env.actor.needs).expect("sweep");
-            assert!(
-                std::fs::symlink_metadata(&stale_link).is_err(),
-                "an unwanted staged link is expired"
-            );
-            let quarantined: Vec<_> = std::fs::read_dir(env.abs(".synche/displaced"))
-                .expect("quarantine")
-                .filter_map(Result::ok)
-                .collect();
-            assert!(
-                quarantined
-                    .iter()
-                    .any(|entry| std::fs::read(entry.path()).is_ok_and(|b| b == b"PRECIOUS")),
-                "displaced content moves to the quarantine instead of being deleted"
-            );
-            let target = RelativePath::try_new("restore.txt").expect("path");
-            let stem = format!("{}.7.del", commit::path_key(&target));
-            let held = tmp.join(format!("{stem}{}", commit::DISPLACED_SUFFIX));
-            std::fs::write(&held, b"RESTORED").expect("displaced");
-            std::fs::write(
-                tmp.join(format!("{stem}{}", commit::ORIGIN_SUFFIX)),
-                target.as_str(),
-            )
-            .expect("sidecar");
-            commit::sweep_tmp(&tmp, &parked, &env.actor.needs).expect("sweep restore");
-            assert_eq!(
-                std::fs::read(env.abs("restore.txt")).expect("origin"),
-                b"RESTORED".to_vec(),
-                "an unhandled displaced delete is restored to its absent origin"
-            );
-            assert!(std::fs::symlink_metadata(&held).is_err());
-            assert!(
-                !std::fs::read_dir(env.abs(".synche/displaced"))
+            Box::pin(async move {
+                let env = new_env("t6", true, vec![]).await;
+                let tmp = env.actor.ctx.tmp_dir();
+                let parked = env.actor.ctx.parked_dir();
+                std::fs::create_dir_all(&tmp).expect("tmp");
+                std::fs::write(tmp.join("doc.txt.1-1.del.displaced"), b"PRECIOUS")
+                    .expect("displaced");
+                let stale_link = commit::part_path(
+                    &tmp,
+                    &RelativePath::try_new("gone.lnk").expect("path"),
+                    &hash(b"GONE"),
+                )
+                .with_extension("part.link");
+                std::os::unix::fs::symlink("target", &stale_link).expect("stale link");
+                commit::sweep_tmp(&tmp, &parked, &env.actor.needs).expect("sweep");
+                assert!(
+                    std::fs::symlink_metadata(&stale_link).is_err(),
+                    "an unwanted staged link is expired"
+                );
+                let quarantined: Vec<_> = std::fs::read_dir(env.abs(".synche/displaced"))
                     .expect("quarantine")
                     .filter_map(Result::ok)
-                    .any(|entry| std::fs::read(entry.path()).is_ok_and(|b| b == b"RESTORED"))
-            );
+                    .collect();
+                assert!(
+                    quarantined
+                        .iter()
+                        .any(|entry| std::fs::read(entry.path()).is_ok_and(|b| b == b"PRECIOUS")),
+                    "displaced content moves to the quarantine instead of being deleted"
+                );
+                let target = RelativePath::try_new("restore.txt").expect("path");
+                let stem = format!("{}.7.del", commit::path_key(&target));
+                let held = tmp.join(format!("{stem}{}", commit::DISPLACED_SUFFIX));
+                std::fs::write(&held, b"RESTORED").expect("displaced");
+                std::fs::write(
+                    tmp.join(format!("{stem}{}", commit::ORIGIN_SUFFIX)),
+                    target.as_str(),
+                )
+                .expect("sidecar");
+                commit::sweep_tmp(&tmp, &parked, &env.actor.needs).expect("sweep restore");
+                assert_eq!(
+                    std::fs::read(env.abs("restore.txt")).expect("origin"),
+                    b"RESTORED".to_vec(),
+                    "an unhandled displaced delete is restored to its absent origin"
+                );
+                assert!(std::fs::symlink_metadata(&held).is_err());
+                assert!(
+                    !std::fs::read_dir(env.abs(".synche/displaced"))
+                        .expect("quarantine")
+                        .filter_map(Result::ok)
+                        .any(|entry| std::fs::read(entry.path()).is_ok_and(|b| b == b"RESTORED"))
+                );
+                let numbered = tmp.join(format!(
+                    "{}.del.displaced.3",
+                    commit::path_key(&RelativePath::try_new("numbered.txt").expect("path"))
+                ));
+                std::fs::write(&numbered, b"NUMBERED").expect("numbered displaced");
+                let spaced = RelativePath::try_new(" spaced.txt ").expect("spaced path");
+                let spaced_stem = format!("{}.9.del", commit::path_key(&spaced));
+                std::fs::write(
+                    tmp.join(format!("{spaced_stem}{}", commit::DISPLACED_SUFFIX)),
+                    b"SPACED",
+                )
+                .expect("spaced displaced");
+                std::fs::write(
+                    tmp.join(format!("{spaced_stem}{}", commit::ORIGIN_SUFFIX)),
+                    spaced.as_str(),
+                )
+                .expect("spaced sidecar");
+                let outside = env._dirs.path().join("outside");
+                std::fs::create_dir_all(&outside).expect("outside dir");
+                std::os::unix::fs::symlink(&outside, env.abs("ln")).expect("ancestor link");
+                let linked = RelativePath::try_new("ln/through.txt").expect("linked path");
+                let linked_stem = format!("{}.10.del", commit::path_key(&linked));
+                std::fs::write(
+                    tmp.join(format!("{linked_stem}{}", commit::DISPLACED_SUFFIX)),
+                    b"THROUGH",
+                )
+                .expect("linked displaced");
+                std::fs::write(
+                    tmp.join(format!("{linked_stem}{}", commit::ORIGIN_SUFFIX)),
+                    linked.as_str(),
+                )
+                .expect("linked sidecar");
+                commit::sweep_tmp(&tmp, &parked, &env.actor.needs).expect("sweep extensions");
+                assert!(
+                    std::fs::read_dir(env.abs(".synche/displaced"))
+                        .expect("quarantine")
+                        .filter_map(Result::ok)
+                        .any(|entry| std::fs::read(entry.path()).is_ok_and(|b| b == b"NUMBERED")),
+                    "a numbered displaced name is quarantined, not unlinked"
+                );
+                assert_eq!(
+                    std::fs::read(env.abs(" spaced.txt ")).expect("spaced origin"),
+                    b"SPACED".to_vec(),
+                    "the sidecar path is read verbatim"
+                );
+                assert!(!env.abs("spaced.txt").exists());
+                assert!(!outside.join("through.txt").exists());
+                assert!(
+                    std::fs::read_dir(env.abs(".synche/displaced"))
+                        .expect("quarantine")
+                        .filter_map(Result::ok)
+                        .any(|entry| std::fs::read(entry.path()).is_ok_and(|b| b == b"THROUGH")),
+                    "a restore over a symlinked ancestor quarantines instead of writing through"
+                );
+            })
+            .await
         }
         "failed pull of a replaced need records nothing" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let old = env.file(
-                "doc.txt",
-                Kind::File,
-                fld(1, Some(hash(b"A")), false),
-                env.peer_version(1),
-                env.peer,
-            );
-            let new = env.file(
-                "doc.txt",
-                Kind::File,
-                fld(1, Some(hash(b"B")), false),
-                env.peer_version(2),
-                env.peer,
-            );
-            env.put_pull_need("doc.txt", new.clone());
-            let path = RelativePath::try_new("doc.txt").expect("path");
-            let tracked = env.actor.needs.get(&path).expect("need").row.clone();
-            let mut stale = tracked.clone();
-            stale.target = old;
-            let staged = env.root.parent().expect("parent").join("fail.part");
-            std::fs::write(&staged, b"A").expect("stage");
-            env.actor.fail_pull(&stale, &staged, "mismatch").await;
-            assert_eq!(
-                env.actor.needs.get(&path).expect("need").row.attempts,
-                0,
-                "a replaced need keeps its own backoff"
-            );
-            std::fs::write(&staged, b"B").expect("stage");
-            env.actor.fail_pull(&tracked, &staged, "mismatch").await;
-            assert_eq!(env.actor.needs.get(&path).expect("need").row.attempts, 1);
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let old = env.file(
+                    "doc.txt",
+                    Kind::File,
+                    fld(1, Some(hash(b"A")), false),
+                    env.peer_version(1),
+                    env.peer,
+                );
+                let new = env.file(
+                    "doc.txt",
+                    Kind::File,
+                    fld(1, Some(hash(b"B")), false),
+                    env.peer_version(2),
+                    env.peer,
+                );
+                env.put_pull_need("doc.txt", new.clone());
+                let path = RelativePath::try_new("doc.txt").expect("path");
+                let tracked = env.actor.needs.get(&path).expect("need").row.clone();
+                let mut stale = tracked.clone();
+                stale.target = old;
+                let staged = env.root.parent().expect("parent").join("fail.part");
+                std::fs::write(&staged, b"A").expect("stage");
+                env.actor.fail_pull(&stale, &staged, "mismatch").await;
+                assert_eq!(
+                    env.actor.needs.get(&path).expect("need").row.attempts,
+                    0,
+                    "a replaced need keeps its own backoff"
+                );
+                std::fs::write(&staged, b"B").expect("stage");
+                env.actor.fail_pull(&tracked, &staged, "mismatch").await;
+                assert_eq!(env.actor.needs.get(&path).expect("need").row.attempts, 1);
+            })
+            .await
+        }
+        "move aside failure keeps the replaced content" => {
+            Box::pin(async move {
+                let env = new_env("t6", true, vec![]).await;
+                let target = env.abs("doc.txt");
+                std::fs::write(&target, b"old-content").expect("old");
+                let old_sig = super::sys::lstat(&target).expect("stat").sig();
+                std::fs::write(&target, b"newer-and-longer-content").expect("changed");
+                let tmp = env.actor.ctx.tmp_dir();
+                std::fs::create_dir_all(&tmp).expect("tmp");
+                let staged = tmp.join("staged-aside");
+                std::fs::write(&staged, b"incoming").expect("stage");
+                for n in 0..1000u32 {
+                    let aside = if n == 0 {
+                        "staged-aside.displaced".to_string()
+                    } else {
+                        format!("staged-aside.displaced.{n}")
+                    };
+                    std::fs::write(tmp.join(aside), b"").expect("aside blocker");
+                }
+                let error = commit::commit_file(
+                    &env.root,
+                    &RelativePath::try_new("doc.txt").expect("path"),
+                    &staged,
+                    Some(old_sig),
+                    None,
+                    &|_| false,
+                )
+                .expect_err("move aside must fail with every name taken");
+                assert_eq!(
+                    env.disk_bytes("doc.txt"),
+                    b"newer-and-longer-content".to_vec(),
+                    "a failed move aside must swap the pre-commit disk content back"
+                );
+                assert_eq!(
+                    std::fs::read(&staged).expect("staged"),
+                    b"incoming".to_vec()
+                );
+                assert!(!commit::is_target_moved(&error));
+            })
+            .await
         }
         "long nested path tombstone deletes" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            let deep = format!(
-                "{}.txt",
-                (0..24)
-                    .map(|i| format!("seg{i:0>8}"))
-                    .collect::<Vec<_>>()
-                    .join("/")
-            );
-            let abs = env.abs(&deep);
-            tokio::fs::create_dir_all(abs.parent().expect("parent"))
-                .await
-                .expect("dirs");
-            std::fs::write(&abs, b"DEEP").expect("deep file");
-            let row = env.file(
-                &deep,
-                Kind::File,
-                fld(4, Some(hash(b"DEEP")), false),
-                env.peer_version(1),
-                env.peer,
-            );
-            let sig = super::sys::lstat(&abs).expect("stat").sig();
-            env.put_row(row, Some(sig), false).await;
-            let tombstone = env.file(
-                &deep,
-                Kind::File,
-                fld(0, None, true),
-                env.peer_version(2),
-                env.peer,
-            );
-            env.apply_batch(vec![tombstone]).await;
-            assert!(!abs.exists(), "a long nested path must still be deletable");
-            let stored = env.stored_file(&deep).await.expect("row");
-            assert!(stored.deleted, "the tombstone must be recorded");
-            assert_eq!(env.need_state(&deep), None, "no failed need may remain");
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let deep = format!(
+                    "{}.txt",
+                    (0..24)
+                        .map(|i| format!("seg{i:0>8}"))
+                        .collect::<Vec<_>>()
+                        .join("/")
+                );
+                let abs = env.abs(&deep);
+                tokio::fs::create_dir_all(abs.parent().expect("parent"))
+                    .await
+                    .expect("dirs");
+                std::fs::write(&abs, b"DEEP").expect("deep file");
+                let row = env.file(
+                    &deep,
+                    Kind::File,
+                    fld(4, Some(hash(b"DEEP")), false),
+                    env.peer_version(1),
+                    env.peer,
+                );
+                let sig = super::sys::lstat(&abs).expect("stat").sig();
+                env.put_row(row, Some(sig), false).await;
+                let tombstone = env.file(
+                    &deep,
+                    Kind::File,
+                    fld(0, None, true),
+                    env.peer_version(2),
+                    env.peer,
+                );
+                env.apply_batch(vec![tombstone]).await;
+                assert!(!abs.exists(), "a long nested path must still be deletable");
+                let stored = env.stored_file(&deep).await.expect("row");
+                assert!(stored.deleted, "the tombstone must be recorded");
+                assert_eq!(env.need_state(&deep), None, "no failed need may remain");
+            })
+            .await
         }
         "tombstone rows never match disk content" => {
-            let env = new_env("t6", true, vec![]).await;
-            let mut row = env.file(
-                "doc.txt",
-                Kind::File,
-                fld(1, Some(hash(b"A")), false),
-                env.peer_version(1),
-                env.peer,
-            );
-            let content = super::author::DiskContent::Regular {
-                hash: hash(b"A"),
-                executable: false,
-            };
-            assert!(super::author::disk_matches_row(&content, &row));
-            row.deleted = true;
-            assert!(!super::author::disk_matches_row(&content, &row));
+            Box::pin(async move {
+                let env = new_env("t6", true, vec![]).await;
+                let mut row = env.file(
+                    "doc.txt",
+                    Kind::File,
+                    fld(1, Some(hash(b"A")), false),
+                    env.peer_version(1),
+                    env.peer,
+                );
+                let content = super::author::DiskContent::Regular {
+                    hash: hash(b"A"),
+                    executable: false,
+                };
+                assert!(super::author::disk_matches_row(&content, &row));
+                row.deleted = true;
+                assert!(!super::author::disk_matches_row(&content, &row));
+            })
+            .await
         }
         "symlink conflict copy waits for the holdoff" => {
-            let mut env = new_env("t6", true, vec![]).await;
-            std::os::unix::fs::symlink("local-target", env.abs("ln")).expect("symlink");
-            env.settle().await;
-            env.actor
-                .options
-                .holdoff
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            let mut remote = env.file(
-                "ln",
-                Kind::File,
-                fld(3, Some(hash(b"abc")), false),
-                env.peer_version(1),
-                env.peer,
-            );
-            remote.mtime_ns = i64::MAX;
-            env.apply_batch(vec![remote]).await;
-            let copies = std::fs::read_dir(&env.root)
-                .expect("dir")
-                .filter_map(Result::ok)
-                .filter(|entry| entry.file_name().to_string_lossy().contains("_CONFLICT_"))
-                .count();
-            assert_eq!(copies, 0, "no copy is authored while the holdoff is on");
-            assert!(
-                std::fs::read_link(env.abs("ln")).is_ok(),
-                "the local symlink stays"
-            );
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                std::os::unix::fs::symlink("local-target", env.abs("ln")).expect("symlink");
+                env.settle().await;
+                env.actor
+                    .options
+                    .holdoff
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                let mut remote = env.file(
+                    "ln",
+                    Kind::File,
+                    fld(3, Some(hash(b"abc")), false),
+                    env.peer_version(1),
+                    env.peer,
+                );
+                remote.mtime_ns = i64::MAX;
+                env.apply_batch(vec![remote]).await;
+                let copies = std::fs::read_dir(&env.root)
+                    .expect("dir")
+                    .filter_map(Result::ok)
+                    .filter(|entry| entry.file_name().to_string_lossy().contains("_CONFLICT_"))
+                    .count();
+                assert_eq!(copies, 0, "no copy is authored while the holdoff is on");
+                assert!(
+                    std::fs::read_link(env.abs("ln")).is_ok(),
+                    "the local symlink stays"
+                );
+            })
+            .await
         }
         other => panic!("unknown T6 row: {other}"),
     }
@@ -2435,6 +2666,8 @@ const T7_ROWS: &[&str] = &[
     "unmounted root drops a remote batch",
     "unmounted root drops a finished pull",
     "store guard failure drops a batch without pausing",
+    "hinted scan keeps restore pending",
+    "scan guard failure does not pause",
     "chunked scan stops when the marker vanishes between chunks",
     "restore chunks never tombstone absent rows",
     "persisted user pause survives a restart",
@@ -3409,23 +3642,29 @@ async fn run_t7_row(name: &str) {
             );
         }
         "readopt resumes the folder" => {
-            let mut env = new_env("t7", true, vec![]).await;
-            env.actor.pause("marker belongs to another folder").await;
-            let tmp = env.actor.ctx.tmp_dir();
-            std::fs::create_dir_all(&tmp).expect("tmp");
-            let stale = commit::part_path(
-                &tmp,
-                &RelativePath::try_new("stale.txt").expect("path"),
-                &hash(b"STALE"),
-            );
-            std::fs::write(&stale, b"STALE").expect("stale part");
-            env.actor.watcher = None;
-            env.actor.handle_command(super::ApiCommand::Readopt).await;
-            assert!(matches!(env.actor.state, super::FolderStateKind::Active));
-            assert!(
-                std::fs::symlink_metadata(&stale).is_err(),
-                "readopt must sweep tmp when the startup skipped the services"
-            );
+            Box::pin(async move {
+                let mut env = new_env("t7", true, vec![]).await;
+                env.actor.handle_command(super::ApiCommand::Pause).await;
+                env.actor.state = super::FolderStateKind::Active;
+                env.actor.services_started = false;
+                env.actor.initialize().await.expect("initialize");
+                assert!(matches!(env.actor.state, super::FolderStateKind::Paused(_)));
+                let tmp = env.actor.ctx.tmp_dir();
+                std::fs::create_dir_all(&tmp).expect("tmp");
+                let stale = commit::part_path(
+                    &tmp,
+                    &RelativePath::try_new("stale.txt").expect("path"),
+                    &hash(b"STALE"),
+                );
+                std::fs::write(&stale, b"STALE").expect("stale part");
+                env.actor.handle_command(super::ApiCommand::Readopt).await;
+                assert!(matches!(env.actor.state, super::FolderStateKind::Active));
+                assert!(
+                    std::fs::symlink_metadata(&stale).is_err(),
+                    "readopt must sweep tmp when the startup skipped the services"
+                );
+            })
+            .await
         }
         "watch limit error is noted" => {
             let env = new_env("t7", true, vec![]).await;
@@ -3460,6 +3699,57 @@ async fn run_t7_row(name: &str) {
                 matches!(env.actor.state, super::FolderStateKind::Active),
                 "a transient guard failure must not pause the folder"
             );
+        }
+        "hinted scan keeps restore pending" => {
+            Box::pin(async move {
+                let mut env = new_env("t7", true, vec![]).await;
+                let gone = env
+                    .seed_file(
+                        "gone1.txt",
+                        b"GONE",
+                        env.peer_version(1),
+                        env.peer,
+                        1_000,
+                        false,
+                    )
+                    .await;
+                std::fs::remove_file(env.abs("gone1.txt")).expect("delete from disk");
+                std::fs::write(env.abs("new1.txt"), b"NEW").expect("new file");
+                env.actor.restore_mode = true;
+                env.actor.last_generation_bump_ms = 0;
+                env.set_flags(true, None, None, None).await;
+                env.actor
+                    .run_scan(Some(vec![RelativePath::try_new("new1.txt").expect("path")]))
+                    .await;
+                assert!(
+                    env.row().await.restore_pending,
+                    "a generation bump during a restore must keep restore pending"
+                );
+                env.actor.state = super::FolderStateKind::Active;
+                env.actor.initialize().await.expect("initialize");
+                if let Some(row) = env.stored_file("gone1.txt").await {
+                    assert!(
+                        !row.deleted,
+                        "a restart mid-restore must never tombstone missing rows"
+                    );
+                }
+                let _ = gone;
+            })
+            .await
+        }
+        "scan guard failure does not pause" => {
+            Box::pin(async move {
+                let mut env = new_env("t7", true, vec![]).await;
+                env.actor.store.close().await;
+                env.actor
+                    .run_scan(Some(vec![RelativePath::try_new("doc.txt").expect("path")]))
+                    .await;
+                assert!(
+                    matches!(env.actor.state, super::FolderStateKind::Active),
+                    "a transient scan guard failure must not pause the folder"
+                );
+            })
+            .await
         }
         other => panic!("unknown T7 row: {other}"),
     }

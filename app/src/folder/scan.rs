@@ -385,7 +385,6 @@ impl FolderActor {
             }
             GuardResult::Failed(error) => {
                 tracing::warn!("folder guard failed: {error}");
-                self.pause("guard error").await;
                 return;
             }
         }
