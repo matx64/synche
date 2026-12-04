@@ -335,10 +335,22 @@ async fn batches_during_restore_final_chunk(sim: &mut Sim) -> Expect {
     let hold = sim.hold("batch", 0);
     sim.write(1, "n", "new on b during the restore");
     sim.reached(&hold).await;
+    sim.partition(0, 1);
     sim.rescan(0);
     sim.run_for(1_000).await;
-    sim.drop_connection(0, 1);
     hold.release();
+    sim.run_for(1_000).await;
+    let stale = sim
+        .running(0)
+        .store
+        .progress_for(FOLDER, &sim.nodes[1].device)
+        .await
+        .expect("progress read");
+    assert!(
+        stale.is_none(),
+        "a batch with a stale epoch wrote progress {stale:?}"
+    );
+    sim.heal(0, 1);
     Expect::kept(&["first kept", "new on b during the restore"])
 }
 
@@ -380,7 +392,6 @@ async fn reset_inside_entry_building(sim: &mut Sim) -> Expect {
     let hold = sim.hold("reset_commit", 0);
     sim.rescan(0);
     sim.reached(&hold).await;
-    sim.drop_connection(0, 1);
     sim.run_for(2_000).await;
     hold.release();
     Expect::kept(&["first kept", "second kept"])
@@ -902,11 +913,18 @@ async fn evicted_records_refetched(sim: &mut Sim) -> Expect {
     }
     assert!(sim.read(0, "d0").is_none());
     assert_eq!(sim.net.closes_sent(&Close::Resync), 0);
+    let reset_hold = sim.hold("reset_commit", 0);
     let hold = sim.hold("batch", 0);
     sim.set_share(1, 0, true);
+    sim.reached(&reset_hold).await;
+    reset_hold.release();
     sim.reached(&hold).await;
     assert_eq!(sim.net.closes_sent(&Close::Resync), 1);
     hold.release();
+    let second = sim.hold("reset_commit", 0);
+    sim.settle().await;
+    assert!(!second.reached());
+    drop(second);
     sim.settle().await;
     assert_eq!(sim.net.closes_sent(&Close::Resync), 1);
     for round in 0..5 {
@@ -959,6 +977,47 @@ async fn overflowed_rejection_log(sim: &mut Sim) -> Expect {
     Expect::kept(&["rejected until c is paired"])
 }
 
+async fn reset_survives_a_restart(sim: &mut Sim) -> Expect {
+    folderless(
+        sim,
+        &[
+            StoreLimits::default(),
+            StoreLimits::default(),
+            StoreLimits::default(),
+        ],
+    )
+    .await;
+    sim.join(0, 1).await;
+    sim.join(1, 2).await;
+    sim.settle().await;
+    sim.running(0)
+        .trust
+        .clear_vouches(FOLDER)
+        .await
+        .expect("clear");
+    sim.write(2, "o", "rejected until c is paired");
+    sim.run_for(15_000).await;
+    assert!(sim.read(0, "o").is_none());
+    let device = sim.nodes[2].device;
+    sim.running(0)
+        .trust
+        .pair(device, "node2")
+        .await
+        .expect("pair");
+    sim.run_for(1_000).await;
+    assert!(sim.read(0, "o").is_none());
+    sim.crash(0).await;
+    sim.start(0).await;
+    sim.run_for(7_000).await;
+    sim.drop_connection(0, 1);
+    sim.run_for(5_000).await;
+    assert_eq!(
+        sim.read(0, "o").as_deref(),
+        Some("rejected until c is paired")
+    );
+    Expect::kept(&["rejected until c is paired"])
+}
+
 #[tokio::test(start_paused = true)]
 async fn t9_three_node_convergence() {
     run(rows![
@@ -975,6 +1034,7 @@ async fn t9_three_node_convergence() {
         cleared_vouches,
         evicted_records_refetched,
         overflowed_rejection_log,
+        reset_survives_a_restart,
     ])
     .await;
 }

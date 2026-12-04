@@ -154,10 +154,10 @@ pub(crate) async fn missing_key_accepted(
     trust: &TrustStore,
     folder: FolderId,
 ) -> bool {
-    let Ok(missing) = store.records_missing_keys().await else {
+    let Ok(flagged) = store.records_missing_keys().await else {
         return false;
     };
-    for key in &missing {
+    for key in &flagged {
         if trust.key_accepted(folder, key).await {
             return true;
         }
@@ -174,7 +174,7 @@ pub(crate) async fn resync_peer(
     if !registry.claim_resync(*peer, revision) {
         return;
     }
-    if let Err(e) = store.clear_replicas_have(peer).await {
+    if let Err(e) = store.mark_replicas_resync(peer, None).await {
         tracing::warn!("could not request a record resend from {peer}: {e}");
         return;
     }

@@ -399,7 +399,7 @@ async fn store_contract() {
             .await
             .unwrap();
 
-        let deleted = store.gc_tombstones(1_000).await.unwrap();
+        let deleted = store.gc_tombstones(folder, 1_000).await.unwrap();
         assert_eq!(deleted, 1, "GC deletes only tombstones past retention");
         let path = RelativePath::try_new;
         assert!(

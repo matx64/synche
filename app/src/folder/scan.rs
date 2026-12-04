@@ -817,9 +817,6 @@ impl FolderActor {
         final_full_chunk: bool,
         root: &DirHandle,
     ) -> Result<(), StoreError> {
-        if final_full_chunk && self.restore_mode {
-            self.hold_at("reset_commit").await;
-        }
         let seqs = self.alloc_seqs(chunk.len());
         let now_ms = self.wall_now_ms();
         let mut tx = self.store.begin_folder_tx(self.folder_id()).await?;
@@ -834,6 +831,8 @@ impl FolderActor {
                 tx.set_folder_flags(false, stat.map(|s| s.dev), None, None)
                     .await?;
                 tx.delete_progress().await?;
+                #[cfg(test)]
+                self.hold_at("reset_commit").await;
             } else if self.pending_root_dev_write {
                 tx.set_folder_flags(false, stat.map(|s| s.dev), None, None)
                     .await?;

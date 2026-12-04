@@ -292,6 +292,7 @@ impl FolderActor {
     pub(crate) fn apply_pending_needs(&mut self, bs: &mut BatchState) {
         for path in std::mem::take(&mut bs.need_deletes) {
             self.needs.remove(&path);
+            self.sources.remove(&path);
         }
         let wall_now = self.wall_now_ms();
         for row in std::mem::take(&mut bs.need_writes) {
@@ -412,10 +413,12 @@ impl FolderActor {
         peer: crate::model::DeviceId,
         bs: &mut BatchState,
     ) {
-        match self.store.is_over_cap_replica(replica).await {
-            Ok(true) => {
+        match self.store.over_cap_replica_device(replica).await {
+            Ok(Some(device)) => {
                 self.ctx.publish(|status| {
-                    status.warning = Some(format!("replica {replica:x} exceeded the replica limit"))
+                    status.warning.get_or_insert_with(|| {
+                        format!("device {} exceeded the replica limit", device.short())
+                    });
                 });
                 return;
             }
@@ -423,16 +426,16 @@ impl FolderActor {
                 tracing::warn!("over-cap lookup failed: {error}");
                 return;
             }
-            Ok(false) => {}
+            Ok(None) => {}
         }
         let now = self.wall_now_ms();
         match self.store.resync_decision(&peer, replica, now).await {
             Ok(crate::store::ResyncDecision::Allowed) => {
-                if let Err(error) = self.store.record_resync_attempt(&peer, replica, now).await {
-                    tracing::warn!("resync backoff record failed: {error}");
-                    return;
-                }
-                if let Err(error) = self.store.clear_replicas_have(&peer).await {
+                if let Err(error) = self
+                    .store
+                    .mark_replicas_resync(&peer, Some((replica, now)))
+                    .await
+                {
                     tracing::warn!("clearing replicas_have failed: {error}");
                     return;
                 }

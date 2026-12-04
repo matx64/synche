@@ -1,5 +1,5 @@
 use super::actor::FolderActor;
-use super::serve::{missing_key_accepted, resync_peer};
+use super::serve::resync_peer;
 use crate::folder::RESET_DEBOUNCE_MS;
 
 pub(crate) const RESET_TRUST: &str = "trust change";
@@ -40,23 +40,56 @@ impl FolderActor {
             self.fire_pending_reset().await;
             return;
         }
-        if self.reset_watch.last_trust.is_some() {
-            let warranted = self.reset_warranted().await;
-            if let Err(e) = self.store.clear_lacks_and_overflow(self.folder_id()).await {
-                tracing::warn!("could not clear resend marks: {e}");
+        let first_evaluation = self.reset_watch.last_trust.is_none();
+        let warranted = self.reset_warranted().await;
+        let resync_now = self.log_names_accepted_missing_key().await;
+        if !first_evaluation
+            && let Err(e) = self.store.clear_lacks_and_overflow(self.folder_id()).await
+        {
+            tracing::warn!("could not clear resend marks: {e}");
+        }
+        if resync_now {
+            self.perform_reset(RESET_TRUST).await;
+            for peer in self.ctx.peers() {
+                resync_peer(&self.store, &self.registry, &peer, trust_rev).await;
             }
-            if missing_key_accepted(&self.store, &self.trust, self.folder_id()).await {
-                self.perform_reset(RESET_TRUST).await;
-                for peer in self.ctx.peers() {
-                    resync_peer(&self.store, &self.registry, &peer, trust_rev).await;
-                }
-            } else if warranted {
-                self.reset_watch.arm(RESET_TRUST);
-            }
+        } else if warranted {
+            self.reset_watch.arm(RESET_TRUST);
         }
         self.reset_watch.last_trust = Some(trust_rev);
         self.reset_watch.last_vouches = Some(vouch_ver);
         self.fire_pending_reset().await;
+    }
+
+    async fn log_names_accepted_missing_key(&self) -> bool {
+        let Ok(flagged) = self.store.records_missing_keys().await else {
+            return false;
+        };
+        if flagged.is_empty() {
+            return false;
+        }
+        let Ok(log) = self.store.h2_rejections(self.folder_id()).await else {
+            return false;
+        };
+        let mut named = false;
+        for (replica, device) in &log {
+            if let Some(device) = device {
+                if flagged.contains(device) {
+                    named = true;
+                }
+            } else if self.store.record(*replica).await.ok().flatten().is_none() {
+                named = true;
+            }
+        }
+        if !named {
+            return false;
+        }
+        for key in &flagged {
+            if self.trust.key_accepted(self.folder_id(), key).await {
+                return true;
+            }
+        }
+        false
     }
 
     pub(crate) async fn reset_warranted(&self) -> bool {
@@ -107,14 +140,22 @@ impl FolderActor {
         self.perform_reset(reason).await;
     }
 
+    pub(crate) async fn record_reset_revision(&mut self) {
+        self.reset_watch.last_trust = Some(self.trust.revision());
+        self.reset_watch.last_vouches = Some(self.store.vouches_version().await.unwrap_or(0));
+    }
+
     pub(crate) async fn perform_reset(&mut self, reason: &str) {
-        #[cfg(test)]
-        self.hold_at("reset_commit").await;
         let Ok(mut tx) = self.store.begin_folder_tx(self.folder_id()).await else {
             return;
         };
-        if tx.delete_progress().await.is_err()
-            || tx.clear_rejections().await.is_err()
+        if tx.delete_progress().await.is_err() {
+            tracing::warn!("folder {} reset transaction failed", self.ctx.spec.name);
+            return;
+        }
+        #[cfg(test)]
+        self.hold_at("reset_commit").await;
+        if tx.clear_rejections().await.is_err()
             || tx.clear_rejections_overflow().await.is_err()
             || tx.commit().await.is_err()
         {

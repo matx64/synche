@@ -11,8 +11,8 @@ use queries::{
     file_row_from_row, folder_to_blob, folder_version_axes, hold_off_for, insert_one_record,
     insert_records, insert_records_in_tx, kind_to_int, meta_int, meta_u64, meta_u64_in_tx,
     prepare_store_file, random_u64, read_generation, record_count, record_count_tx,
-    replica_record_from_row, set_meta, set_meta_generation_in_tx, set_meta_in_tx, set_meta_u64,
-    set_meta_u64_in_tx, table_exists, u128_to_blob, write_generation,
+    replica_record_from_row, resync_pending_tx, set_meta, set_meta_generation_in_tx,
+    set_meta_in_tx, set_meta_u64, set_meta_u64_in_tx, table_exists, u128_to_blob, write_generation,
 };
 use sqlx::{Pool, Row, Sqlite};
 use std::path::Path;
@@ -30,6 +30,9 @@ pub const REJECTION_LOG_CAP: usize = 4096;
 pub const RESYNC_BACKOFF_START_MS: i64 = 60_000;
 pub const RESYNC_BACKOFF_MAX_MS: i64 = 86_400_000;
 pub const RESYNC_ROW_CAP: u64 = 4096;
+
+const KEY_FLAG_OVER_CAP: i64 = 1;
+const KEY_FLAG_RECORDS_MISSING: i64 = 2;
 
 pub fn resync_backoff_ms(attempts: u32) -> i64 {
     if attempts <= 1 {
@@ -285,6 +288,16 @@ impl Store {
         trusted: &std::collections::HashSet<DeviceId>,
         now_ms: i64,
     ) -> Result<Vec<DeviceId>, StoreError> {
+        let floor = self
+            .limits
+            .untrusted_key_cap
+            .min(self.limits.untrusted_record_cap);
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM replicas")
+            .fetch_one(&self.pool)
+            .await?;
+        if total as u64 <= floor {
+            return Ok(Vec::new());
+        }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let evicted = enforce_untrusted_caps_tx(&mut tx, trusted, self.limits, now_ms).await?;
         tx.commit().await?;
@@ -294,10 +307,12 @@ impl Store {
     pub async fn flag_records_missing(&self, keys: &[DeviceId]) -> Result<(), StoreError> {
         for key in keys {
             sqlx::query(
-                "INSERT INTO key_flags (device, flags) VALUES (?, 1)
-                 ON CONFLICT(device) DO UPDATE SET flags = flags | 1",
+                "INSERT INTO key_flags (device, flags) VALUES (?, ?)
+                 ON CONFLICT(device) DO UPDATE SET flags = flags | ?",
             )
             .bind(key.as_bytes().as_slice())
+            .bind(KEY_FLAG_RECORDS_MISSING)
+            .bind(KEY_FLAG_RECORDS_MISSING)
             .execute(&self.pool)
             .await?;
         }
@@ -307,9 +322,11 @@ impl Store {
     pub async fn clear_records_missing(&self, keys: &[DeviceId]) -> Result<(), StoreError> {
         for key in keys {
             sqlx::query(
-                "UPDATE key_flags SET flags = flags & ~1 WHERE device = ? AND (flags & 1) != 0",
+                "UPDATE key_flags SET flags = flags & ~? WHERE device = ? AND (flags & ?) != 0",
             )
+            .bind(KEY_FLAG_RECORDS_MISSING)
             .bind(key.as_bytes().as_slice())
+            .bind(KEY_FLAG_RECORDS_MISSING)
             .execute(&self.pool)
             .await?;
         }
@@ -317,7 +334,8 @@ impl Store {
     }
 
     pub async fn records_missing_keys(&self) -> Result<Vec<DeviceId>, StoreError> {
-        let rows = sqlx::query("SELECT device FROM key_flags WHERE (flags & 1) != 0")
+        let rows = sqlx::query("SELECT device FROM key_flags WHERE (flags & ?) != 0")
+            .bind(KEY_FLAG_RECORDS_MISSING)
             .fetch_all(&self.pool)
             .await?;
         let mut out = Vec::new();
@@ -335,15 +353,29 @@ impl Store {
             .bind(key.as_bytes().as_slice())
             .fetch_optional(&self.pool)
             .await?;
-        Ok(row.is_some_and(|row| row.try_get::<i64, _>("flags").is_ok_and(|f| f & 1 != 0)))
+        Ok(row.is_some_and(|row| {
+            row.try_get::<i64, _>("flags")
+                .is_ok_and(|f| f & KEY_FLAG_RECORDS_MISSING != 0)
+        }))
     }
 
-    pub async fn is_over_cap_replica(&self, replica: ReplicaId) -> Result<bool, StoreError> {
-        let row = sqlx::query("SELECT 1 FROM over_cap_replicas WHERE replica = ?")
+    pub async fn over_cap_replica_device(
+        &self,
+        replica: ReplicaId,
+    ) -> Result<Option<DeviceId>, StoreError> {
+        let row = sqlx::query("SELECT device FROM over_cap_replicas WHERE replica = ?")
             .bind(replica as i64)
             .fetch_optional(&self.pool)
             .await?;
-        Ok(row.is_some())
+        match row {
+            None => Ok(None),
+            Some(row) => {
+                let bytes: Vec<u8> = row.try_get("device")?;
+                Ok(<[u8; 32]>::try_from(bytes.as_slice())
+                    .ok()
+                    .map(DeviceId::from_bytes))
+            }
+        }
     }
 
     pub async fn resync_decision(
@@ -382,38 +414,6 @@ impl Store {
                 Ok(ResyncDecision::Allowed)
             }
         }
-    }
-
-    pub async fn record_resync_attempt(
-        &self,
-        peer: &DeviceId,
-        replica: ReplicaId,
-        now_ms: i64,
-    ) -> Result<(), StoreError> {
-        let attempts = sqlx::query_scalar(
-            "SELECT attempts FROM missing_resync WHERE peer = ? AND replica = ?",
-        )
-        .bind(peer.as_bytes().as_slice())
-        .bind(replica as i64)
-        .fetch_optional(&self.pool)
-        .await?
-        .unwrap_or(0i64);
-        let next = attempts as u32 + 1;
-        sqlx::query(
-            "INSERT INTO missing_resync (peer, replica, attempts, next_allowed, lacks)
-             VALUES (?, ?, ?, ?, 0)
-             ON CONFLICT(peer, replica) DO UPDATE SET
-                attempts = excluded.attempts,
-                next_allowed = excluded.next_allowed,
-                lacks = 0",
-        )
-        .bind(peer.as_bytes().as_slice())
-        .bind(replica as i64)
-        .bind(next as i64)
-        .bind(now_ms.saturating_add(resync_backoff_ms(next)))
-        .execute(&self.pool)
-        .await?;
-        Ok(())
     }
 
     pub async fn complete_resend_from(
@@ -462,7 +462,7 @@ impl Store {
     }
 
     pub async fn clear_lacks_and_overflow(&self, folder_id: FolderId) -> Result<(), StoreError> {
-        sqlx::query("UPDATE missing_resync SET lacks = 0")
+        sqlx::query("DELETE FROM missing_resync")
             .execute(&self.pool)
             .await?;
         sqlx::query("UPDATE folders SET rejections_overflow = 0 WHERE folder_id = ?")
@@ -472,12 +472,55 @@ impl Store {
         Ok(())
     }
 
-    pub async fn clear_replicas_have(&self, device: &DeviceId) -> Result<(), StoreError> {
+    pub async fn mark_replicas_resync(
+        &self,
+        device: &DeviceId,
+        attempt: Option<(ReplicaId, i64)>,
+    ) -> Result<(), StoreError> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("DELETE FROM replicas_have WHERE device = ?")
+            .bind(device.as_bytes().as_slice())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT OR IGNORE INTO resync_pending (device) VALUES (?)")
+            .bind(device.as_bytes().as_slice())
+            .execute(&mut *tx)
+            .await?;
+        if let Some((replica, now_ms)) = attempt {
+            let attempts = sqlx::query_scalar(
+                "SELECT attempts FROM missing_resync WHERE peer = ? AND replica = ?",
+            )
+            .bind(device.as_bytes().as_slice())
+            .bind(replica as i64)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(0i64);
+            let next = attempts as u32 + 1;
+            sqlx::query(
+                "INSERT INTO missing_resync (peer, replica, attempts, next_allowed, lacks)
+                 VALUES (?, ?, ?, ?, 0)
+                 ON CONFLICT(peer, replica) DO UPDATE SET
+                    attempts = excluded.attempts,
+                    next_allowed = excluded.next_allowed,
+                    lacks = 0",
+            )
+            .bind(device.as_bytes().as_slice())
+            .bind(replica as i64)
+            .bind(next as i64)
+            .bind(now_ms.saturating_add(resync_backoff_ms(next)))
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn take_replicas_resync(&self, device: &DeviceId) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM resync_pending WHERE device = ?")
             .bind(device.as_bytes().as_slice())
             .execute(&self.pool)
             .await?;
-        Ok(())
+        Ok(result.rows_affected() > 0)
     }
 
     pub async fn vouches_version(&self) -> Result<u64, StoreError> {
@@ -501,14 +544,31 @@ impl Store {
                 None => record_count_tx(&mut tx, &key).await?,
             };
             if count >= self.limits.replica_cap {
-                sqlx::query(
-                    "INSERT INTO over_cap_replicas (replica, device) VALUES (?, ?)
-                     ON CONFLICT(replica) DO NOTHING",
-                )
-                .bind(verified.replica_id() as i64)
-                .bind(key.as_bytes().as_slice())
-                .execute(&mut *tx)
-                .await?;
+                let stored_ids: i64 =
+                    sqlx::query_scalar("SELECT COUNT(*) FROM over_cap_replicas WHERE device = ?")
+                        .bind(key.as_bytes().as_slice())
+                        .fetch_one(&mut *tx)
+                        .await?;
+                if stored_ids as u64 >= self.limits.replica_cap {
+                    sqlx::query(
+                        "INSERT INTO key_flags (device, flags) VALUES (?, ?)
+                         ON CONFLICT(device) DO UPDATE SET flags = flags | ?",
+                    )
+                    .bind(key.as_bytes().as_slice())
+                    .bind(KEY_FLAG_OVER_CAP)
+                    .bind(KEY_FLAG_OVER_CAP)
+                    .execute(&mut *tx)
+                    .await?;
+                } else {
+                    sqlx::query(
+                        "INSERT INTO over_cap_replicas (replica, device) VALUES (?, ?)
+                         ON CONFLICT(replica) DO NOTHING",
+                    )
+                    .bind(verified.replica_id() as i64)
+                    .bind(key.as_bytes().as_slice())
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 continue;
             }
             let inserted = insert_one_record(&mut tx, verified).await?;
@@ -521,15 +581,18 @@ impl Store {
             }
         }
         out.collisions = collisions_of(&mut tx, records).await?;
-        sqlx::query(
-            "INSERT INTO replicas_have (device, records_id, rseq) VALUES (?, ?, ?)
-             ON CONFLICT(device) DO UPDATE SET records_id = excluded.records_id, rseq = excluded.rseq",
-        )
-        .bind(device.as_bytes().as_slice())
-        .bind(records_id as i64)
-        .bind(rseq as i64)
-        .execute(&mut *tx)
-        .await?;
+        let resync_held = resync_pending_tx(&mut tx, device).await?;
+        if !resync_held {
+            sqlx::query(
+                "INSERT INTO replicas_have (device, records_id, rseq) VALUES (?, ?, ?)
+                 ON CONFLICT(device) DO UPDATE SET records_id = excluded.records_id, rseq = excluded.rseq",
+            )
+            .bind(device.as_bytes().as_slice())
+            .bind(records_id as i64)
+            .bind(rseq as i64)
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
         Ok(out)
     }
@@ -1025,10 +1088,15 @@ impl Store {
         }
     }
 
-    pub async fn gc_tombstones(&self, cutoff_ms: i64) -> Result<u64, StoreError> {
+    pub async fn gc_tombstones(
+        &self,
+        folder_id: FolderId,
+        cutoff_ms: i64,
+    ) -> Result<u64, StoreError> {
         let result = sqlx::query(
-            "DELETE FROM files WHERE deleted = 1 AND tombstoned_at IS NOT NULL AND tombstoned_at < ?",
+            "DELETE FROM files WHERE folder_id = ? AND deleted = 1 AND tombstoned_at IS NOT NULL AND tombstoned_at < ?",
         )
+        .bind(folder_to_blob(folder_id).as_slice())
         .bind(cutoff_ms)
         .execute(&self.pool)
         .await?;

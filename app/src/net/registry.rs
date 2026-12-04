@@ -5,7 +5,6 @@ use crate::model::DeviceId;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -39,23 +38,17 @@ impl LiveSession {
 
 struct LiveSet {
     map: StdMutex<HashMap<DeviceId, LiveSession>>,
-    generation: AtomicU64,
 }
 
 impl LiveSet {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             map: StdMutex::new(HashMap::new()),
-            generation: AtomicU64::new(0),
         })
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<DeviceId, LiveSession>> {
         self.map.lock().expect("session set lock")
-    }
-
-    fn bump(&self) {
-        self.generation.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -86,18 +79,11 @@ impl ClaimHandle {
 
 impl Drop for ClaimHandle {
     fn drop(&mut self) {
-        let mut removed = false;
+        let mut live = self.live.lock();
+        if let Some(existing) = live.get(&self.key)
+            && Arc::ptr_eq(&existing.eject, &self.eject)
         {
-            let mut live = self.live.lock();
-            if let Some(existing) = live.get(&self.key)
-                && Arc::ptr_eq(&existing.eject, &self.eject)
-            {
-                live.remove(&self.key);
-                removed = true;
-            }
-        }
-        if removed {
-            self.live.bump();
+            live.remove(&self.key);
         }
     }
 }
@@ -130,10 +116,6 @@ impl SessionSet {
             .lock()
             .get(key)
             .map(|session| session.link.clone())
-    }
-
-    pub fn generation(&self) -> u64 {
-        self.live.generation.load(Ordering::SeqCst)
     }
 
     pub fn note_revoked(&self, key: &DeviceId) {
@@ -230,7 +212,6 @@ impl SessionSet {
                     };
                     live.insert(*key, session);
                     self.errors.lock().expect("session errors lock").remove(key);
-                    self.live.bump();
                     return Some(Claim::Keeper(handle));
                 }
                 Some(existing) => existing.clone(),
@@ -324,9 +305,6 @@ impl SessionSet {
                 None
             }
         };
-        if keeper.is_some() {
-            self.live.bump();
-        }
         let reason = if keeper.is_some() && self.is_revoked(key) {
             Close::NotTrusted
         } else {

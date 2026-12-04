@@ -97,14 +97,10 @@ impl Drop for PendingGuard {
 
 async fn dispatch(state: Arc<WorkerState>, mut rx: mpsc::UnboundedReceiver<Job>) {
     while let Some(job) = rx.recv().await {
-        let Ok(permit) = state.permits.clone().acquire_owned().await else {
-            return;
-        };
         let state = state.clone();
         tokio::spawn(async move {
             let _guard = PendingGuard(state.clone());
             run_job(&state, job).await;
-            drop(permit);
         });
     }
 }
@@ -191,6 +187,9 @@ async fn fetch(state: &WorkerState, ctx: &Arc<FolderCtx>, job: &Job) -> Result<P
     };
     let tmp = ctx.tmp_dir();
     let part = commit::part_path(&tmp, &job.need.path, &hash);
+    let Ok(mut permit) = state.permits.clone().acquire_owned().await else {
+        return Err("pull worker stopped".to_string());
+    };
     if reuse_local(state, ctx, &hash, &part).await {
         return Ok(part);
     }
@@ -203,7 +202,12 @@ async fn fetch(state: &WorkerState, ctx: &Arc<FolderCtx>, job: &Job) -> Result<P
         let slot = match choose(state, ctx, &hash, job.source, &tried) {
             Choice::Peer(slot) => slot,
             Choice::Busy => {
+                drop(permit);
                 released.await;
+                let Ok(reacquired) = state.permits.clone().acquire_owned().await else {
+                    return Err("pull worker stopped".to_string());
+                };
+                permit = reacquired;
                 continue;
             }
             Choice::Exhausted => return Err(last_error),

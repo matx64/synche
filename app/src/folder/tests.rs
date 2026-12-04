@@ -684,6 +684,8 @@ const T6_ROWS: &[&str] = &[
     "long nested path tombstone deletes",
     "tombstone rows never match disk content",
     "symlink conflict copy waits for the holdoff",
+    "merged copy rewrite keeps the origin behind it",
+    "restore recheck treats a missing file as absent",
 ];
 
 #[tokio::test]
@@ -1113,6 +1115,119 @@ async fn run_t6_row(name: &str) {
                     stored.hash,
                     Some(hash(b"MERGED-CONTENT")),
                     "the origin row itself is unchanged by the hold"
+                );
+            })
+            .await
+        }
+        "merged copy rewrite keeps the origin behind it" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let origin_path = RelativePath::try_new("notes.txt").expect("path");
+                let copy_path = origin_path
+                    .conflict_file_name(500, &env.peer, &hash(b"LOSER"), None)
+                    .expect("copy name");
+                let _ = env
+                    .seed_file(
+                        copy_path.as_str(),
+                        b"LOSER",
+                        env.peer_version(1),
+                        env.peer,
+                        500,
+                        false,
+                    )
+                    .await;
+                let _ = env
+                    .seed_file(
+                        "notes.txt",
+                        b"LOSER",
+                        env.local_version(1),
+                        env.device,
+                        900,
+                        false,
+                    )
+                    .await;
+                let copy_before = env.stored_file(copy_path.as_str()).await.expect("copy row");
+                let origin_before = env.stored_file("notes.txt").await.expect("origin row");
+                assert!(
+                    copy_before.seq < origin_before.seq,
+                    "the copy must start behind the origin"
+                );
+                let merged = env.file(
+                    copy_path.as_str(),
+                    Kind::File,
+                    Fields {
+                        size: 5,
+                        mtime_ns: 500,
+                        executable: false,
+                        hash: Some(hash(b"LOSER")),
+                        deleted: false,
+                    },
+                    env.peer_version(2),
+                    env.peer,
+                );
+                env.apply_batch(vec![merged]).await;
+                let copy_after = env.stored_file(copy_path.as_str()).await.expect("copy row");
+                let origin_after = env.stored_file("notes.txt").await.expect("origin row");
+                assert_ne!(
+                    copy_after.seq, copy_before.seq,
+                    "the merge must rewrite the copy row"
+                );
+                assert!(
+                    origin_after.seq > copy_after.seq,
+                    "the origin must be re-written after the copy"
+                );
+            })
+            .await
+        }
+        "restore recheck treats a missing file as absent" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let _ = env
+                    .seed_file(
+                        "gone.txt",
+                        b"KEPT",
+                        env.peer_version(1),
+                        env.peer,
+                        700,
+                        false,
+                    )
+                    .await;
+                std::fs::remove_file(env.root.join("gone.txt")).expect("remove");
+                env.actor.restore_mode = true;
+                let target = env.file(
+                    "gone.txt",
+                    Kind::File,
+                    Fields {
+                        size: 4,
+                        mtime_ns: 800,
+                        executable: false,
+                        hash: Some(hash(b"KEPT")),
+                        deleted: false,
+                    },
+                    env.peer_version(2),
+                    env.peer,
+                );
+                env.put_pull_need("gone.txt", target);
+                let tmp = env.actor.ctx.tmp_dir();
+                std::fs::create_dir_all(&tmp).expect("tmp");
+                let staged = commit::part_path(
+                    &tmp,
+                    &RelativePath::try_new("gone.txt").expect("path"),
+                    &hash(b"KEPT"),
+                );
+                std::fs::write(&staged, b"KEPT").expect("stage");
+                env.actor
+                    .handle_pull_done(RelativePath::try_new("gone.txt").expect("path"), staged)
+                    .await;
+                assert_eq!(
+                    env.disk_bytes("gone.txt"),
+                    b"KEPT".to_vec(),
+                    "the pulled content must land during a restore"
+                );
+                let stored = env.stored_file("gone.txt").await.expect("row");
+                assert!(
+                    !stored.deleted,
+                    "a restore recheck must not author a tombstone"
                 );
             })
             .await

@@ -360,6 +360,9 @@ async fn handshake(
 ) -> Result<Handshake, SessionEnd> {
     let mut failed = SessionEnd::default();
     let our_claim = deps.store.replicas_have(remote).await.unwrap_or(None);
+    if let Err(e) = deps.store.take_replicas_resync(remote).await {
+        tracing::warn!("could not clear the resync mark for {remote}: {e}");
+    }
     let hello = Hello {
         protocol: PROTOCOL_VERSION,
         app_version: deps.config.app_version.clone(),
@@ -584,7 +587,7 @@ async fn exchange(
         exchange: state,
         ever_shared: HashSet::new(),
     };
-    if let Some(close) = apply_folder_entries(deps, &mut peer, incoming).await {
+    if let Some(close) = apply_folder_entries(deps, &mut peer, incoming, rt, &claim).await {
         return SessionEnd {
             sent: close_after_cancel(&writer, &peer, rt, close).await,
             ..SessionEnd::default()
@@ -659,11 +662,19 @@ async fn steady_loop(
                 };
                 match msg {
                     ControlMsg::Replicas(frame) => {
-                        let _ = ingest_records(deps, &remote, &frame).await;
+                        match race_actor_op(rt, deps, &claim, ingest_records(deps, &remote, &frame))
+                            .await
+                        {
+                            Ok(_) => {}
+                            Err(close) => {
+                                end.sent = close_after_cancel(&writer, &peer, rt, close).await;
+                                break;
+                            }
+                        }
                     }
                     ControlMsg::Folders(frame) => {
                         if let Some(close) =
-                            apply_folder_entries(deps, &mut peer, frame.folders).await
+                            apply_folder_entries(deps, &mut peer, frame.folders, rt, &claim).await
                         {
                             end.sent = close_after_cancel(&writer, &peer, rt, close).await;
                             break;
@@ -782,10 +793,26 @@ async fn close_after_cancel(
     }
 }
 
+async fn race_actor_op<T>(
+    rt: &SessionRuntime,
+    deps: &SessionDeps,
+    claim: &ClaimHandle,
+    op: impl std::future::Future<Output = T>,
+) -> Result<T, Close> {
+    tokio::select! {
+        value = op => Ok(value),
+        close = rt.close_signal.wait() => Err(close),
+        close = deps.close_signal.wait() => Err(close),
+        eject = claim.ejected() => Err(eject),
+    }
+}
+
 async fn apply_folder_entries(
     deps: &SessionDeps,
     peer: &mut PeerSide,
     entries: Vec<FolderState>,
+    rt: &SessionRuntime,
+    claim: &ClaimHandle,
 ) -> Option<Close> {
     let remote = peer.exchange.remote;
     for entry in entries {
@@ -802,11 +829,25 @@ async fn apply_folder_entries(
                 tracing::warn!("could not store vouches from {remote}: {e}");
             }
             if deps.trust.revision() != before {
-                resync = deps.folders.vouches_changed(&remote, folder).await;
+                match race_actor_op(
+                    rt,
+                    deps,
+                    claim,
+                    deps.folders.vouches_changed(&remote, folder),
+                )
+                .await
+                {
+                    Ok(changed) => resync = changed,
+                    Err(close) => return Some(close),
+                }
             }
         }
-        if peer.exchange.peer_entry(entry) && deps.folders.shared(&remote, folder) {
-            deps.folders.peer_ready(&remote, folder).await;
+        if peer.exchange.peer_entry(entry)
+            && deps.folders.shared(&remote, folder)
+            && let Err(close) =
+                race_actor_op(rt, deps, claim, deps.folders.peer_ready(&remote, folder)).await
+        {
+            return Some(close);
         }
         if peer.exchange.peer_folder_count() > MAX_PEER_FOLDERS
             || peer.ever_shared.len() > MAX_PEER_FOLDERS

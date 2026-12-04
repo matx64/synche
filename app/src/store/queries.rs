@@ -1,6 +1,7 @@
 use super::schema;
 use super::{
-    CORRUPT_BAK_SUFFIX, FileRow, LEGACY_BAK_SUFFIX, StoreError, StoreLimits, VerifiedRecord,
+    CORRUPT_BAK_SUFFIX, FileRow, KEY_FLAG_RECORDS_MISSING, LEGACY_BAK_SUFFIX, StoreError,
+    StoreLimits, VerifiedRecord,
 };
 use crate::model::{DeviceId, FileInfo, FolderId, Kind, ReplicaId, ReplicaRecord, Version};
 use crate::util::hash::FileSignature;
@@ -440,7 +441,7 @@ pub(super) async fn enforce_untrusted_caps_tx(
     _now_ms: i64,
 ) -> Result<Vec<DeviceId>, StoreError> {
     let rows = sqlx::query(
-        "SELECT r.device, COUNT(*) AS n, MIN(r.last_ref) AS oldest
+        "SELECT r.device, COUNT(*) AS n, MAX(r.last_ref) AS newest
          FROM replicas r
          WHERE NOT EXISTS (SELECT 1 FROM vouches v WHERE v.device = r.device)
          GROUP BY r.device",
@@ -458,8 +459,8 @@ pub(super) async fn enforce_untrusted_caps_tx(
             continue;
         }
         let n: i64 = row.try_get("n")?;
-        let oldest: Option<i64> = row.try_get("oldest")?;
-        candidates.push((device, n as u64, oldest.unwrap_or(i64::MIN)));
+        let newest: Option<i64> = row.try_get("newest")?;
+        candidates.push((device, n as u64, newest.unwrap_or(i64::MIN)));
     }
     let mut evicted = Vec::new();
     while candidates.len() as u64 > limits.untrusted_key_cap
@@ -479,15 +480,28 @@ pub(super) async fn enforce_untrusted_caps_tx(
             .execute(&mut **tx)
             .await?;
         sqlx::query(
-            "INSERT INTO key_flags (device, flags) VALUES (?, 1)
-             ON CONFLICT(device) DO UPDATE SET flags = flags | 1",
+            "INSERT INTO key_flags (device, flags) VALUES (?, ?)
+             ON CONFLICT(device) DO UPDATE SET flags = flags | ?",
         )
         .bind(victim.as_bytes().as_slice())
+        .bind(KEY_FLAG_RECORDS_MISSING)
+        .bind(KEY_FLAG_RECORDS_MISSING)
         .execute(&mut **tx)
         .await?;
         evicted.push(victim);
     }
     Ok(evicted)
+}
+
+pub(super) async fn resync_pending_tx(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    device: &DeviceId,
+) -> Result<bool, StoreError> {
+    let row = sqlx::query("SELECT 1 FROM resync_pending WHERE device = ?")
+        .bind(device.as_bytes().as_slice())
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(row.is_some())
 }
 
 pub(super) async fn read_generation(path: &Path) -> Result<GenerationFile, std::io::Error> {

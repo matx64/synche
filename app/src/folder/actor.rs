@@ -161,7 +161,7 @@ impl FolderActor {
                 }
                 _ = gc_tick.tick() => {
                     let cutoff = self.wall_now_ms() - crate::folder::TOMBSTONE_RETENTION_MS;
-                    match self.store.gc_tombstones(cutoff).await {
+                    match self.store.gc_tombstones(self.folder_id(), cutoff).await {
                         Ok(0) => {}
                         Ok(removed) => {
                             tracing::debug!(
@@ -223,6 +223,7 @@ impl FolderActor {
                 }
                 Some(FolderMsg::TrustReset(done)) => {
                     self.perform_reset(super::resets::RESET_TRUST).await;
+                    self.record_reset_revision().await;
                     let _ = done.send(());
                 }
                 Some(FolderMsg::PullDone { path, staged }) => {
@@ -752,7 +753,6 @@ impl FolderActor {
         self.pending_root_dev_write = true;
         self.needs.clear();
         self.item_errors.clear();
-        self.in_flight.clear();
         self.sources.clear();
         self.last_generation_bump_ms = self.wall_now_ms();
         if self.state == FolderStateKind::Active {
