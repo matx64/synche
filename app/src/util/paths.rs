@@ -134,6 +134,17 @@ impl RelativePath {
         Ok(RelativePath(built))
     }
 
+    pub fn at_conflict_cut_length(&self) -> bool {
+        let (dir, file) = split_dir_file(&self.0);
+        let (stem, ext) = split_stem_ext(file);
+        let probe = match ext {
+            Some(ext) => format!("{stem}aaaa.{ext}"),
+            None => format!("{stem}aaaa"),
+        };
+        let (cut, _) = conflict_cut(dir, &probe);
+        cut.len() < stem.len() + 4
+    }
+
     pub fn is_conflict_file(&self) -> bool {
         self.conflict_stem_split().is_some()
     }

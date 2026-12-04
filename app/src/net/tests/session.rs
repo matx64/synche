@@ -79,7 +79,9 @@ impl crate::net::session::FolderExchange for BurstFolders {
         rx
     }
 
-    async fn forward_batch(&self, _peer: &DeviceId, _batch: IndexBatch) {}
+    async fn forward_batch(&self, _peer: &DeviceId, _batch: IndexBatch) -> usize {
+        0
+    }
 }
 
 /// Table T1: session admission and enforcement, one row per peer behavior.
@@ -228,6 +230,38 @@ async fn test_wire_session() {
         assert!(
             stored.is_empty(),
             "vouches from a peer we do not share the folder with are not stored"
+        );
+        drop(node);
+    }
+    for (violations, stall, expected) in
+        [(3, false, Close::ProtocolError), (0, true, Close::Shutdown)]
+    {
+        let (node, mut peer, session, _link, folders, _files) = session_pair(remote).await;
+        folders.share_with(remote, PEER_FOLDER).await;
+        folders.set_forward(violations, stall).await;
+        peer.send_folders(&Folders {
+            folders: vec![peer_folder_entry(1, 1, None)],
+            more: false,
+            partial: false,
+        })
+        .await;
+        let batch = batch_for(PEER_FOLDER, vec![file_info("a.txt", &[(1, 1)])]);
+        peer.send_batch(TAG_INDEX, &batch).await;
+        if stall {
+            timeout(WAIT, async {
+                while folders.forwarded().await.is_empty() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("batch reaches the stalled folder");
+            node.close_signal.signal(Close::Shutdown);
+        }
+        let end = expect_end(session).await;
+        assert_eq!(
+            end.sent,
+            Some(expected),
+            "violations returned by forward_batch count at once, and a stalled forward ends with the session"
         );
         drop(node);
     }

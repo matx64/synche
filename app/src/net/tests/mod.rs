@@ -142,6 +142,8 @@ pub(crate) struct StubFoldersState {
     pub advertise: HashMap<DeviceId, Vec<FolderState>>,
     pub batches: Vec<IndexBatch>,
     pub forwarded: Vec<(DeviceId, IndexBatch)>,
+    pub violations: usize,
+    pub stall: bool,
 }
 
 pub(crate) struct StubFolders {
@@ -165,6 +167,12 @@ impl StubFolders {
 
     pub async fn set_batches(&self, batches: Vec<IndexBatch>) {
         self.state.lock().await.batches = batches;
+    }
+
+    pub async fn set_forward(&self, violations: usize, stall: bool) {
+        let mut state = self.state.lock().await;
+        state.violations = violations;
+        state.stall = stall;
     }
 
     pub async fn forwarded(&self) -> Vec<(DeviceId, IndexBatch)> {
@@ -213,8 +221,16 @@ impl FolderExchange for StubFolders {
         rx
     }
 
-    async fn forward_batch(&self, peer: &DeviceId, batch: IndexBatch) {
-        self.state.lock().await.forwarded.push((*peer, batch));
+    async fn forward_batch(&self, peer: &DeviceId, batch: IndexBatch) -> usize {
+        let (violations, stall) = {
+            let mut state = self.state.lock().await;
+            state.forwarded.push((*peer, batch));
+            (state.violations, state.stall)
+        };
+        if stall {
+            std::future::pending::<()>().await;
+        }
+        violations
     }
 }
 

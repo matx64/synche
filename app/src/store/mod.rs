@@ -20,6 +20,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
+mod folder_ops;
+pub use folder_ops::{FileWrite, NeedRow, NeedWrite};
 mod queries;
 
 pub const SCHEMA_VERSION: i64 = 1;

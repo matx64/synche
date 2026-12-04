@@ -5,6 +5,7 @@ app/src/model 2
 app/src/util 1
 app/src/store 1
 app/src/config 1
+app/src/folder 3
 app/src/net 2
 app/src/identity 1
 app/src/discovery 1
@@ -15,4 +16,4 @@ app/src/application/sync.rs 4
 app/src/infra/network 29
 app/src/infra/http 7
 app/src/infra/persistence 6
-total 149
+total 152
