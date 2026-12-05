@@ -362,3 +362,6 @@ async fn create_replica(
         last_collision.unwrap_or_default(),
     ))
 }
+
+#[cfg(test)]
+mod tests;

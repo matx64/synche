@@ -1,8 +1,9 @@
 use super::*;
 use crate::model::{Kind, Version};
+use crate::util::paths::RelativePath;
 use ed25519_dalek::SigningKey;
-use sqlx::SqlitePool;
 use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::{Row, SqlitePool};
 
 struct KeySigner(SigningKey);
 
