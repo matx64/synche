@@ -35,9 +35,17 @@ pub fn resolves_to(name: &OsStr, reserved: &str) -> bool {
     name.to_str().is_some_and(|name| {
         name.chars()
             .filter(|c| !is_hfs_ignorable(*c))
-            .map(|c| c.to_ascii_lowercase())
+            .map(fold_to_ascii)
             .eq(reserved.chars())
     })
+}
+
+fn fold_to_ascii(c: char) -> char {
+    match c {
+        '\u{17f}' => 's',
+        '\u{212a}' => 'k',
+        _ => c.to_ascii_lowercase(),
+    }
 }
 
 fn is_hfs_ignorable(c: char) -> bool {

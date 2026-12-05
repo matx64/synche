@@ -732,10 +732,12 @@ fn run_t5_row(name: &str) {
                 ".GIT/config",
                 "a/.Git/HEAD",
                 "a/.g\u{200c}it/HEAD",
+                "a/.gi\u{200f}t/HEAD",
                 "\u{202a}.git/config",
                 ".GIT\u{206f}",
                 ".Synche/folder.toml",
                 ".syn\u{feff}che/folder.toml",
+                ".\u{17f}ynche/folder.toml",
             ] {
                 let path = RelativePath::try_new(rel).expect("path");
                 assert!(
@@ -2390,6 +2392,7 @@ async fn run_t6_row(name: &str) {
                     "sub/.g\u{200c}it/config",
                     ".Synche/folder.toml",
                     ".syn\u{feff}che/folder.toml",
+                    ".\u{17f}ynche/folder.toml",
                 ];
                 let mut batch = vec![hashless, oversize];
                 batch.extend(reserved.map(|rel| {
@@ -2401,7 +2404,7 @@ async fn run_t6_row(name: &str) {
                         env.peer,
                     )
                 }));
-                assert_eq!(env.apply_batch(batch).await, 6);
+                assert_eq!(env.apply_batch(batch).await, 7);
                 assert!(env.stored_file("wide.txt").await.is_none());
                 for rel in reserved {
                     assert!(env.stored_file(rel).await.is_none(), "{rel:?}");
