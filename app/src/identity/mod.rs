@@ -28,6 +28,8 @@ const KEY_TEMP_SUFFIX: &str = ".tmp";
 pub enum KeyError {
     #[error("device key file is corrupt")]
     Corrupt,
+    #[error("the OS random source is unavailable")]
+    Entropy,
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -41,7 +43,7 @@ pub struct DeviceKey {
 impl DeviceKey {
     pub fn generate() -> Self {
         let mut secret = [0u8; KEY_LEN];
-        fill_random(&mut secret).expect("OS entropy is unavailable");
+        fill_random(&mut secret).expect("the OS random source cannot fail once booted");
         Self::from_secret(secret)
     }
 
@@ -139,7 +141,7 @@ impl store::Signer for DeviceKey {
 
 pub fn fresh_instance() -> [u8; 16] {
     let mut out = [0u8; 16];
-    fill_random(&mut out).expect("OS entropy is unavailable");
+    fill_random(&mut out).expect("the OS random source cannot fail once booted");
     out
 }
 
@@ -153,7 +155,7 @@ pub async fn load_or_create_api_token(data_dir: &Path) -> Result<[u8; TOKEN_LEN]
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let mut token = [0u8; TOKEN_LEN];
-            fill_random(&mut token).map_err(|_| KeyError::Corrupt)?;
+            fill_random(&mut token).map_err(|_| KeyError::Entropy)?;
             write_token(&path, &token).await?;
             Ok(token)
         }

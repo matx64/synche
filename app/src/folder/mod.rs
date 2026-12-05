@@ -20,6 +20,7 @@ mod tests;
 
 use crate::model::{DeviceId, FolderId};
 use crate::util::paths::RelativePath;
+use crate::util::sync::{MutexExt, RwLockExt};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -210,9 +211,7 @@ impl FolderCtx {
     }
 
     pub fn push_hints(&self, rescan: bool, paths: impl IntoIterator<Item = RelativePath>) {
-        let Ok(mut buffer) = self.hints.lock() else {
-            return;
-        };
+        let mut buffer = self.hints.locked();
         buffer.rescan |= rescan;
         for path in paths {
             if buffer.rescan {
@@ -229,10 +228,7 @@ impl FolderCtx {
     }
 
     pub fn take_hints(&self) -> HintBuffer {
-        self.hints
-            .lock()
-            .map(|mut buffer| std::mem::take(&mut *buffer))
-            .unwrap_or_default()
+        std::mem::take(&mut *self.hints.locked())
     }
 
     pub fn note_watch_limit(&self) {
@@ -244,30 +240,21 @@ impl FolderCtx {
     }
 
     pub fn has_hints(&self) -> bool {
-        self.hints
-            .lock()
-            .map(|buffer| !buffer.is_empty())
-            .unwrap_or(false)
+        !self.hints.locked().is_empty()
     }
 
     pub fn shared(&self, peer: &DeviceId) -> bool {
-        self.shared_with
-            .read()
-            .map(|s| s.contains(peer))
-            .unwrap_or(false)
+        self.shared_with.reading().contains(peer)
     }
 
     pub fn set_shared(&self, peer: DeviceId, on: bool) {
-        let changed = if let Ok(mut set) = self.shared_with.write() {
-            let was = set.contains(&peer);
+        let changed = {
+            let mut set = self.shared_with.writing();
             if on {
-                set.insert(peer);
+                set.insert(peer)
             } else {
-                set.remove(&peer);
+                set.remove(&peer)
             }
-            was != on
-        } else {
-            false
         };
         if changed {
             self.bump_epoch();
@@ -275,10 +262,7 @@ impl FolderCtx {
     }
 
     pub fn peers(&self) -> Vec<DeviceId> {
-        self.shared_with
-            .read()
-            .map(|set| set.iter().copied().collect())
-            .unwrap_or_default()
+        self.shared_with.reading().iter().copied().collect()
     }
 
     pub fn status(&self) -> FolderStatus {
@@ -392,9 +376,7 @@ impl FolderRegistry {
     }
 
     pub fn claim_resync(&self, peer: DeviceId, revision: u64) -> bool {
-        let Ok(mut resynced) = self.resynced.lock() else {
-            return false;
-        };
+        let mut resynced = self.resynced.locked();
         if resynced.get(&peer).is_some_and(|last| *last >= revision) {
             return false;
         }
@@ -408,55 +390,34 @@ impl FolderRegistry {
 
     pub fn register(&self, ctx: Arc<FolderCtx>) {
         let _ = ctx.changes.set(self.changes.clone());
-        if let Ok(mut folders) = self.folders.write() {
-            folders.insert(ctx.spec.folder_id, ctx);
-        }
+        self.folders.writing().insert(ctx.spec.folder_id, ctx);
         self.changes.send_modify(|revision| *revision += 1);
     }
 
     pub fn register_sender(&self, folder_id: FolderId, sender: mpsc::Sender<FolderMsg>) {
-        if let Ok(mut senders) = self.senders.write() {
-            senders.insert(folder_id, sender);
-        }
+        self.senders.writing().insert(folder_id, sender);
     }
 
     pub fn sender(&self, folder_id: FolderId) -> Option<mpsc::Sender<FolderMsg>> {
-        self.senders
-            .read()
-            .ok()
-            .and_then(|s| s.get(&folder_id).cloned())
+        self.senders.reading().get(&folder_id).cloned()
     }
 
     pub fn all_senders(&self) -> Vec<mpsc::Sender<FolderMsg>> {
-        self.senders
-            .read()
-            .ok()
-            .map(|s| s.values().cloned().collect())
-            .unwrap_or_default()
+        self.senders.reading().values().cloned().collect()
     }
 
     pub fn remove(&self, folder_id: FolderId) {
-        if let Ok(mut folders) = self.folders.write() {
-            folders.remove(&folder_id);
-        }
-        if let Ok(mut senders) = self.senders.write() {
-            senders.remove(&folder_id);
-        }
+        self.folders.writing().remove(&folder_id);
+        self.senders.writing().remove(&folder_id);
         self.changes.send_modify(|revision| *revision += 1);
     }
 
     pub fn get(&self, folder_id: FolderId) -> Option<Arc<FolderCtx>> {
-        self.folders
-            .read()
-            .ok()
-            .and_then(|f| f.get(&folder_id).cloned())
+        self.folders.reading().get(&folder_id).cloned()
     }
 
     pub fn all(&self) -> Vec<Arc<FolderCtx>> {
-        self.folders
-            .read()
-            .map(|f| f.values().cloned().collect())
-            .unwrap_or_default()
+        self.folders.reading().values().cloned().collect()
     }
 }
 

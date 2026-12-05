@@ -21,6 +21,7 @@ use crate::net::session::{SessionConfig, SessionDeps};
 use crate::net::session_types::CloseSignal;
 use crate::store::{Store, StoreError, StoreLimits};
 use crate::util::paths::{RelativePath, device_id_text, short_id};
+use crate::util::sync::MutexExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -151,9 +152,7 @@ impl Fleet {
                     tracing::info!("folder {} ({}) started", row.name, row.folder_id);
                     self.handles.insert(row.folder_id, handle);
                     self.backoff.remove(&row.folder_id);
-                    if let Ok(mut crashed) = deps.crashed.lock() {
-                        crashed.remove(&row.folder_id);
-                    }
+                    deps.crashed.locked().remove(&row.folder_id);
                 }
                 Err(e) => {
                     self.schedule_restart(deps, row.folder_id, format!("start failed: {e}"))
@@ -183,9 +182,7 @@ impl Fleet {
             .cloned()
             .unwrap_or_else(|| id.to_string());
         tracing::warn!("folder {name} ({id}): {reason}");
-        if let Ok(mut crashed) = deps.crashed.lock() {
-            crashed.insert(id, "folder error".to_string());
-        }
+        deps.crashed.locked().insert(id, "folder error".to_string());
         let delay = self
             .backoff
             .get(&id)
@@ -240,9 +237,7 @@ impl Fleet {
                     tracing::info!("folder {name} ({id}) restarted");
                     self.handles.insert(id, handle);
                     self.backoff.remove(&id);
-                    if let Ok(mut crashed) = deps.crashed.lock() {
-                        crashed.remove(&id);
-                    }
+                    deps.crashed.locked().remove(&id);
                 }
                 Err(e) => {
                     self.schedule_restart(deps, id, format!("restart failed: {e}"))
@@ -583,10 +578,7 @@ async fn observe(
         let now = now_unix_ms();
         let connected: HashSet<DeviceId> = deps.sessions.live_keys().into_iter().collect();
         for device in connected.difference(&live) {
-            let candidates = book
-                .lock()
-                .expect("address book lock")
-                .candidates(device, now);
+            let candidates = book.locked().candidates(device, now);
             let _ = events
                 .send(SseEvent::DeviceConnected {
                     device: device_id_text(*device),
@@ -967,11 +959,17 @@ async fn signal_watcher(close_signal: CloseSignal) {
     use tokio::signal;
     #[cfg(unix)]
     {
-        let mut term = signal::unix::signal(signal::unix::SignalKind::terminate())
-            .expect("SIGTERM handler installs");
-        tokio::select! {
-            _ = signal::ctrl_c() => {}
-            _ = term.recv() => {}
+        match signal::unix::signal(signal::unix::SignalKind::terminate()) {
+            Ok(mut term) => {
+                tokio::select! {
+                    _ = signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            Err(e) => {
+                tracing::warn!("could not watch for SIGTERM: {e}");
+                let _ = signal::ctrl_c().await;
+            }
         }
     }
     #[cfg(not(unix))]

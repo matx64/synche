@@ -1,4 +1,5 @@
 use crate::identity::TOKEN_LEN;
+use crate::util::sync::MutexExt;
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode, header},
@@ -48,7 +49,7 @@ impl Auth {
     }
 
     pub fn issue(&self, now_ms: i64) -> Option<String> {
-        let mut tickets = self.tickets.lock().expect("ticket lock");
+        let mut tickets = self.tickets.locked();
         tickets.retain(|ticket| now_ms - ticket.at_ms < TICKET_TTL_MS);
         if tickets.len() >= MAX_LIVE_TICKETS {
             return None;
@@ -69,7 +70,7 @@ impl Auth {
         if bytes.len() != TICKET_BYTES {
             return Redeem::Unknown;
         }
-        let mut tickets = self.tickets.lock().expect("ticket lock");
+        let mut tickets = self.tickets.locked();
         tickets.retain(|ticket| now_ms - ticket.at_ms < TICKET_TTL_MS);
         let mut found = None;
         for (position, ticket) in tickets.iter().enumerate() {
@@ -93,31 +94,33 @@ impl Auth {
         if bytes.len() != TICKET_BYTES {
             return false;
         }
-        let tickets = self.tickets.lock().expect("ticket lock");
+        let tickets = self.tickets.locked();
         tickets.iter().any(|ticket| {
             constant_time_eq(&bytes, &ticket.value) && now_ms - ticket.at_ms < TICKET_TTL_MS
         })
     }
 
-    pub fn new_cookie(&self, port: u16) -> String {
+    pub fn new_cookie(&self, port: u16) -> Option<String> {
         let mut value = [0u8; 32];
-        getrandom::fill(&mut value).expect("OS entropy is unavailable");
+        getrandom::fill(&mut value).ok()?;
         let text = hex_encode(&value);
         {
-            let mut sessions = self.sessions.lock().expect("session lock");
+            let mut sessions = self.sessions.locked();
             if sessions.len() >= MAX_LIVE_SESSIONS {
                 sessions.remove(0);
             }
             sessions.push(text.clone());
         }
-        format!("{COOKIE_PREFIX}{port}={text}; HttpOnly; SameSite=Strict; Path=/")
+        Some(format!(
+            "{COOKIE_PREFIX}{port}={text}; HttpOnly; SameSite=Strict; Path=/"
+        ))
     }
 
     pub fn cookie_valid(&self, headers: &HeaderMap, port: u16) -> bool {
         let Some(value) = cookie_value(headers, port) else {
             return false;
         };
-        let sessions = self.sessions.lock().expect("session lock");
+        let sessions = self.sessions.locked();
         sessions.iter().any(|known| {
             known.len() == value.len() && constant_time_eq(known.as_bytes(), value.as_bytes())
         })
@@ -194,7 +197,7 @@ pub async fn issue_ticket(
     match state.auth.issue(now) {
         Some(ticket) => axum::Json(json!({ "ticket": ticket })).into_response(),
         None => error(
-            StatusCode::from_u16(429).expect("429 is a valid status code"),
+            StatusCode::TOO_MANY_REQUESTS,
             "ticket_cap",
             "Too many live tickets; wait a minute and try again.",
         ),
@@ -235,18 +238,21 @@ pub async fn redeem(
         None => Redeem::Unknown,
     };
     match outcome {
-        Redeem::Ok => {
-            let mut response = Response::builder()
-                .status(StatusCode::SEE_OTHER)
-                .header(header::LOCATION, "/")
-                .body(axum::body::Body::empty())
-                .expect("static redirect response builds");
-            let cookie = state.auth.new_cookie(state.http_port);
-            if let Ok(value) = header::HeaderValue::from_str(&cookie) {
-                response.headers_mut().append(header::SET_COOKIE, value);
-            }
-            response
-        }
+        Redeem::Ok => match state.auth.new_cookie(state.http_port) {
+            Some(cookie) => (
+                StatusCode::SEE_OTHER,
+                [
+                    (header::LOCATION, "/".to_string()),
+                    (header::SET_COOKIE, cookie),
+                ],
+            )
+                .into_response(),
+            None => error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "entropy",
+                "The OS random source is unavailable; run synche open again.",
+            ),
+        },
         Redeem::Unknown => error(
             StatusCode::UNAUTHORIZED,
             "bad_ticket",

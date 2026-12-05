@@ -118,18 +118,19 @@ impl FolderActor {
         stat: Option<StatInfo>,
         bs: &mut BatchState,
     ) -> Result<IndexRow, DrawFail> {
-        let content = match &stat {
-            Some(stat) => Some(
-                self.disk_content(path, stat)
+        let present = match stat {
+            Some(stat) => {
+                let content = self
+                    .disk_content(path, &stat)
                     .await
-                    .map_err(DrawFail::Other)?,
-            ),
+                    .map_err(DrawFail::Other)?;
+                Some((stat, content))
+            }
             None => None,
         };
         let (replica, counter) = self.take_draw_or_error().await?;
-        match stat {
-            Some(stat) => {
-                let content = content.expect("content read for a present file");
+        match present {
+            Some((stat, content)) => {
                 let existing = self.read_row(path, bs).await;
                 let version = existing
                     .as_ref()
@@ -233,8 +234,8 @@ impl FolderActor {
     }
 
     fn persist_authored(authored: IndexRow, bs: &mut BatchState) -> Recheck {
-        bs.write_row(authored);
-        Recheck::Authored(Box::new(bs.row_writes.last().expect("authored").clone()))
+        bs.write_row(authored.clone());
+        Recheck::Authored(Box::new(authored))
     }
 
     async fn disk_content(

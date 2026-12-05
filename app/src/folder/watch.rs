@@ -1,9 +1,10 @@
 use super::{FolderCtx, FolderMsg};
+use crate::util::sync::MutexExt;
 use notify_debouncer_full::{DebounceEventResult, Debouncer, RecommendedCache};
 use std::collections::HashSet;
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::mpsc;
 
@@ -25,12 +26,8 @@ impl WatchHandle {
         if self.recursive {
             return;
         }
-        let Ok(mut debouncer) = self.debouncer.lock() else {
-            return;
-        };
-        let Ok(mut watched) = self.watched.lock() else {
-            return;
-        };
+        let mut debouncer = self.debouncer.locked();
+        let mut watched = self.watched.locked();
         let mut wanted: Vec<PathBuf> = found_dirs.to_vec();
         if prune {
             wanted.push(self.root.clone());
@@ -67,10 +64,10 @@ impl WatchHandle {
 
     pub(crate) fn stop(self) {
         if let Ok(mutex) = Arc::try_unwrap(self.debouncer) {
-            let debouncer = mutex.into_inner().ok();
-            if let Some(debouncer) = debouncer {
-                debouncer.stop();
-            }
+            mutex
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner)
+                .stop();
         }
     }
 }

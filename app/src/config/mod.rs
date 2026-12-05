@@ -10,10 +10,11 @@ use toml_edit::{DocumentMut, Item, Table, TableLike, Value, value};
 
 fn section_mut<'a>(doc: &'a mut DocumentMut, name: &str) -> &'a mut dyn TableLike {
     let item = doc.entry(name).or_insert(Item::Table(Table::new()));
-    if item.as_table_like_mut().is_none() {
+    if !item.is_table_like() {
         *item = Item::Table(Table::new());
     }
-    item.as_table_like_mut().expect("the section is a table")
+    item.as_table_like_mut()
+        .expect("any non-table item was just replaced by a table")
 }
 
 const CONFIG_FILE: &str = "config.toml";
@@ -79,7 +80,7 @@ pub enum RelayChoice {
 }
 
 impl RelayChoice {
-    fn parse(text: &str) -> Result<Self, ConfigError> {
+    pub fn parse(text: &str) -> Result<Self, ConfigError> {
         match text {
             "off" => Ok(Self::Off),
             "n0" => Ok(Self::N0),
@@ -278,7 +279,7 @@ impl ConfigDoc {
         table.set_position(self.config.devices.len() as isize);
         self.doc["device"]
             .as_array_of_tables_mut()
-            .expect("device key just created or already an array of tables")
+            .expect("load rejects a non-array device key and a missing one was just inserted")
             .push(table);
         self.config.devices.push(TrustedDevice {
             id,
@@ -322,7 +323,7 @@ impl ConfigDoc {
         table.insert("revoked_at", value(revoked_at));
         self.doc["revoked"]
             .as_array_of_tables_mut()
-            .expect("revoked key just created or already an array of tables")
+            .expect("load rejects a non-array revoked key and a missing one was just inserted")
             .push(table);
         self.config.revoked.push(RevokedDevice {
             id,

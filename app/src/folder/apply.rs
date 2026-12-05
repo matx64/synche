@@ -1245,26 +1245,26 @@ fn copy_hash_of(file: &FileInfo) -> Option<ContentHash> {
 }
 
 pub(crate) fn map_compare(local: Option<IndexRow>, row: FileInfo) -> Compared {
-    let raw = match &local {
-        None => Cmp::Dominates,
-        Some(local) => row.compare(&local.file),
+    let Some(current) = local else {
+        return Compared::Dominates {
+            merged: row,
+            local_now: None,
+            sig: None,
+        };
     };
-    match raw {
-        Cmp::Equal => match merge_equal(&local.expect("equal requires a local row").file, &row) {
+    match row.compare(&current.file) {
+        Cmp::Equal => match merge_equal(&current.file, &row) {
             Some(merged) => Compared::EqualWrite { merged },
             None => Compared::EqualNothing,
         },
         Cmp::Dominated => Compared::Dominated,
         Cmp::Dominates => Compared::Dominates {
-            merged: match &local {
-                Some(local) => crate::model::accept_dominates(&local.file, &row),
-                None => row,
-            },
-            local_now: local,
+            merged: crate::model::accept_dominates(&current.file, &row),
+            local_now: Some(current),
             sig: None,
         },
         Cmp::Concurrent => Compared::Concurrent {
-            local_now: local,
+            local_now: Some(current),
             sig: None,
         },
     }

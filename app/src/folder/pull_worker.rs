@@ -9,6 +9,7 @@ use crate::net::registry::SessionSet;
 use crate::net::transfer::{PullError, TRANSFER_CHUNK, pull};
 use crate::store::Store;
 use crate::util::hash::ContentHash;
+use crate::util::sync::MutexExt;
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -77,9 +78,10 @@ impl Puller for PullWorker {
     }
 
     fn forget(&self, folder: FolderId, peer: DeviceId) {
-        if let Ok(mut skips) = self.state.skips.lock() {
-            skips.retain(|(skipped, _, from)| *skipped != folder || *from != peer);
-        }
+        self.state
+            .skips
+            .locked()
+            .retain(|(skipped, _, from)| *skipped != folder || *from != peer);
     }
 }
 
@@ -129,9 +131,7 @@ struct PeerSlot<'a> {
 
 impl Drop for PeerSlot<'_> {
     fn drop(&mut self) {
-        if let Ok(mut outstanding) = self.state.outstanding.lock()
-            && let Some(count) = outstanding.get_mut(&self.peer)
-        {
+        if let Some(count) = self.state.outstanding.locked().get_mut(&self.peer) {
             *count = count.saturating_sub(1);
         }
         self.state.released.notify_waiters();
@@ -157,20 +157,12 @@ fn choose<'a>(
         .live_keys()
         .into_iter()
         .filter(|peer| ctx.shared(peer) && !tried.contains(peer))
-        .filter(|peer| {
-            state
-                .skips
-                .lock()
-                .map(|skips| !skips.contains(&(folder, *hash, *peer)))
-                .unwrap_or(true)
-        })
+        .filter(|peer| !state.skips.locked().contains(&(folder, *hash, *peer)))
         .collect();
     if candidates.is_empty() {
         return Choice::Exhausted;
     }
-    let Ok(mut outstanding) = state.outstanding.lock() else {
-        return Choice::Exhausted;
-    };
+    let mut outstanding = state.outstanding.locked();
     let best = candidates
         .into_iter()
         .map(|peer| (peer, outstanding.get(&peer).copied().unwrap_or(0)))
@@ -222,9 +214,7 @@ async fn fetch(state: &WorkerState, ctx: &Arc<FolderCtx>, job: &Job) -> Result<P
         match pull_once(link.as_ref(), job, &hash, &tmp, &part).await {
             Ok(()) => return Ok(part),
             Err(PullError::NotAvailable) => {
-                if let Ok(mut skips) = state.skips.lock() {
-                    skips.insert((job.folder, hash, peer));
-                }
+                state.skips.locked().insert((job.folder, hash, peer));
             }
             Err(PullError::HashMismatch) => {
                 let _ = tokio::fs::remove_file(&part).await;

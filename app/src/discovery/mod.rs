@@ -10,6 +10,7 @@ pub use book::{AddressBook, Candidate, LanPeer, Source};
 pub use dialer::{DialCommand, DialedLink, DialerDeps, DialerHandle};
 pub use tailscale::LocalWhois;
 
+use crate::util::sync::MutexExt;
 use std::sync::{Arc, Mutex};
 
 pub type SharedBook = Arc<Mutex<AddressBook>>;
@@ -25,7 +26,7 @@ pub struct StaticFeed {
 }
 
 pub fn feed_static(book: &SharedBook, devices: &[crate::config::TrustedDevice]) -> StaticFeed {
-    let mut book = book.lock().expect("address book lock");
+    let mut book = book.locked();
     let mut feed = StaticFeed::default();
     for device in devices {
         let report = book.set_static(device.id, &device.addresses);
@@ -44,7 +45,7 @@ pub async fn load_seen(
     store: &crate::store::Store,
 ) -> Result<(), crate::store::StoreError> {
     let rows = store.all_device_seen().await?;
-    let mut book = book.lock().expect("address book lock");
+    let mut book = book.locked();
     for row in rows {
         book.load_seen(
             row.device,

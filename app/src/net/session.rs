@@ -14,6 +14,7 @@ pub use super::transfer::{
 use crate::identity::{Admission, ConnPath, TrustStore, fresh_instance, now_unix_ms};
 use crate::model::{DeviceId, FolderId};
 use crate::store::{Store, VerifiedRecord};
+use crate::util::sync::MutexExt;
 use async_trait::async_trait;
 use std::collections::HashSet;
 use std::io;
@@ -87,7 +88,7 @@ impl RecordsPending {
     }
 
     fn extend(&self, replicas: &[crate::model::ReplicaId]) {
-        let mut set = self.set.lock().unwrap();
+        let mut set = self.set.locked();
         for replica in replicas {
             if !set.contains(replica) {
                 set.push(*replica);
@@ -96,7 +97,7 @@ impl RecordsPending {
     }
 
     fn take(&self) -> Vec<crate::model::ReplicaId> {
-        std::mem::take(&mut self.set.lock().unwrap())
+        std::mem::take(&mut self.set.locked())
     }
 }
 
@@ -211,46 +212,25 @@ impl FrameWriter {
     }
 }
 
-#[derive(Default)]
 struct Control {
-    writer: Option<FrameWriter>,
-    rx: Option<BoxRecv>,
+    writer: FrameWriter,
+    rx: BoxRecv,
 }
 
 impl Control {
     fn new(tx: BoxSend, rx: BoxRecv) -> Self {
         Self {
-            writer: Some(spawn_writer(tx)),
-            rx: Some(rx),
+            writer: spawn_writer(tx),
+            rx,
         }
     }
 
-    fn writer(&self) -> &FrameWriter {
-        self.writer.as_ref().expect("control send side is present")
-    }
-
-    fn take_writer(&mut self) -> Option<FrameWriter> {
-        self.writer.take()
-    }
-
-    fn done_handle(&self) -> watch::Receiver<bool> {
-        self.writer().done.clone()
-    }
-
-    fn take_rx(&mut self) -> Option<BoxRecv> {
-        self.rx.take()
-    }
-
     async fn send<T: serde::Serialize>(&mut self, tag: u8, msg: &T) -> Result<(), CodecError> {
-        self.writer().send(tag, msg).await
+        self.writer.send(tag, msg).await
     }
 
     async fn recv(&mut self) -> Result<ControlMsg, CodecError> {
-        let rx = self
-            .rx
-            .as_mut()
-            .expect("control receive side is still owned");
-        let (tag, payload) = codec::read_frame(rx).await?;
+        let (tag, payload) = codec::read_frame(&mut self.rx).await?;
         ControlMsg::decode(tag, &payload)
     }
 }
@@ -323,10 +303,9 @@ pub async fn run(
             return end;
         }
     };
-    let done = control.done_handle();
-    end = exchange(&mut control, &remote, &deps, claim, greeting, &rt, resyncs).await;
+    let done = control.writer.done.clone();
+    end = exchange(control, &remote, &deps, claim, greeting, &rt, resyncs).await;
     acceptor.abort();
-    drop(control);
     let deadline = *rt.closing_at.get_or_init(|| Instant::now() + CLOSE_DRAIN);
     let _ = timeout_at(deadline, wait_writer_done(&done)).await;
     link.close();
@@ -363,10 +342,13 @@ fn spawn_stream_acceptor(
     })
 }
 
-async fn shutdown_session(mut control: Control, link: &Arc<dyn Link>) {
-    if let Some(done) = control.take_writer().map(|writer| writer.done) {
-        let _ = timeout(CLOSE_DRAIN, wait_writer_done(&done)).await;
-    }
+async fn shutdown_session(control: Control, link: &Arc<dyn Link>) {
+    let Control {
+        writer: FrameWriter { queue, done },
+        rx: _rx,
+    } = control;
+    drop(queue);
+    let _ = timeout(CLOSE_DRAIN, wait_writer_done(&done)).await;
     link.close();
 }
 
@@ -510,7 +492,7 @@ fn failed_with(failed: &mut SessionEnd, problem: String) -> SessionEnd {
 }
 
 async fn send_close(control: &mut Control, close: Close) -> Option<Close> {
-    match control.writer().send(TAG_CLOSE, &close).await {
+    match control.writer.send(TAG_CLOSE, &close).await {
         Ok(()) => Some(close),
         Err(_) => None,
     }
@@ -597,7 +579,7 @@ async fn pre_steady(
 }
 
 async fn exchange(
-    control: &mut Control,
+    mut control: Control,
     remote: &DeviceId,
     deps: &SessionDeps,
     claim: ClaimHandle,
@@ -606,7 +588,7 @@ async fn exchange(
     resyncs: Option<broadcast::Receiver<DeviceId>>,
 ) -> SessionEnd {
     let pre = tokio::select! {
-        result = pre_steady(control, remote, deps, rt, greeting) => Ok(result),
+        result = pre_steady(&mut control, remote, deps, rt, greeting) => Ok(result),
         close = rt.close_signal.wait() => Err(close),
         close = deps.close_signal.wait() => Err(close),
         eject = claim.ejected() => Err(eject),
@@ -617,7 +599,7 @@ async fn exchange(
         Err(close) => {
             rt.close_signal.signal(close);
             let deadline = *rt.closing_at.get_or_init(|| Instant::now() + CLOSE_DRAIN);
-            let sent = match timeout_at(deadline, control.writer().send(TAG_CLOSE, &close)).await {
+            let sent = match timeout_at(deadline, control.writer.send(TAG_CLOSE, &close)).await {
                 Ok(Ok(())) => Some(close),
                 _ => None,
             };
@@ -627,12 +609,7 @@ async fn exchange(
             };
         }
     };
-    let Some(writer) = control.take_writer() else {
-        return SessionEnd {
-            problem: Some("control send side already taken".to_string()),
-            ..SessionEnd::default()
-        };
-    };
+    let Control { writer, rx } = control;
     let state = Exchange::new(ExchangeArgs {
         remote: *remote,
         store: deps.store.clone(),
@@ -656,7 +633,7 @@ async fn exchange(
     let publisher = tokio::spawn(peer.exchange.clone().run());
     let end = steady_loop(
         writer,
-        control.take_rx(),
+        rx,
         deps,
         rt,
         claim,
@@ -683,7 +660,7 @@ struct SteadyWatches {
 
 async fn steady_loop(
     writer: FrameWriter,
-    rx: Option<BoxRecv>,
+    rx: BoxRecv,
     deps: &SessionDeps,
     rt: &SessionRuntime,
     claim: ClaimHandle,
@@ -692,11 +669,6 @@ async fn steady_loop(
 ) -> SessionEnd {
     let mut end = SessionEnd::default();
     let remote = rt.remote;
-    let Some(rx) = rx else {
-        end.problem = Some("control receive side already taken".to_string());
-        peer.exchange.cancel_senders();
-        return end;
-    };
     let (frame_tx, mut frame_rx) = mpsc::channel::<Result<ControlMsg, CodecError>>(1);
     let reader = tokio::spawn(async move {
         let mut rx = rx;

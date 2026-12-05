@@ -253,13 +253,13 @@ pub async fn adopt_after_confirmation(
     Ok((adoption_id, index_id))
 }
 
-fn random_u128() -> Option<u128> {
+pub(crate) fn random_u128() -> Option<u128> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).ok()?;
     Some(u128::from_be_bytes(bytes))
 }
 
-fn random_u64() -> Option<u64> {
+pub(crate) fn random_u64() -> Option<u64> {
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).ok()?;
     let value = u64::from_be_bytes(bytes);

@@ -5,6 +5,7 @@ use crate::folder::sys::{
 use crate::model::FileInfo;
 use crate::util::hash::{ContentHash, FileSignature};
 use crate::util::paths::RelativePath;
+use crate::util::sync::MutexExt;
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -271,14 +272,12 @@ fn case_insensitive_volume(root: &Path, dir: &Path) -> bool {
         return false;
     };
     let cache = CACHE.get_or_init(Default::default);
-    if let Ok(map) = cache.lock()
-        && let Some(known) = map.get(&dev)
-    {
+    if let Some(known) = cache.locked().get(&dev) {
         return *known;
     }
     let probed = probe_case_insensitive(&root.join(".synche/tmp"));
-    if let (Some(value), Ok(mut map)) = (probed, cache.lock()) {
-        map.insert(dev, value);
+    if let Some(value) = probed {
+        cache.locked().insert(dev, value);
     }
     probed.unwrap_or(false)
 }

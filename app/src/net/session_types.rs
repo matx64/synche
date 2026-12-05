@@ -1,4 +1,5 @@
 use super::messages::Close;
+use crate::util::sync::MutexExt;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -31,7 +32,7 @@ pub struct CloseSignal {
 impl CloseSignal {
     pub fn signal(&self, close: Close) {
         {
-            let mut reason = self.reason.lock().expect("close signal lock");
+            let mut reason = self.reason.locked();
             if reason.is_none() {
                 *reason = Some(close);
             }
@@ -40,7 +41,7 @@ impl CloseSignal {
     }
 
     pub fn peek(&self) -> Option<Close> {
-        *self.reason.lock().expect("close signal lock")
+        *self.reason.locked()
     }
 
     pub async fn wait(&self) -> Close {

@@ -54,7 +54,7 @@ app/src/
   store/               sqlx SQLite, schema v1, verified records, sent-progress, tombstones
   model/               FileInfo, Version, ReplicaRecord, compare/merge, hostile-peer rules
   util/                paths (RelativePath, conflict names, z-base-32 ids), hash (BLAKE3),
-                       dirs (SyncheDirs), logging
+                       dirs (SyncheDirs), logging, sync (std lock accessors)
   http/                axum server (guard, token gate), api handlers, SSE, assets, GUI
   sim/                 in-memory link + harness + T9 table (cfg(test))
 ```
@@ -87,6 +87,8 @@ Folder shares live in the store (`shares` table) and in each folder ctx (`set_sh
 
 ### Key single sources (do not fork)
 
+- Std lock poisoning: `util::sync` (`locked` / `reading` / `writing`) recovers the guard; critical sections stay plain in-memory mutation. No `lock().expect`, `lock().unwrap`, or silent skip on poison.
+- `unwrap` / `expect` on runtime paths: only for cases that cannot fail, as `expect("<why>")`; input, I/O and peer data return errors.
 - Conflict copy names: `util::paths::conflict_file_name` / `is_conflict_file` / `conflict_origin`.
 - Content hash + signature retry: `util::hash`.
 - Version compare/merge and the hostile-peer rules: `model`.

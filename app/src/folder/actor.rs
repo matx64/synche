@@ -740,8 +740,9 @@ impl FolderActor {
     }
 
     pub(crate) async fn adopt_folder(&mut self, generation: u64) -> Result<(), String> {
-        let adoption = new_random_u128();
-        let index_id = new_random_u64();
+        let (Some(adoption), Some(index_id)) = (marker::random_u128(), marker::random_u64()) else {
+            return Err("the OS random source is unavailable".to_string());
+        };
         let marker_file = marker::Marker::new(self.folder_id(), adoption, generation);
         self.write_marker(marker_file)
             .await
@@ -809,16 +810,4 @@ impl Drop for StagedGuard {
 pub(crate) enum DrawError {
     Holdoff,
     Store(crate::store::StoreError),
-}
-
-fn new_random_u128() -> u128 {
-    let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).expect("getrandom availability");
-    u128::from_le_bytes(bytes)
-}
-
-fn new_random_u64() -> u64 {
-    let mut bytes = [0u8; 8];
-    getrandom::fill(&mut bytes).expect("getrandom availability");
-    u64::from_le_bytes(bytes)
 }
