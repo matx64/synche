@@ -11,7 +11,9 @@ use super::{
     SpawnArgs,
 };
 use crate::identity::{DeviceKey, NoWhois, TrustStore, now_unix_ms};
-use crate::model::{DeviceId, FileInfo, FolderId, Kind, ReplicaId, ReplicaRecord, Version};
+use crate::model::{
+    DeviceId, FileInfo, FolderId, Kind, MAX_AXES, ReplicaId, ReplicaRecord, Version,
+};
 use crate::net::messages::IndexBatch;
 use crate::store::VerifiedRecord;
 use crate::store::{FileWrite, Store, StoreLimits};
@@ -686,6 +688,7 @@ const T6_ROWS: &[&str] = &[
     "symlink conflict copy waits for the holdoff",
     "merged copy rewrite keeps the origin behind it",
     "restore recheck treats a missing file as absent",
+    "a full version vector is an item error, never a wider row",
 ];
 
 #[tokio::test]
@@ -1176,6 +1179,60 @@ async fn run_t6_row(name: &str) {
                     origin_after.seq > copy_after.seq,
                     "the origin must be re-written after the copy"
                 );
+            })
+            .await
+        }
+        "a full version vector is an item error, never a wider row" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let full = Version::from_pairs((1..=MAX_AXES as u64).map(|a| (a, 1)).collect());
+                let origin = RelativePath::try_new("merged.txt").expect("path");
+                let copy = origin
+                    .conflict_file_name(999, &env.device, &hash(b"COPY"), None)
+                    .expect("copy name");
+                for (path, content) in [
+                    ("edited.txt", b"OLD".as_slice()),
+                    (origin.as_str(), b"MINE"),
+                    (copy.as_str(), b"COPY"),
+                ] {
+                    env.seed_file(path, content, full.clone(), env.peer, 1_000, false)
+                        .await;
+                }
+                std::fs::write(env.abs("edited.txt"), b"NEWER").expect("edit");
+                std::fs::write(env.abs("fresh.txt"), b"FRESH").expect("fresh");
+                env.settle().await;
+                let edited = env.stored_file("edited.txt").await.expect("row");
+                assert_eq!(edited.version, full, "authoring never widens a full row");
+                assert_eq!(edited.hash, Some(hash(b"OLD")));
+                assert!(env.actor.item_errors.contains_key(&edited.path));
+                assert!(env.stored_file("fresh.txt").await.is_some());
+
+                for content in [b"MINE".as_slice(), b"THEIRS"] {
+                    let mut remote = env.file(
+                        origin.as_str(),
+                        Kind::File,
+                        fld(content.len() as u64, Some(hash(content)), false),
+                        env.peer_version(1),
+                        env.peer,
+                    );
+                    remote.mtime_ns = 2_000;
+                    assert_eq!(env.apply_batch(vec![remote]).await, 0);
+                    let row = env.stored_file(origin.as_str()).await.expect("row");
+                    assert_eq!(row.version, full, "merging never widens a full row");
+                    assert_eq!(row.hash, Some(hash(b"MINE")));
+                    assert_eq!(env.need_state(origin.as_str()).as_deref(), Some("failed"));
+                    assert_eq!(env.disk_bytes(origin.as_str()), b"MINE".to_vec());
+                }
+
+                env.actor
+                    .handle_command(ApiCommand::ResolveConflict {
+                        copy_path: copy.clone(),
+                        action: ResolveAction::KeepMine,
+                    })
+                    .await;
+                assert_eq!(env.disk_bytes(copy.as_str()), b"COPY".to_vec());
+                assert!(!env.stored_file(copy.as_str()).await.expect("row").deleted);
+                assert!(env.actor.item_errors.contains_key(&copy));
             })
             .await
         }
@@ -2150,7 +2207,16 @@ async fn run_t6_row(name: &str) {
                     env.peer_version(1),
                     env.peer,
                 );
-                assert_eq!(env.apply_batch(vec![hashless]).await, 1);
+                let wide = Version::from_pairs((0..=MAX_AXES as u64).map(|a| (a, 1)).collect());
+                let oversize = env.file(
+                    "wide.txt",
+                    Kind::File,
+                    fld(1, Some(hash(b"W")), false),
+                    wide,
+                    env.peer,
+                );
+                assert_eq!(env.apply_batch(vec![hashless, oversize]).await, 2);
+                assert!(env.stored_file("wide.txt").await.is_none());
             })
             .await
         }

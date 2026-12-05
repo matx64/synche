@@ -1,5 +1,6 @@
 use super::actor::FolderActor;
 use super::apply::IndexRow;
+use super::author::DrawFail;
 use super::ignore::ChainCache;
 use super::marker::{self, MarkerState, StartDecision};
 use super::resets::RESET_IGNORE;
@@ -8,7 +9,7 @@ use super::walk::{
     has_missing_ancestor, run_walk,
 };
 use crate::folder::sys::{DirHandle, lstat};
-use crate::model::{FileInfo, Kind, Version};
+use crate::model::{FileInfo, Kind, Version, VersionFull};
 use crate::store::StoreError;
 use crate::util::hash::FileSignature;
 use crate::util::paths::RelativePath;
@@ -362,7 +363,8 @@ impl FolderActor {
         flagged_unignore: Vec<(RelativePath, FileInfo, Option<FileSignature>)>,
     ) {
         let full = matches!(scopes, [Scope::All]);
-        self.sync_scan_errors(&walk.item_errors, scopes).await;
+        let mut item_errors = walk.item_errors.clone();
+        let full_row = format!("{SCAN_ERROR_PREFIX}{VersionFull}");
         let completed = !walk
             .warnings
             .iter()
@@ -404,12 +406,17 @@ impl FolderActor {
                 .await
             {
                 Ok(file) => file,
+                Err(DrawFail::Full) => {
+                    item_errors.push((change.path.clone(), full_row.clone()));
+                    continue;
+                }
                 Err(e) => {
                     authoring_failed = true;
                     tracing::warn!(
-                        "folder {}: authoring unavailable at {}: {e}",
+                        "folder {}: authoring unavailable at {}: {}",
                         self.ctx.spec.name,
-                        change.path
+                        change.path,
+                        e.to_message()
                     );
                     continue;
                 }
@@ -426,16 +433,19 @@ impl FolderActor {
             };
             match self.author_tombstone_of(path, *kind, &base_version).await {
                 Ok(file) => rows.push(IndexRow::from_parts(file, None, false)),
+                Err(DrawFail::Full) => item_errors.push((path.clone(), full_row.clone())),
                 Err(e) => {
                     authoring_failed = true;
                     tracing::warn!(
-                        "folder {}: tombstone unavailable at {}: {e}",
+                        "folder {}: tombstone unavailable at {}: {}",
                         self.ctx.spec.name,
-                        path
+                        path,
+                        e.to_message()
                     );
                 }
             }
         }
+        self.sync_scan_errors(&item_errors, scopes).await;
         let authored_paths: HashSet<RelativePath> =
             rows.iter().map(|row| row.file.path.clone()).collect();
         let unflagged = !flagged_unignore.is_empty();
@@ -645,6 +655,7 @@ impl FolderActor {
             }
         }
         tx.commit().await?;
+        self.warn_wide_rows(chunk);
         if final_full_chunk {
             let restored = std::mem::take(&mut self.restore_mode);
             self.pending_root_dev_write = false;
@@ -673,9 +684,11 @@ impl FolderActor {
         base_version: &Version,
         mtime_ns: i64,
         size: u64,
-    ) -> Result<FileInfo, String> {
-        let (replica, counter) = self.draw_author().await.map_err(draw_error_message)?;
-        let version = base_version.author(replica, counter);
+    ) -> Result<FileInfo, DrawFail> {
+        let (replica, counter) = self.draw_author().await.map_err(draw_fail)?;
+        let version = base_version
+            .author(replica, counter)
+            .map_err(|_| DrawFail::Full)?;
         let (hash, symlink_target, executable) = match content {
             StatContent::Regular { hash, executable } => (Some(*hash), None, *executable),
             StatContent::Directory => (None, None, false),
@@ -701,9 +714,11 @@ impl FolderActor {
         path: &RelativePath,
         kind: Kind,
         base_version: &Version,
-    ) -> Result<FileInfo, String> {
-        let (replica, counter) = self.draw_author().await.map_err(draw_error_message)?;
-        let version = base_version.author(replica, counter);
+    ) -> Result<FileInfo, DrawFail> {
+        let (replica, counter) = self.draw_author().await.map_err(draw_fail)?;
+        let version = base_version
+            .author(replica, counter)
+            .map_err(|_| DrawFail::Full)?;
         Ok(FileInfo {
             path: path.clone(),
             kind,
@@ -743,9 +758,9 @@ pub(crate) fn replacement_rank(
     }
 }
 
-fn draw_error_message(error: super::actor::DrawError) -> String {
+fn draw_fail(error: super::actor::DrawError) -> DrawFail {
     match error {
-        super::actor::DrawError::Holdoff => "authoring held off".to_string(),
-        super::actor::DrawError::Store(e) => e.to_string(),
+        super::actor::DrawError::Holdoff => DrawFail::Holdoff,
+        super::actor::DrawError::Store(e) => DrawFail::Other(e.to_string()),
     }
 }

@@ -423,7 +423,13 @@ impl FolderActor {
         };
         let mut row = loser;
         row.path = copy_path.clone();
-        row.version = base.author(replica, counter);
+        row.version = match base.author(replica, counter) {
+            Ok(version) => version,
+            Err(full) => {
+                tracing::warn!("{copy_path} is left for the next scan to index: {full}");
+                return true;
+            }
+        };
         let sig = lstat(&self.ctx.abs(&copy_path)).ok().map(|s| s.sig());
         bs.write_row(IndexRow::from_parts(row, sig, false));
         true

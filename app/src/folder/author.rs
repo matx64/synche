@@ -1,6 +1,6 @@
 use crate::folder::sys::{StatInfo, lstat};
 use crate::model::ReplicaId;
-use crate::model::{FileInfo, Kind, Version};
+use crate::model::{FileInfo, Kind, Version, VersionFull};
 use crate::util::hash::{ContentHash, FileSignature, compute_hash_blocking};
 use crate::util::paths::RelativePath;
 
@@ -9,6 +9,7 @@ use super::apply::{BatchState, IndexRow};
 
 pub(crate) enum DrawFail {
     Holdoff,
+    Full,
     Other(String),
 }
 
@@ -16,6 +17,7 @@ impl DrawFail {
     pub(crate) fn to_message(&self) -> String {
         match self {
             DrawFail::Holdoff => "authoring held off".to_string(),
+            DrawFail::Full => VersionFull.to_string(),
             DrawFail::Other(msg) => msg.clone(),
         }
     }
@@ -137,7 +139,9 @@ impl FolderActor {
                     .map(|row| row.file.version.clone())
                     .unwrap_or_default();
                 let kind = content_kind(&content);
-                let version = version.author(replica, counter);
+                let version = version
+                    .author(replica, counter)
+                    .map_err(|_| DrawFail::Full)?;
                 let (hash, symlink_target, executable) = match &content {
                     DiskContent::Regular { hash, executable } => (Some(*hash), None, *executable),
                     DiskContent::Directory => (None, None, false),
@@ -165,7 +169,9 @@ impl FolderActor {
                     .map(|row| row.file.version.clone())
                     .unwrap_or_default();
                 let kind = existing.map(|row| row.file.kind).unwrap_or(Kind::File);
-                let version = version.author(replica, counter);
+                let version = version
+                    .author(replica, counter)
+                    .map_err(|_| DrawFail::Full)?;
                 let file = FileInfo {
                     path: path.clone(),
                     kind,
@@ -209,12 +215,12 @@ impl FolderActor {
             (Some(_), None) => match self.authored_row_for_disk(path, None, bs).await {
                 Ok(authored) => Ok(Self::persist_authored(authored, bs)),
                 Err(DrawFail::Holdoff) => Ok(Recheck::Holdoff),
-                Err(DrawFail::Other(e)) => Err(e),
+                Err(error) => Err(error.to_message()),
             },
             (None, Some(stat)) => match self.authored_row_for_disk(path, Some(stat), bs).await {
                 Ok(authored) => Ok(Self::persist_authored(authored, bs)),
                 Err(DrawFail::Holdoff) => Ok(Recheck::Holdoff),
-                Err(DrawFail::Other(e)) => Err(e),
+                Err(error) => Err(error.to_message()),
             },
             (Some(local), Some(stat)) => {
                 if local.sig_matches(&stat) {
@@ -227,7 +233,7 @@ impl FolderActor {
                 match self.authored_row_for_disk(path, Some(stat), bs).await {
                     Ok(authored) => Ok(Self::persist_authored(authored, bs)),
                     Err(DrawFail::Holdoff) => Ok(Recheck::Holdoff),
-                    Err(DrawFail::Other(e)) => Err(e),
+                    Err(error) => Err(error.to_message()),
                 }
             }
         }
@@ -281,7 +287,9 @@ impl FolderActor {
             .take_draw_or_error()
             .await
             .map_err(|e| e.to_message())?;
-        let version = base_version.author(replica, counter);
+        let version = base_version
+            .author(replica, counter)
+            .map_err(|full| full.to_string())?;
         let (hash, symlink_target, executable) = match content {
             DiskContent::Regular { hash, executable } => (Some(*hash), None, *executable),
             DiskContent::Directory => (None, None, false),

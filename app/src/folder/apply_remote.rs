@@ -339,7 +339,11 @@ impl FolderActor {
         let winner_is_local = winner_ref == &local.file;
         let winner = winner_ref.clone();
         let loser = loser_ref.clone();
-        let merged_version = local.file.version.pointwise_max(&row.version);
+        let merged_version = local
+            .file
+            .version
+            .pointwise_max(&row.version)
+            .map_err(|full| full.to_string())?;
         let only_exec_differs = winner.kind == loser.kind
             && winner.hash == loser.hash
             && winner.symlink_target == loser.symlink_target;

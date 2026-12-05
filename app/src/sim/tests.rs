@@ -1,8 +1,9 @@
 use super::harness::{Expect, FOLDER, Sim};
 use crate::folder::{ApiCommand, FolderStateKind};
+use crate::model::{MAX_AXES, Version};
 use crate::net::messages::Close;
 use crate::net::sim::Sabotage;
-use crate::store::StoreLimits;
+use crate::store::{FileWrite, StoreLimits};
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::pin::Pin;
@@ -292,6 +293,40 @@ async fn interrupted_transfer(sim: &mut Sim) -> Expect {
     assert!(held > 0, "nothing to resume from");
     sim.sabotage(0, 1, None);
     Expect::kept(&[&big])
+}
+
+async fn row_above_the_axis_cap(sim: &mut Sim) -> Expect {
+    seeded(sim, 2, &[("base", "shared")]).await;
+    sim.partition(0, 1);
+    sim.write(0, "wide", "too much history");
+    sim.run_for(3_000).await;
+    let row = sim.row(0, "wide").await.expect("indexed");
+    let mut file = row.file.clone();
+    let mut axes = file.version.to_pairs();
+    axes.extend((1..=MAX_AXES as u64).map(|axis| (axis, 1)));
+    file.version = Version::from_pairs(axes);
+    let store = sim.running(0).store.clone();
+    let mut tx = store.begin_folder_tx(FOLDER).await.expect("tx");
+    let write = FileWrite {
+        file: file.clone(),
+        local_sig: row.local_sig,
+        ignored: Some(false),
+    };
+    tx.put_files(&[write], &[file.seq], 0).await.expect("widen");
+    tx.commit().await.expect("commit");
+    sim.write(0, "fine", "travels");
+    sim.run_for(3_000).await;
+    let ends = sim.net.ends().len();
+    sim.heal(0, 1);
+    sim.until_row(1, "fine").await;
+    sim.settle().await;
+    assert!(sim.row(1, "wide").await.is_none());
+    assert_eq!(sim.net.ends().len(), ends, "the session stays up");
+    std::fs::remove_file(sim.path(0, "wide")).expect("remove");
+    let mut tx = store.begin_folder_tx(FOLDER).await.expect("tx");
+    tx.drop_rows(&[file.path]).await.expect("drop");
+    tx.commit().await.expect("commit");
+    Expect::kept(&["shared", "travels"])
 }
 
 async fn crash_between_commit_and_row(sim: &mut Sim) -> Expect {
@@ -643,6 +678,7 @@ async fn t9_two_node_convergence() {
         directory_replaced_by_file_against_child_create,
         rename_without_transfer,
         interrupted_transfer,
+        row_above_the_axis_cap,
         crash_between_commit_and_row,
         power_loss_with_clock_back,
         store_lost,

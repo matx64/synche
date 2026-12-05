@@ -35,6 +35,7 @@ pub(crate) struct FolderActor {
     pub(crate) state: FolderStateKind,
     pub(crate) needs: NeedMap,
     pub(crate) item_errors: HashMap<RelativePath, String>,
+    pub(crate) wide_rows: HashSet<RelativePath>,
     pub(crate) watcher: Option<WatchHandle>,
     pub(crate) services_started: bool,
     pub(crate) restore_mode: bool,
@@ -67,6 +68,7 @@ impl FolderActor {
             state: FolderStateKind::Scanning,
             needs: NeedMap::new(),
             item_errors: HashMap::new(),
+            wide_rows: HashSet::new(),
             watcher: None,
             services_started: false,
             restore_mode: false,
@@ -490,6 +492,17 @@ impl FolderActor {
             );
             return;
         };
+        let tombstone = match self
+            .author_tombstone_of(&copy_row.path, copy_row.kind, &copy_row.version)
+            .await
+        {
+            Ok(tombstone) => tombstone,
+            Err(error) => {
+                self.flush(&mut bs).await;
+                self.item_errors.insert(copy_path, error.to_message());
+                return;
+            }
+        };
         match action {
             ResolveAction::KeepMine => {}
             ResolveAction::KeepTheirs => {
@@ -522,7 +535,7 @@ impl FolderActor {
             }
         }
         if self
-            .delete_copy(&copy_row, copy_sig, &mut bs)
+            .delete_copy(&copy_row, copy_sig, tombstone, &mut bs)
             .await
             .is_none()
         {
@@ -548,6 +561,7 @@ impl FolderActor {
         &mut self,
         copy_row: &FileInfo,
         copy_sig: Option<crate::util::hash::FileSignature>,
+        tombstone: FileInfo,
         bs: &mut BatchState,
     ) -> Option<()> {
         let outcome = self
@@ -558,10 +572,6 @@ impl FolderActor {
             self.keep_displaced(&held, &copy_row.path, &copy_row.version, bs)
                 .await;
         }
-        let tombstone = self
-            .author_tombstone_of(&copy_row.path, copy_row.kind, &copy_row.version)
-            .await
-            .ok()?;
         bs.write_row(IndexRow::from_parts(tombstone, None, false));
         Some(())
     }
@@ -603,7 +613,13 @@ impl FolderActor {
         let (replica, counter) = self.take_draw_or_error().await.ok()?;
         let mut new_row = copy_row.clone();
         new_row.path = origin.clone();
-        new_row.version = base.author(replica, counter);
+        new_row.version = match base.author(replica, counter) {
+            Ok(version) => version,
+            Err(full) => {
+                self.item_errors.insert(origin.clone(), full.to_string());
+                return None;
+            }
+        };
         new_row.modified_by = self.device;
         commit::prepare_staged(&staged.path, &new_row).ok()?;
         let local_hash = origin_row

@@ -1,5 +1,5 @@
 use crate::identity::{MAX_VOUCHES, Vouch};
-use crate::model::{FileInfo, MAX_AXES, ReplicaRecord};
+use crate::model::{FileInfo, ReplicaRecord};
 use crate::util::paths::MAX_PATH_BYTES;
 use serde::{Deserialize, Serialize};
 
@@ -198,9 +198,6 @@ impl FileInfo {
             && target.len() > MAX_SYMLINK_TARGET_BYTES
         {
             return Err("symlink_target");
-        }
-        if self.version.axes() > MAX_AXES {
-            return Err("version");
         }
         Ok(())
     }

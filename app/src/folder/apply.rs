@@ -8,7 +8,8 @@ use crate::folder::commit::{
 use crate::folder::needs::{self, NeedMap, TrackedNeed};
 use crate::folder::sys::StatInfo;
 use crate::model::{
-    Cmp, FileInfo, Kind, PeerReject, Records, ReplicaId, ReplicaRecord, Version, merge_equal,
+    Cmp, FileInfo, Kind, MAX_AXES, PeerReject, Records, ReplicaId, ReplicaRecord, Version,
+    WARN_AXES, merge_equal,
 };
 use crate::store::{FileWrite, StoreError};
 use crate::util::hash::{ContentHash, FileSignature};
@@ -164,7 +165,7 @@ impl FolderActor {
             .collect();
         for row in rows {
             if let Err(error) = self.apply_one(row, &mut bs).await {
-                tracing::warn!("apply dropped a row: {error}");
+                tracing::warn!("apply dropped a row from {peer}: {error}");
             }
         }
         let violations = bs.violations;
@@ -284,6 +285,7 @@ impl FolderActor {
                 .await?;
         }
         tx.commit().await?;
+        self.warn_wide_rows(&bs.row_writes);
         if !bs.touched_replicas.is_empty() {
             let _ = self
                 .store
@@ -348,6 +350,9 @@ impl FolderActor {
             )));
         }
         if let Err(reject) = self.check_peer(&row, bs).await {
+            if reject == PeerReject::TooManyAxes {
+                bs.violations += 1;
+            }
             if let PeerReject::MissingRecord(replica) | PeerReject::UntrustedKey(replica) = &reject
             {
                 let device = self.record_device(*replica).await;
@@ -655,6 +660,9 @@ impl FolderActor {
     }
 
     async fn check_peer(&mut self, row: &FileInfo, bs: &mut BatchState) -> Result<(), PeerReject> {
+        if row.version.over_cap() {
+            return Err(PeerReject::TooManyAxes);
+        }
         let current = self.store.replica().await.unwrap_or(0);
         let issued = self.store.issued_max().await;
         let folder = self.folder_id();
@@ -691,6 +699,21 @@ impl FolderActor {
             .ok()
             .flatten()
             .map(|record| record.device)
+    }
+
+    pub(crate) fn warn_wide_rows(&mut self, rows: &[IndexRow]) {
+        for row in rows {
+            if row.file.version.axes() <= WARN_AXES || !self.wide_rows.insert(row.file.path.clone())
+            {
+                continue;
+            }
+            let message = format!(
+                "{} has more than {WARN_AXES} version axes (cap {MAX_AXES})",
+                row.file.path
+            );
+            tracing::warn!("folder {}: {message}", self.ctx.spec.name);
+            self.ctx.publish(|status| status.warning = Some(message));
+        }
     }
 
     pub(crate) fn alloc_seqs(&mut self, count: usize) -> Vec<u64> {
@@ -770,14 +793,18 @@ pub(crate) fn map_compare(local: Option<IndexRow>, row: FileInfo) -> Compared {
     };
     match row.compare(&current.file) {
         Cmp::Equal => match merge_equal(&current.file, &row) {
-            Some(merged) => Compared::EqualWrite { merged },
-            None => Compared::EqualNothing,
+            Ok(Some(merged)) => Compared::EqualWrite { merged },
+            Ok(None) => Compared::EqualNothing,
+            Err(full) => Compared::Failed(full.to_string()),
         },
         Cmp::Dominated => Compared::Dominated,
-        Cmp::Dominates => Compared::Dominates {
-            merged: crate::model::accept_dominates(&current.file, &row),
-            local_now: Some(current),
-            sig: None,
+        Cmp::Dominates => match crate::model::accept_dominates(&current.file, &row) {
+            Ok(merged) => Compared::Dominates {
+                merged,
+                local_now: Some(current),
+                sig: None,
+            },
+            Err(full) => Compared::Failed(full.to_string()),
         },
         Cmp::Concurrent => Compared::Concurrent {
             local_now: Some(current),
