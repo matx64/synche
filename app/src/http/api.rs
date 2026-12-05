@@ -67,7 +67,7 @@ async fn token_gate(
 }
 
 fn token_allowed(state: &HttpState, headers: &HeaderMap) -> bool {
-    if state.auth.cookie_valid(headers) {
+    if state.auth.cookie_valid(headers, state.http_port) {
         return true;
     }
     if let Some(token) = headers
@@ -786,6 +786,7 @@ async fn update_settings(
             changed.push("tailscale_auto_approve".to_string());
         }
     };
+    let previous = state.trust.settings().await;
     if let Err(e) = state.trust.modify_config(apply).await {
         return device_error(StatusCode::INTERNAL_SERVER_ERROR, e);
     }
@@ -793,7 +794,6 @@ async fn update_settings(
         state.trust.set_auto_approve(auto);
     }
     if let Some(home_path) = &body.home_path {
-        let old_home = state.trust.settings().await.home_path;
         let (done, answer) = tokio::sync::oneshot::channel();
         if state
             .control
@@ -810,8 +810,23 @@ async fn update_settings(
         if !matches!(outcome, Ok(Ok(()))) {
             let _ = state
                 .trust
-                .modify_config(|doc| doc.set_home_path(&old_home))
+                .modify_config(|doc| {
+                    doc.set_home_path(&previous.home_path);
+                    doc.set_relays(match previous.relays.as_str() {
+                        "off" => crate::config::RelayChoice::Off,
+                        "n0" => crate::config::RelayChoice::N0,
+                        other => crate::config::RelayChoice::Custom(
+                            other
+                                .parse::<iroh::RelayUrl>()
+                                .expect("the stored relay setting parses"),
+                        ),
+                    });
+                    doc.set_lan_discovery(previous.lan_discovery);
+                })
                 .await;
+            state
+                .trust
+                .set_auto_approve(previous.tailscale_auto_approve);
             let message = match outcome {
                 Ok(Err(message)) => message,
                 _ => "the supervisor dropped the command".to_string(),

@@ -127,7 +127,7 @@ async fn issue_ticket(addr: SocketAddr, token_hex: &str) -> Result<String, Strin
 }
 
 async fn wait_redeemed(addr: SocketAddr, token_hex: &str, ticket: &str) {
-    let payload = format!("ticket={ticket}");
+    let payload = format!("{{\"ticket\":\"{ticket}\"}}");
     for _ in 0..TICKET_POLLS {
         tokio::time::sleep(Duration::from_secs(1)).await;
         if let Ok(body) = http_post(
@@ -138,7 +138,7 @@ async fn wait_redeemed(addr: SocketAddr, token_hex: &str, ticket: &str) {
             &payload,
         )
         .await
-            && body.contains("\"live\":true")
+            && !body.contains("\"live\":true")
         {
             return;
         }

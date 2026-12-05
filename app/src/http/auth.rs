@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 pub const TICKET_TTL_MS: i64 = 60_000;
 pub const MAX_LIVE_TICKETS: usize = 4;
 pub const TICKET_BYTES: usize = 16;
-pub const COOKIE_NAME: &str = "synche_session";
+pub const COOKIE_PREFIX: &str = "synche_session_";
 pub const MAX_LIVE_SESSIONS: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -99,7 +99,7 @@ impl Auth {
         })
     }
 
-    pub fn new_cookie(&self) -> String {
+    pub fn new_cookie(&self, port: u16) -> String {
         let mut value = [0u8; 32];
         getrandom::fill(&mut value).expect("OS entropy is unavailable");
         let text = hex_encode(&value);
@@ -110,11 +110,11 @@ impl Auth {
             }
             sessions.push(text.clone());
         }
-        format!("{COOKIE_NAME}={text}; HttpOnly; SameSite=Strict; Path=/")
+        format!("{COOKIE_PREFIX}{port}={text}; HttpOnly; SameSite=Strict; Path=/")
     }
 
-    pub fn cookie_valid(&self, headers: &HeaderMap) -> bool {
-        let Some(value) = cookie_value(headers) else {
+    pub fn cookie_valid(&self, headers: &HeaderMap, port: u16) -> bool {
+        let Some(value) = cookie_value(headers, port) else {
             return false;
         };
         let sessions = self.sessions.lock().expect("session lock");
@@ -124,18 +124,15 @@ impl Auth {
     }
 }
 
-fn cookie_value(headers: &HeaderMap) -> Option<&str> {
+fn cookie_value(headers: &HeaderMap, port: u16) -> Option<&str> {
+    let name = format!("{COOKIE_PREFIX}{port}=");
     headers
         .get(header::COOKIE)?
         .to_str()
         .ok()?
         .split(';')
         .map(str::trim)
-        .find_map(|part| {
-            part.strip_prefix(COOKIE_NAME)
-                .and_then(|rest| rest.strip_prefix('='))
-                .filter(|value| !value.is_empty())
-        })
+        .find_map(|part| part.strip_prefix(&name).filter(|value| !value.is_empty()))
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -154,10 +151,11 @@ fn hex_encode(bytes: &[u8]) -> String {
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) || text.len() > 2 * TOKEN_LEN {
+    let bytes = text.as_bytes();
+    if !text.is_ascii() || !bytes.len().is_multiple_of(2) || bytes.len() > 2 * TOKEN_LEN {
         return None;
     }
-    let out = (0..text.len() / 2)
+    let out = (0..bytes.len() / 2)
         .map(|index| u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).ok())
         .collect::<Option<Vec<_>>>()?;
     Some(out)
@@ -243,7 +241,7 @@ pub async fn redeem(
                 .header(header::LOCATION, "/")
                 .body(axum::body::Body::empty())
                 .expect("static redirect response builds");
-            let cookie = state.auth.new_cookie();
+            let cookie = state.auth.new_cookie(state.http_port);
             if let Ok(value) = header::HeaderValue::from_str(&cookie) {
                 response.headers_mut().append(header::SET_COOKIE, value);
             }
@@ -259,7 +257,9 @@ pub async fn redeem(
 
 fn parse_form_ticket(body: &str) -> Option<String> {
     for part in body.split('&') {
-        let (name, value) = part.split_once('=')?;
+        let Some((name, value)) = part.split_once('=') else {
+            continue;
+        };
         if name == "ticket" && !value.is_empty() {
             return Some(value.trim().to_string());
         }

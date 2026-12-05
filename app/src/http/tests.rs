@@ -363,7 +363,7 @@ async fn test_token_tickets() {
         .to_str()
         .expect("cookie text")
         .to_string();
-    assert!(cookie.starts_with("synche_session="));
+    assert!(cookie.starts_with("synche_session_1="));
     assert!(cookie.contains("HttpOnly"));
     assert!(cookie.contains("SameSite=Strict"));
     let again = request_with(
@@ -374,13 +374,44 @@ async fn test_token_tickets() {
         vec![("origin", "null".to_string())],
     );
     assert_eq!(send(router, again).await.status(), StatusCode::UNAUTHORIZED);
+    let multibyte = request_with(
+        Method2::Post,
+        "/auth",
+        "localhost:1",
+        Body::from("ticket=a\u{e9}b"),
+        vec![
+            (
+                "content-type",
+                "application/x-www-form-urlencoded".to_string(),
+            ),
+            ("origin", "null".to_string()),
+        ],
+    );
+    assert_eq!(
+        send(router, multibyte).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let multibyte_status = body_json(
+        send(
+            router,
+            json_request(
+                Method2::Post,
+                "/api/ticket/status",
+                &json!({"ticket": "a\u{e9}b"}),
+                token_header(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(multibyte_status["live"], json!(false));
     let forged = request_with(
         Method2::Post,
         "/api/devices",
         "localhost:1",
         json_body(&json!({})),
         vec![
-            ("cookie", format!("synche_session={}", "ab".repeat(32))),
+            ("cookie", format!("synche_session_1={}", "ab".repeat(32))),
             ("origin", "http://localhost:1".to_string()),
         ],
     );
@@ -790,6 +821,35 @@ async fn test_api_contract() {
             .expect("folders after no-op")
             .len(),
         2
+    );
+    let markup = "<b>&amp;\"quoted\"x";
+    let marked = send(
+        router,
+        json_request(
+            Method2::Post,
+            "/api/folders",
+            &json!({"name": markup}),
+            token_header(),
+        ),
+    )
+    .await;
+    assert_eq!(
+        marked.status(),
+        StatusCode::CREATED,
+        "markup folder: {}",
+        body_json(marked).await["error"]
+    );
+    let page = send(router, get("/", "localhost:1")).await;
+    let (_, page_body) = page.into_parts();
+    let rendered = axum::body::to_bytes(page_body, 1 << 20)
+        .await
+        .expect("page body");
+    let rendered = String::from_utf8(rendered.to_vec()).expect("page utf8");
+    assert!(rendered.contains("&lt;b&gt;"), "escaped markup rendered");
+    assert!(!rendered.contains("<b>"), "raw markup never rendered");
+    assert!(
+        !rendered.contains("<b>bold</b>"),
+        "raw markup never rendered"
     );
     let deleted = send(
         router,
