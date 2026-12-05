@@ -1,0 +1,235 @@
+use super::SupDeps;
+use crate::discovery::Source;
+use crate::folder::serve::Offers;
+use crate::http::SseEvent;
+use crate::identity::now_unix_ms;
+use crate::model::DeviceId;
+use crate::net::session_types::CloseSignal;
+use crate::util::paths::{device_id_text, short_id};
+use crate::util::sync::MutexExt;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::time::Duration;
+
+pub const OBSERVER_TICK_MS: u64 = 1_000;
+pub const CONFLICT_TICKS: u32 = 5;
+
+fn path_kind(candidates: &[crate::discovery::book::Candidate]) -> String {
+    for candidate in candidates {
+        match candidate.source {
+            Source::Tailscale => return "tailscale".to_string(),
+            Source::LanMdns => return "lan".to_string(),
+            Source::Static => return "static".to_string(),
+            Source::LastSuccess => {}
+        }
+    }
+    "last-success".to_string()
+}
+
+pub(super) async fn observe(
+    deps: SupDeps,
+    offers: Arc<Offers>,
+    events: tokio::sync::broadcast::Sender<SseEvent>,
+    book: crate::discovery::SharedBook,
+    shutdown: CloseSignal,
+) {
+    let mut live: HashSet<DeviceId> = HashSet::new();
+    let mut errors: HashMap<DeviceId, String> = HashMap::new();
+    let mut pending: HashSet<DeviceId> = HashSet::new();
+    let mut offered: HashSet<u128> = HashSet::new();
+    let mut folder_state: HashMap<u128, (String, u64)> = HashMap::new();
+    let mut folder_errors: HashMap<u128, Vec<String>> = HashMap::new();
+    let mut conflicts: HashMap<u128, Vec<String>> = HashMap::new();
+    let mut tick: u32 = 0;
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(OBSERVER_TICK_MS)) => {}
+            _ = shutdown.wait() => return,
+        }
+        tick = tick.wrapping_add(1);
+        let now = now_unix_ms();
+        let connected: HashSet<DeviceId> = deps.sessions.live_keys().into_iter().collect();
+        for device in connected.difference(&live) {
+            let candidates = book.locked().candidates(device, now);
+            let _ = events
+                .send(SseEvent::DeviceConnected {
+                    device: device_id_text(*device),
+                    path: path_kind(&candidates),
+                })
+                .ok();
+        }
+        for device in live.difference(&connected) {
+            let _ = events
+                .send(SseEvent::DeviceDisconnected {
+                    device: device_id_text(*device),
+                })
+                .ok();
+        }
+        live = connected;
+        let mut watched: HashSet<DeviceId> =
+            deps.trust.devices().into_iter().map(|(id, _)| id).collect();
+        watched.extend(live.iter().copied());
+        for device in watched {
+            let Some(error) = deps.sessions.error(&device) else {
+                continue;
+            };
+            if errors.get(&device).is_some_and(|seen| *seen == error) {
+                continue;
+            }
+            errors.insert(device, error.clone());
+            let _ = events
+                .send(SseEvent::DeviceError {
+                    device: device_id_text(device),
+                    error,
+                })
+                .ok();
+        }
+        let requests: HashSet<DeviceId> = deps
+            .trust
+            .pending_requests()
+            .await
+            .into_iter()
+            .map(|request| request.key)
+            .collect();
+        for device in requests.difference(&pending) {
+            let name = deps
+                .trust
+                .device_name(device)
+                .unwrap_or_else(|| "unknown".to_string());
+            let _ = events
+                .send(SseEvent::PairingRequested {
+                    device: device_id_text(*device),
+                    name,
+                    short: short_id(device.as_bytes()),
+                })
+                .ok();
+        }
+        for device in pending.difference(&requests) {
+            let _ = events
+                .send(SseEvent::PairingResolved {
+                    device: device_id_text(*device),
+                })
+                .ok();
+        }
+        pending = requests;
+        for offer in offers.list() {
+            if offered.insert(offer.folder_id) {
+                let _ = events
+                    .send(SseEvent::FolderOffered {
+                        folder: format!("{:x}", offer.folder_id),
+                        name: offer.name_hint,
+                        from: device_id_text(offer.from),
+                    })
+                    .ok();
+            }
+        }
+        for ctx in deps.registry.all() {
+            let id = ctx.spec.folder_id;
+            let status = ctx.status();
+            let key = (status.state.kind_text().to_string(), status.epoch);
+            if folder_state.get(&id) != Some(&key) {
+                let counts = deps.store.folder_counts(id).await.unwrap_or_default();
+                let reason = status.state.paused_reason().map(str::to_string);
+                let _ = events
+                    .send(SseEvent::FolderStateChanged {
+                        folder: format!("{id:x}"),
+                        state: key.0.clone(),
+                        items: counts.items,
+                        needs: counts.needs,
+                        errors: counts.errors,
+                        reason,
+                        warning: status.warning.clone(),
+                    })
+                    .ok();
+                folder_state.insert(id, key);
+            }
+            let errors_now: Vec<String> = deps
+                .store
+                .item_errors_for_folder(id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|row| format!("{}: {}", row.path.as_str(), row.error))
+                .collect();
+            let previous = folder_errors.entry(id).or_default();
+            for error in errors_now.iter() {
+                if previous.contains(error) {
+                    continue;
+                }
+                let (path, detail) = error.split_once(": ").unwrap_or((error.as_str(), ""));
+                let _ = events
+                    .send(SseEvent::ItemFailed {
+                        folder: format!("{id:x}"),
+                        path: path.to_string(),
+                        error: detail.to_string(),
+                    })
+                    .ok();
+            }
+            *previous = errors_now;
+            if tick.is_multiple_of(CONFLICT_TICKS) {
+                update_conflict_events(&deps, id, &mut conflicts, &events).await;
+            }
+        }
+    }
+}
+
+async fn update_conflict_events(
+    deps: &SupDeps,
+    folder: u128,
+    conflicts: &mut HashMap<u128, Vec<String>>,
+    events: &tokio::sync::broadcast::Sender<SseEvent>,
+) {
+    let copies: Vec<String> = deps
+        .store
+        .conflict_rows(folder)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|row| row.file.path.is_conflict_file())
+        .map(|row| {
+            let origin = row
+                .file
+                .path
+                .conflict_origin()
+                .map(|origin| origin.as_str().to_string())
+                .unwrap_or_else(|| row.file.path.as_str().to_string());
+            format!("{}\u{1}{}", row.file.path.as_str(), origin)
+        })
+        .collect();
+    let known = conflicts.entry(folder).or_default();
+    for copy in copies.iter() {
+        if known.contains(copy) {
+            continue;
+        }
+        let (copy_path, origin) = copy.split_once('\u{1}').unwrap_or((copy.as_str(), ""));
+        let _ = events
+            .send(SseEvent::ConflictDetected {
+                folder: format!("{folder:x}"),
+                copy_path: copy_path.to_string(),
+                origin_path: origin.to_string(),
+            })
+            .ok();
+    }
+    for copy in known.iter() {
+        if copies.contains(copy) {
+            continue;
+        }
+        let (copy_path, origin) = copy.split_once('\u{1}').unwrap_or((copy.as_str(), ""));
+        let _ = events
+            .send(SseEvent::ConflictResolved {
+                folder: format!("{folder:x}"),
+                copy_path: copy_path.to_string(),
+                origin_path: origin.to_string(),
+            })
+            .ok();
+    }
+    *known = copies;
+}
+
+pub fn folder_state_text(state: &crate::folder::FolderStateKind) -> String {
+    let kind = state.kind_text();
+    match state {
+        crate::folder::FolderStateKind::Paused(reason) => format!("{kind}: {reason}"),
+        _ => kind.to_string(),
+    }
+}
