@@ -205,6 +205,15 @@ impl FolderActor {
             };
             match msg {
                 Some(FolderMsg::Wake) => self.drain_hints().await,
+                Some(FolderMsg::Quiesce(done)) => {
+                    for _ in 0..100 {
+                        if !self.ctx.has_hints() || self.state.paused() {
+                            break;
+                        }
+                        self.drain_hints().await;
+                    }
+                    let _ = done.send(());
+                }
                 Some(FolderMsg::Rescan) => {
                     if !self.state.paused() {
                         self.run_scan(None).await;

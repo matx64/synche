@@ -4,7 +4,7 @@ use crate::folder::pull_worker::PullWorker;
 use crate::folder::serve::{FolderFileServer, LocalFolderExchange, open_servable};
 use crate::folder::{
     ApiCommand, FolderHandle, FolderMsg, FolderOptions, FolderRegistry, FolderSpec,
-    FolderStateKind, FolderStatus, SpawnArgs, WallClock,
+    FolderStateKind, SpawnArgs, WallClock,
     needs::{STATE_COPY, STATE_PULL},
 };
 use crate::identity::{DeviceKey, NoWhois, TrustStore, fresh_instance, now_unix_ms};
@@ -131,7 +131,6 @@ pub struct Sim {
     pub net: Arc<SimNet>,
     seed: u64,
     log: Vec<String>,
-    pending_commands: Vec<(usize, ApiCommand)>,
     dir: TempDir,
     _frozen: FrozenTime,
 }
@@ -212,7 +211,6 @@ impl Sim {
             net: SimNet::new(seed),
             seed,
             log: Vec::new(),
-            pending_commands: Vec::new(),
             dir: TempDir::new().expect("sim dir"),
             _frozen: FrozenTime::new(),
         }
@@ -689,11 +687,21 @@ impl Sim {
         None
     }
 
-    fn command_applied(status: &FolderStatus, command: &ApiCommand) -> bool {
-        match command {
-            ApiCommand::Pause => matches!(status.state, FolderStateKind::Paused(_)),
-            ApiCommand::Resume => status.state == FolderStateKind::Active,
-            _ => true,
+    async fn flush_actors(&mut self) {
+        let mut replies = Vec::new();
+        for (node_index, node) in self.nodes.iter().enumerate() {
+            let Some(handle) = node.running.as_ref().and_then(|r| r.handles.get(&FOLDER)) else {
+                continue;
+            };
+            let (reply, wait) = tokio::sync::oneshot::channel();
+            if handle.msgs.send(FolderMsg::Quiesce(reply)).await.is_ok() {
+                replies.push((node_index, wait));
+            }
+        }
+        for (node_index, wait) in replies {
+            if wait.await.is_err() {
+                self.note(format!("node {node_index} dropped quiesce"));
+            }
         }
     }
 
@@ -747,22 +755,7 @@ impl Sim {
     }
 
     async fn wait_pending_commands(&mut self) {
-        for _ in 0..STEP_BOUND {
-            self.pending_commands.retain(|(node, command)| {
-                let Some(handle) = self.nodes[*node].running.as_ref() else {
-                    return false;
-                };
-                let Some(folder) = handle.handles.get(&FOLDER) else {
-                    return false;
-                };
-                !Self::command_applied(&folder.ctx.status(), command)
-            });
-            if self.pending_commands.is_empty() {
-                return;
-            }
-            self.step(0).await;
-        }
-        self.pending_commands.clear();
+        self.flush_actors().await;
     }
 
     pub async fn settle(&mut self) {
@@ -893,9 +886,8 @@ impl Sim {
         self.note(format!("command {node} {command:?}"));
         self.running(node).handles[&FOLDER]
             .msgs
-            .try_send(FolderMsg::Command(command.clone()))
+            .try_send(FolderMsg::Command(command))
             .expect("command");
-        self.pending_commands.push((node, command));
     }
 
     pub fn sabotage(&mut self, from: usize, to: usize, sabotage: Option<Sabotage>) {

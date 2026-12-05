@@ -133,10 +133,11 @@ pub enum FolderMsg {
         error: String,
     },
     Command(ApiCommand),
+    Quiesce(tokio::sync::oneshot::Sender<()>),
     Shutdown,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum ApiCommand {
     ResolveConflict {
         copy_path: RelativePath,
