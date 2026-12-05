@@ -695,6 +695,7 @@ async fn t9_two_node_convergence() {
         unignore_after_both_edited,
         ignore_pattern_removed,
         ignored_paths_stay_home,
+        served_trust_reset_does_not_fire_again,
     ])
     .await;
 }
@@ -992,45 +993,6 @@ async fn cleared_vouches(sim: &mut Sim) -> Expect {
     Expect::kept(&["second from c"])
 }
 
-async fn served_trust_reset_does_not_fire_again(sim: &mut Sim) {
-    sim.partition(0, 1);
-    sim.settle().await;
-    let store = sim.running(0).store.clone();
-    store
-        .test_exec(
-            "CREATE TRIGGER overflow_again AFTER UPDATE OF rejections_overflow ON folders
-             WHEN NEW.rejections_overflow = 0
-             BEGIN UPDATE folders SET rejections_overflow = 1 WHERE folder_id = NEW.folder_id; END",
-            &[],
-        )
-        .await;
-    let first = sim.hold("reset_commit", 0);
-    let (done, served) = tokio::sync::oneshot::channel();
-    sim.running(0).handles[&FOLDER]
-        .msgs
-        .send(FolderMsg::TrustReset(done))
-        .await
-        .expect("folder alive");
-    sim.reached(&first).await;
-    let device = sim.nodes[2].device;
-    sim.running(0)
-        .trust
-        .pair(device, "node2")
-        .await
-        .expect("pair");
-    first.release();
-    let second = sim.hold("reset_commit", 0);
-    served.await.expect("trust reset served");
-    sim.run_for(30_000).await;
-    assert!(
-        !second.reached(),
-        "the change a trust reset served must not reset again"
-    );
-    drop(second);
-    store.test_exec("DROP TRIGGER overflow_again", &[]).await;
-    sim.heal(0, 1);
-}
-
 async fn evicted_records_refetched(sim: &mut Sim) -> Expect {
     let small = StoreLimits {
         untrusted_record_cap: 2,
@@ -1076,8 +1038,53 @@ async fn evicted_records_refetched(sim: &mut Sim) -> Expect {
         );
     }
     assert_unpaired(sim, 0, 2);
-    served_trust_reset_does_not_fire_again(sim).await;
     Expect::kept(&["from d 0", "from d 4"])
+}
+
+async fn served_trust_reset_does_not_fire_again(sim: &mut Sim) -> Expect {
+    let blind = StoreLimits {
+        rejection_log_cap: 0,
+        ..StoreLimits::default()
+    };
+    folderless(sim, &[blind, StoreLimits::default()]).await;
+    sim.settle().await;
+    for _ in 0..10 {
+        sim.step(0).await;
+    }
+    let store = sim.running(0).store.clone();
+    let trust = sim.running(0).trust.clone();
+    let device = sim.nodes[1].device;
+    let first = sim.hold("reset_commit", 0);
+    let (done, served) = tokio::sync::oneshot::channel();
+    sim.running(0).handles[&FOLDER]
+        .msgs
+        .send(FolderMsg::TrustReset(done))
+        .await
+        .expect("folder alive");
+    for _ in 0..2_000 {
+        if first.reached() {
+            break;
+        }
+        sim.step(0).await;
+    }
+    assert!(first.reached(), "the trust reset never started");
+    trust.pair(device, "node1").await.expect("pair");
+    first.release();
+    let second = sim.hold("reset_commit", 0);
+    served.await.expect("trust reset served");
+    store
+        .log_h2_rejection(FOLDER, 7, None)
+        .await
+        .expect("log rejection");
+    sim.run_for(30_000).await;
+    assert!(
+        !second.reached(),
+        "the change a trust reset served must not reset again"
+    );
+    trust.revoke(&device).await.expect("revoke");
+    sim.reached(&second).await;
+    second.release();
+    Expect::kept(&[])
 }
 
 async fn overflowed_rejection_log(sim: &mut Sim) -> Expect {
