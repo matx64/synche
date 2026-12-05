@@ -154,9 +154,13 @@ impl FolderActor {
             puller.forget(self.folder_id(), peer);
         }
         let mut batch = batch;
-        let mut rows = std::mem::take(&mut batch.files);
-        rows.sort_by_key(|row| row.deleted);
-        for row in rows {
+        let rows = std::mem::take(&mut batch.files);
+        let replaced = super::scan::replaced_dirs(&rows);
+        let mut ranked: Vec<(usize, FileInfo)> = rows.into_iter().enumerate().collect();
+        ranked.sort_by_key(|(_, row)| {
+            super::scan::replacement_rank(&row.path, row.deleted, &replaced)
+        });
+        for (_, row) in ranked {
             if let Err(error) = self.apply_one(row, &mut bs).await {
                 tracing::warn!("apply dropped a row: {error}");
             }
