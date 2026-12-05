@@ -6,7 +6,15 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
-use toml_edit::{DocumentMut, Item, Table, Value, value};
+use toml_edit::{DocumentMut, Item, Table, TableLike, Value, value};
+
+fn section_mut<'a>(doc: &'a mut DocumentMut, name: &str) -> &'a mut dyn TableLike {
+    let item = doc.entry(name).or_insert(Item::Table(Table::new()));
+    if item.as_table_like_mut().is_none() {
+        *item = Item::Table(Table::new());
+    }
+    item.as_table_like_mut().expect("the section is a table")
+}
 
 const CONFIG_FILE: &str = "config.toml";
 const LEGACY_BAK_SUFFIX: &str = ".0.0.x.bak";
@@ -148,63 +156,72 @@ impl ConfigDoc {
 
     pub fn set_auto_approve(&mut self, on: bool) {
         self.config.tailscale_auto_approve = on;
-        match on {
-            true => self.doc["tailscale"]["auto_approve_same_user"] = value(on),
-            false => {
-                if let Some(tailscale) = self.doc["tailscale"].as_table_mut() {
-                    tailscale.remove("auto_approve_same_user");
-                    if tailscale.is_empty() {
-                        self.doc.remove("tailscale");
-                    }
-                }
+        {
+            let section = section_mut(&mut self.doc, "tailscale");
+            if on {
+                section.insert("auto_approve_same_user", value(on));
+            } else {
+                section.remove("auto_approve_same_user");
+            }
+            if !section.is_empty() {
+                return;
             }
         }
+        self.doc.remove("tailscale");
     }
 
     pub fn set_relays(&mut self, choice: RelayChoice) {
         self.config.relays = choice.clone();
-        match choice {
-            RelayChoice::Off => {
-                if let Some(network) = self.doc["network"].as_table_mut() {
-                    network.remove("relays");
-                    if network.is_empty() {
-                        self.doc.remove("network");
-                    }
+        {
+            let section = section_mut(&mut self.doc, "network");
+            match choice {
+                RelayChoice::Off => {
+                    section.remove("relays");
+                }
+                other => {
+                    section.insert("relays", value(other.as_text()));
                 }
             }
-            other => {
-                self.doc["network"]["relays"] = value(other.as_text());
+            if !section.is_empty() {
+                return;
             }
         }
+        self.doc.remove("network");
     }
 
     pub fn set_lan_discovery(&mut self, on: bool) {
         self.config.lan_discovery = on;
-        match on {
-            true => {
-                if let Some(network) = self.doc["network"].as_table_mut() {
-                    network.remove("mdns");
-                    if network.is_empty() {
-                        self.doc.remove("network");
-                    }
-                }
+        {
+            let section = section_mut(&mut self.doc, "network");
+            if on {
+                section.remove("mdns");
+            } else {
+                section.insert("mdns", value(on));
             }
-            false => self.doc["network"]["mdns"] = value(on),
+            if !section.is_empty() {
+                return;
+            }
         }
+        self.doc.remove("network");
     }
 
     pub fn set_http_bind(&mut self, bind: Option<IpAddr>) {
         self.config.http_bind = bind;
-        match bind {
-            Some(bind) => {
-                self.doc["http"]["bind"] = value(bind.to_string());
-            }
-            None => {
-                if let Some(http) = self.doc["http"].as_table_mut() {
-                    http.remove("bind");
+        {
+            let section = section_mut(&mut self.doc, "http");
+            match bind {
+                Some(bind) => {
+                    section.insert("bind", value(bind.to_string()));
+                }
+                None => {
+                    section.remove("bind");
                 }
             }
+            if !section.is_empty() {
+                return;
+            }
         }
+        self.doc.remove("http");
     }
 
     pub fn add_device(

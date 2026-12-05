@@ -366,6 +366,7 @@ async fn test_token_tickets() {
     assert!(cookie.starts_with("synche_session_1="));
     assert!(cookie.contains("HttpOnly"));
     assert!(cookie.contains("SameSite=Strict"));
+    assert!(cookie.contains("Path=/"));
     let again = request_with(
         Method2::Post,
         "/auth",
@@ -813,6 +814,46 @@ async fn test_api_contract() {
     let kept =
         std::fs::read_to_string(env._dir.path().join("config/config.toml")).expect("config read");
     assert!(kept.contains(&new_home.display().to_string()));
+    let config_dir = env._dir.path().join("config");
+    for (body, loaded) in [
+        (&json!({"tailscale_auto_approve": true}), true),
+        (&json!({"tailscale_auto_approve": false}), false),
+        (&json!({"relays": "n0"}), true),
+        (&json!({"relays": "off"}), false),
+        (&json!({"lan_discovery": false}), false),
+        (&json!({"lan_discovery": true}), true),
+    ] {
+        let toggle = send(
+            router,
+            json_request(Method2::Put, "/api/settings", body, token_header()),
+        )
+        .await;
+        assert_eq!(toggle.status(), StatusCode::OK, "toggle {body} persists");
+        let doc = config::load(&config_dir).await.expect("config reload");
+        let file = std::fs::read_to_string(config_dir.join("config.toml")).expect("file read");
+        let setting = body
+            .as_object()
+            .expect("object")
+            .iter()
+            .next()
+            .expect("one key");
+        let changed = match setting.0.as_str() {
+            "tailscale_auto_approve" => {
+                doc.doc.config().tailscale_auto_approve == loaded
+                    && file.contains("auto_approve_same_user") == loaded
+            }
+            "relays" => {
+                let on = file.contains("relays = ");
+                doc.doc.config().relays.as_text() == body["relays"].as_str().expect("relays value")
+                    && on == loaded
+            }
+            _ => {
+                let on = file.contains("mdns = ");
+                doc.doc.config().lan_discovery == loaded && on == !loaded
+            }
+        };
+        assert!(changed, "toggle {body} reached the file: {file}");
+    }
     assert_eq!(
         env.state
             .store
