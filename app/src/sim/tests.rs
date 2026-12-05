@@ -1,5 +1,5 @@
 use super::harness::{Expect, FOLDER, Sim};
-use crate::folder::{ApiCommand, FolderStateKind};
+use crate::folder::{ApiCommand, FolderMsg, FolderStateKind};
 use crate::model::{MAX_AXES, Version};
 use crate::net::messages::Close;
 use crate::net::sim::Sabotage;
@@ -975,11 +975,60 @@ async fn cleared_vouches(sim: &mut Sim) -> Expect {
         sim.step(20).await;
     }
     assert!(logged > 0, "the w rejection never landed on a");
+    let epoch = sim.running(0).handles[&FOLDER].ctx.status().epoch;
+    let reset = sim.hold("reset_commit", 0);
     sim.drop_connection(0, 1);
+    sim.reached(&reset).await;
+    assert_eq!(
+        sim.running(0).handles[&FOLDER].ctx.status().epoch,
+        epoch,
+        "the epoch moves only after the progress delete commits"
+    );
+    reset.release();
     sim.settle().await;
+    assert_ne!(sim.running(0).handles[&FOLDER].ctx.status().epoch, epoch);
     assert_eq!(sim.read(0, "w").as_deref(), Some("second from c"));
     assert_unpaired(sim, 0, 2);
     Expect::kept(&["second from c"])
+}
+
+async fn served_trust_reset_does_not_fire_again(sim: &mut Sim) {
+    sim.partition(0, 1);
+    sim.settle().await;
+    let store = sim.running(0).store.clone();
+    store
+        .test_exec(
+            "CREATE TRIGGER overflow_again AFTER UPDATE OF rejections_overflow ON folders
+             WHEN NEW.rejections_overflow = 0
+             BEGIN UPDATE folders SET rejections_overflow = 1 WHERE folder_id = NEW.folder_id; END",
+            &[],
+        )
+        .await;
+    let first = sim.hold("reset_commit", 0);
+    let (done, served) = tokio::sync::oneshot::channel();
+    sim.running(0).handles[&FOLDER]
+        .msgs
+        .send(FolderMsg::TrustReset(done))
+        .await
+        .expect("folder alive");
+    sim.reached(&first).await;
+    let device = sim.nodes[2].device;
+    sim.running(0)
+        .trust
+        .pair(device, "node2")
+        .await
+        .expect("pair");
+    first.release();
+    let second = sim.hold("reset_commit", 0);
+    served.await.expect("trust reset served");
+    sim.run_for(30_000).await;
+    assert!(
+        !second.reached(),
+        "the change a trust reset served must not reset again"
+    );
+    drop(second);
+    store.test_exec("DROP TRIGGER overflow_again", &[]).await;
+    sim.heal(0, 1);
 }
 
 async fn evicted_records_refetched(sim: &mut Sim) -> Expect {
@@ -1027,6 +1076,7 @@ async fn evicted_records_refetched(sim: &mut Sim) -> Expect {
         );
     }
     assert_unpaired(sim, 0, 2);
+    served_trust_reset_does_not_fire_again(sim).await;
     Expect::kept(&["from d 0", "from d 4"])
 }
 

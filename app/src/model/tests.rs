@@ -68,6 +68,19 @@ fn version_model_compare_and_merge() {
         Ok(Apply::Unchanged),
         "equal merge that changes no field draws nothing"
     );
+    let mut touched = info("docs/a.txt", &[(2, 7)]);
+    touched.mtime_ns = 5_000;
+    touched.modified_by = device(2);
+    for (local, other) in [(&a, &touched), (&touched, &a)] {
+        match merge(local, other).expect("merge") {
+            Apply::Row(row) => assert_eq!(
+                (row.version.to_pairs(), row.mtime_ns, row.modified_by),
+                (vec![(1, 3), (2, 7)], 5_000, device(2)),
+                "equal merge gives the same row in both directions"
+            ),
+            _ => panic!("equal merge should produce a row"),
+        }
+    }
 
     let mut exec_b = info("docs/a.txt", &[(1, 3)]);
     exec_b.executable = true;

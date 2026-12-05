@@ -2856,6 +2856,7 @@ const T7_ROWS: &[&str] = &[
     "readopt resumes the folder",
     "watch limit error is noted",
     "a dev change keeps the old root dev until the restore walk completes",
+    "a failed marker write leaves the store generation",
 ];
 
 #[tokio::test]
@@ -3123,7 +3124,7 @@ async fn run_t7_row(name: &str) {
                     false,
                 )
                 .await;
-            env.set_flags(false, None, Some(5), None).await;
+            env.set_flags(false, Some(999_999), Some(5), None).await;
             let old_adoption = env.row().await.adoption_id;
             marker::write(&env.root, &marker::Marker::new(FOLDER, old_adoption, 4))
                 .expect("backup marker");
@@ -3560,6 +3561,21 @@ async fn run_t7_row(name: &str) {
             );
             env.apply_batch(vec![remote]).await;
             assert!(env.row().await.generation > before);
+            env.actor.last_generation_bump_ms = 0;
+            env.actor.restore_mode = true;
+            let guarded = env.row().await.generation;
+            let remote = env.file(
+                "second",
+                Kind::Dir,
+                fld(0, None, false),
+                env.peer_version(1),
+                env.peer,
+            );
+            env.apply_batch(vec![remote]).await;
+            assert!(
+                env.row().await.generation > guarded,
+                "index commits bump the generation when the guard does not"
+            );
         }
         "readdir failure is an error not a short listing" => {
             let dirs = TempDir::new().expect("temp dir");
@@ -3797,6 +3813,47 @@ async fn run_t7_row(name: &str) {
             assert_eq!(
                 row.root_dev, 999_999,
                 "root_dev is written only with the final restore chunk"
+            );
+        }
+        "a failed marker write leaves the store generation" => {
+            use std::os::unix::fs::PermissionsExt;
+            let mut env = new_env("t7", true, vec![]).await;
+            env.settle().await;
+            let marker_dir = env.abs(".synche");
+            let lock = |mode| {
+                std::fs::set_permissions(&marker_dir, std::fs::Permissions::from_mode(mode))
+                    .expect("marker dir mode");
+            };
+            let before = env.row().await.generation;
+            env.actor.last_generation_bump_ms = 0;
+            lock(0o555);
+            env.actor.run_scan(None).await;
+            lock(0o755);
+            assert_eq!(
+                env.row().await.generation,
+                before,
+                "the scan guard writes the marker before the store"
+            );
+            env.actor.last_generation_bump_ms = 0;
+            env.actor.restore_mode = true;
+            let remote = env.file(
+                "fresh",
+                Kind::Dir,
+                fld(0, None, false),
+                env.peer_version(1),
+                env.peer,
+            );
+            lock(0o555);
+            env.apply_batch(vec![remote]).await;
+            lock(0o755);
+            assert!(
+                env.stored_file("fresh").await.is_some(),
+                "the batch commits"
+            );
+            assert_eq!(
+                env.row().await.generation,
+                before,
+                "the post-commit bump writes the marker before the store"
             );
         }
         "restore chunks never tombstone absent rows" => {
