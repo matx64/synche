@@ -134,6 +134,7 @@ pub enum FolderMsg {
         error: String,
     },
     Command(ApiCommand),
+    #[cfg(test)]
     Quiesce(tokio::sync::oneshot::Sender<()>),
     Shutdown,
 }
