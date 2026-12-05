@@ -5,6 +5,7 @@ use crate::folder::serve::{FolderFileServer, LocalFolderExchange};
 use crate::folder::{
     ApiCommand, FolderHandle, FolderMsg, FolderOptions, FolderRegistry, FolderSpec,
     FolderStateKind, FolderStatus, SpawnArgs, WallClock,
+    needs::{STATE_COPY, STATE_PULL},
 };
 use crate::identity::{DeviceKey, NoWhois, TrustStore, fresh_instance, now_unix_ms};
 use crate::model::{DeviceId, FolderId, Kind, POISON_FLOOR};
@@ -606,6 +607,12 @@ impl Sim {
                     .expect("needs")
                 {
                     let _ = write!(seen, ";need {} {} {}", need.path, need.state, need.attempts);
+                    if matches!(need.state.as_str(), STATE_PULL | STATE_COPY) {
+                        waiting.push(format!(
+                            "node {index} still waits for {} ({})",
+                            need.path, need.state
+                        ));
+                    }
                 }
                 for other in &self.nodes {
                     let progress = running

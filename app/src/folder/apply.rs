@@ -154,7 +154,9 @@ impl FolderActor {
             puller.forget(self.folder_id(), peer);
         }
         let mut batch = batch;
-        for row in std::mem::take(&mut batch.files) {
+        let mut rows = std::mem::take(&mut batch.files);
+        rows.sort_by_key(|row| row.deleted);
+        for row in rows {
             if let Err(error) = self.apply_one(row, &mut bs).await {
                 tracing::warn!("apply dropped a row: {error}");
             }

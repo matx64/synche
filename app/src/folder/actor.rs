@@ -264,7 +264,8 @@ impl FolderActor {
             self.retry_failed(None, true).await;
             return;
         }
-        let paths: Vec<RelativePath> = hints.paths.into_iter().collect();
+        let mut paths: Vec<RelativePath> = hints.paths.into_iter().collect();
+        paths.sort();
         let set: HashSet<RelativePath> = paths.iter().cloned().collect();
         self.run_scan(Some(paths)).await;
         self.retry_failed(Some(&set), true).await;
