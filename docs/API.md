@@ -6,7 +6,7 @@ All bodies are JSON. Errors are `{"error": "<code>", "message": "<user-readable>
 
 ## Authentication
 
-Mutating endpoints (marked **token** below) require an `HttpOnly`, `SameSite=Strict` session cookie and answer `401` without it. The cookie exists only after redeeming a ticket bought with the API token:
+Mutating endpoints (marked **token** below) require an `HttpOnly`, `SameSite=Strict` session cookie named `synche_session_<http port>` and answer `401` without it. The cookie exists only after redeeming a ticket bought with the API token. Sessions live in memory only (at most 8, oldest evicted first; a restart signs every session out), and the port in the name keeps two instances on one machine from signing each other out:
 
 1. `synche open` reads `<data dir>/api.token` (0600) and sends it as `X-Synche-Token` to `POST /api/ticket`.
 2. The response carries a single-use ticket (valid 60 s, at most 4 live).
