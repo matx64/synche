@@ -55,11 +55,13 @@ app/src/
                        marker/ignore/watch/serve/resets + pull_worker
   store/               sqlx SQLite, schema v1: records (verified replica records), peers, folders,
                        folder_tx (transactions), folder_ops (rows, sent-progress, tombstones),
-                       git_remotes
+                       git_remotes, git_repos (repos seen here)
   git/                 repo detection and boundaries, never-synced predicate, git version probe
-  git/service/         unix only. mod (announce and follow), serve (upload-pack), fetch (init and
-                       fetch), helper (git-remote-synche), socket, pipe, command (locks, timeouts),
-                       state (RepoState, refs digest), remotes (names), watch (HEAD and refs)
+  git/service/         unix only. mod (service, GitPeer), announce (repo list, RepoState,
+                       removed repos), follow (fetch scheduling, backoff), serve (upload-pack),
+                       fetch (init and fetch), helper (git-remote-synche), socket, pipe (stall
+                       limit), command (locks, timeouts, environment), state (RepoState, refs
+                       digest), remotes (names), watch (HEAD and refs)
   model/               FileInfo, Version, ReplicaRecord, compare/merge, hostile-peer rules
   util/                paths (RelativePath, conflict names, z-base-32 ids), hash (BLAKE3),
                        dirs (SyncheDirs), logging, sync (std lock accessors)
@@ -89,9 +91,12 @@ Dependency rule: `model`/`util` know nothing about the rest; `git` (detect, prob
 
 - The service runs only when the probe passed. Without it nothing is written under `.git`, `Hello` does not advertise `git`, and a git stream or `RepoState` is a violation.
 - Serving is read-only: `git upload-pack` only, never `receive-pack`, and only for a repo root in `FolderCtx::repos()` that is still an ordinary repo reached through real directories. A peer-supplied path never reaches git otherwise. The folder share check for git streams lives in `net::transfer` alone.
-- A fetch writes only `refs/remotes/<remote_name>/*` (plus objects). It never moves HEAD or a local branch and never adds a `[remote]` entry; a configured git remote with the same name means no fetch and a folder warning. A repo only the peer has is created with `git init`, hooks off.
+- A fetch writes only `refs/remotes/<remote_name>/*` (plus objects) and checks objects (`fetch.fsckObjects`). It never moves HEAD or a local branch and never adds a `[remote]` entry; a configured git remote with the same name means no fetch and a folder warning. A repo only the peer has is created with `git init --template=`, and only in a directory that already exists.
+- A repo this device has had (store `repos` table) is never created again: a missing `.git` means a folder note until the user recreates it. `fetch::prepare` and the `announce` reconcile are the two places that decide this.
 - `git-remote-synche` is the synche binary dispatched on argv[0], linked into `<data dir>/bin`; that directory joins `PATH` only for git commands Synche runs. The helper reaches the daemon over a `0600` unix socket (`$XDG_RUNTIME_DIR/synche/`, else `<data dir>/run/`).
-- All git commands for one repo run behind one async mutex. Never delete a git lock file: retry after 250 ms, 500 ms, 1 s, then warn `waiting for git lock`. Commands go through `git::service::command` (cleared `GIT_*` environment, no prompts, 60 s timeout).
+- All git commands for one repo run behind one async mutex. Never delete a git lock file: retry after 250 ms, 500 ms, 1 s, then warn `waiting for git lock`. Commands go through `git::service::command` (cleared `GIT_*` environment, no prompts, `git::NO_REPO_PROGRAMS` so no hook or fsmonitor program runs, 60 s timeout). A fetch is the exception to the timeout: only the 60 s no-progress limit in `git::service::pipe` stops it. Never give it a wall-clock limit.
+- Failed fetches back off (`git::service::follow::Backoff`); local `.git` events only announce state and never retry a fetch. At most 4 fetches run at once.
+- Tests pass a hermetic git environment through `GitDeps::env`.
 - `<remote_name>` comes from `git::service::remotes` and is stored in `git_remotes`; once chosen it never changes.
 
 ### Sharing
