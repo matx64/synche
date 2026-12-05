@@ -147,6 +147,7 @@ impl Store {
             "DELETE FROM vouches WHERE folder_id = ?",
             "DELETE FROM index_sent WHERE folder_id = ?",
             "DELETE FROM shares WHERE folder_id = ?",
+            "DELETE FROM repos WHERE folder_id = ?",
             "DELETE FROM folders WHERE folder_id = ?",
         ] {
             sqlx::query(table)
