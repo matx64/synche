@@ -12,6 +12,7 @@ pub use view::{TailnetView, probe_candidates};
 use super::SharedBook;
 use super::dialer::DialerHandle;
 use crate::identity::{TailscaleNode, TailscaleWhois};
+use crate::util::sync::MutexExt;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -37,7 +38,7 @@ pub struct LocalWhois {
 #[async_trait::async_trait]
 impl TailscaleWhois for LocalWhois {
     async fn local_node(&self) -> Option<TailscaleNode> {
-        self.book.lock().expect("address book lock").local_node()
+        self.book.locked().local_node()
     }
 
     async fn whois(&self, addr: SocketAddr) -> Option<TailscaleNode> {
@@ -86,7 +87,7 @@ pub async fn run(
     let mut backoff = BACKOFF_START;
     loop {
         let end = session(&api, &book, &dialer, &status, &mut backoff).await;
-        book.lock().expect("address book lock").clear_tailnet();
+        book.locked().clear_tailnet();
         let wait = match end {
             SessionEnd::Absent(reason) => {
                 status.send_replace(TailscaleStatus::Unavailable(reason));
@@ -128,9 +129,7 @@ async fn session(
     if !snapshot.running {
         return SessionEnd::Absent("tailscale is not running a session".to_string());
     }
-    book.lock()
-        .expect("address book lock")
-        .replace_tailnet(snapshot);
+    book.locked().replace_tailnet(snapshot);
     let mut stream = match tokio::time::timeout(OPEN_TIMEOUT, api.watch()).await {
         Ok(Ok(stream)) => stream,
         Ok(Err(ApiError::Unavailable(reason))) => return SessionEnd::Absent(reason),
@@ -156,7 +155,7 @@ async fn session(
             if state != TAILSCALE_STATE_RUNNING {
                 if running {
                     running = false;
-                    book.lock().expect("address book lock").clear_tailnet();
+                    book.locked().clear_tailnet();
                     status.send_replace(TailscaleStatus::Unavailable(
                         "tailscale backend state is not Running".to_string(),
                     ));
@@ -176,10 +175,7 @@ async fn session(
             status.send_replace(TailscaleStatus::Available);
             dialer.wake_all();
         }
-        let online = book
-            .lock()
-            .expect("address book lock")
-            .apply_tailnet(update);
+        let online = book.locked().apply_tailnet(update);
         for stable in online {
             dialer.tailnet_online(stable);
         }

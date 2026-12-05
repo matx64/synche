@@ -45,7 +45,7 @@ fn version_model_compare_and_merge() {
         Cmp::Equal,
         "equal content, different vectors"
     );
-    match merge(&a, &b) {
+    match merge(&a, &b).expect("merge") {
         Apply::Row(row) => {
             assert_eq!(
                 row.version.to_pairs(),
@@ -59,15 +59,28 @@ fn version_model_compare_and_merge() {
         }
         _ => panic!("equal merge should produce a row"),
     }
-    match merge(&b, &a) {
+    match merge(&b, &a).expect("merge") {
         Apply::Row(row) => assert_eq!(row.version.to_pairs(), vec![(1, 3), (2, 7)]),
         _ => panic!("equal merge should produce a row"),
     }
     assert_eq!(
         merge(&a, &a),
-        Apply::Unchanged,
+        Ok(Apply::Unchanged),
         "equal merge that changes no field draws nothing"
     );
+    let mut touched = info("docs/a.txt", &[(2, 7)]);
+    touched.mtime_ns = 5_000;
+    touched.modified_by = device(2);
+    for (local, other) in [(&a, &touched), (&touched, &a)] {
+        match merge(local, other).expect("merge") {
+            Apply::Row(row) => assert_eq!(
+                (row.version.to_pairs(), row.mtime_ns, row.modified_by),
+                (vec![(1, 3), (2, 7)], 5_000, device(2)),
+                "equal merge gives the same row in both directions"
+            ),
+            _ => panic!("equal merge should produce a row"),
+        }
+    }
 
     let mut exec_b = info("docs/a.txt", &[(1, 3)]);
     exec_b.executable = true;
@@ -160,7 +173,7 @@ fn version_model_compare_and_merge() {
         );
     }
 
-    match merge(&x, &z) {
+    match merge(&x, &z).expect("merge") {
         Apply::Conflict { row, copy } => {
             assert_eq!(
                 row.version.to_pairs(),
@@ -178,7 +191,7 @@ fn version_model_compare_and_merge() {
 
     let mut only_exec = info("docs/e.txt", &[(1, 1)]);
     only_exec.executable = true;
-    match merge(&only_exec, &info("docs/e.txt", &[(1, 1)])) {
+    match merge(&only_exec, &info("docs/e.txt", &[(1, 1)])).expect("merge") {
         Apply::Conflict { copy, .. } => {
             assert!(copy.is_none(), "exec-only loser leaves nothing to keep")
         }
@@ -264,13 +277,19 @@ fn version_model_hostile_peer_rules() {
     assert_eq!(
         huge.check_peer(id, None, &records, trusted),
         Err(PeerReject::TooManyAxes),
-        "vector above 4096 axes"
+        "vector above the axis cap"
+    );
+    let at_cap = info("f.txt", &axes[..MAX_AXES]);
+    assert_eq!(
+        at_cap.check_peer(id, None, &records, trusted),
+        Err(PeerReject::MissingRecord(0)),
+        "a vector at the axis cap passes the size rule"
     );
 
     let author = Version::from_pairs(vec![(id, 1)]);
-    let next = author.author(id, 10);
+    let next = author.author(id, 10).expect("room");
     assert_eq!(next.get(id), Some(10));
-    let guarded = author.author(id, 0);
+    let guarded = author.author(id, 0).expect("room");
     assert_eq!(
         guarded.get(id),
         Some(2),

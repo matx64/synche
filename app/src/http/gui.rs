@@ -26,7 +26,7 @@ pub fn template_engine() -> Environment<'static> {
     let mut engine = Environment::new();
     engine
         .add_template("index.html", include_str!("../../../gui/index.html"))
-        .expect("the embedded GUI template parses");
+        .expect("the template is a compile-time constant that always parses");
     engine
 }
 
@@ -43,7 +43,7 @@ async fn index(State(state): State<Arc<HttpState>>) -> Html<String> {
     let settings = state.trust.settings().await;
     let tmpl = engine
         .get_template("index.html")
-        .expect("index template exists");
+        .expect("template_engine always registers index.html");
     let rendered = tmpl
         .render(context! {
             dirs => Serde(&dirs),

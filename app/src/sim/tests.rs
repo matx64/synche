@@ -1,8 +1,9 @@
 use super::harness::{Expect, FOLDER, Sim};
-use crate::folder::{ApiCommand, FolderStateKind};
+use crate::folder::{ApiCommand, FolderMsg, FolderStateKind};
+use crate::model::{MAX_AXES, Version};
 use crate::net::messages::Close;
 use crate::net::sim::Sabotage;
-use crate::store::StoreLimits;
+use crate::store::{FileWrite, StoreLimits};
 use std::future::Future;
 use std::os::unix::fs::PermissionsExt;
 use std::pin::Pin;
@@ -292,6 +293,40 @@ async fn interrupted_transfer(sim: &mut Sim) -> Expect {
     assert!(held > 0, "nothing to resume from");
     sim.sabotage(0, 1, None);
     Expect::kept(&[&big])
+}
+
+async fn row_above_the_axis_cap(sim: &mut Sim) -> Expect {
+    seeded(sim, 2, &[("base", "shared")]).await;
+    sim.partition(0, 1);
+    sim.write(0, "wide", "too much history");
+    sim.run_for(3_000).await;
+    let row = sim.row(0, "wide").await.expect("indexed");
+    let mut file = row.file.clone();
+    let mut axes = file.version.to_pairs();
+    axes.extend((1..=MAX_AXES as u64).map(|axis| (axis, 1)));
+    file.version = Version::from_pairs(axes);
+    let store = sim.running(0).store.clone();
+    let mut tx = store.begin_folder_tx(FOLDER).await.expect("tx");
+    let write = FileWrite {
+        file: file.clone(),
+        local_sig: row.local_sig,
+        ignored: Some(false),
+    };
+    tx.put_files(&[write], &[file.seq], 0).await.expect("widen");
+    tx.commit().await.expect("commit");
+    sim.write(0, "fine", "travels");
+    sim.run_for(3_000).await;
+    let ends = sim.net.ends().len();
+    sim.heal(0, 1);
+    sim.until_row(1, "fine").await;
+    sim.settle().await;
+    assert!(sim.row(1, "wide").await.is_none());
+    assert_eq!(sim.net.ends().len(), ends, "the session stays up");
+    std::fs::remove_file(sim.path(0, "wide")).expect("remove");
+    let mut tx = store.begin_folder_tx(FOLDER).await.expect("tx");
+    tx.drop_rows(&[file.path]).await.expect("drop");
+    tx.commit().await.expect("commit");
+    Expect::kept(&["shared", "travels"])
 }
 
 async fn crash_between_commit_and_row(sim: &mut Sim) -> Expect {
@@ -643,6 +678,7 @@ async fn t9_two_node_convergence() {
         directory_replaced_by_file_against_child_create,
         rename_without_transfer,
         interrupted_transfer,
+        row_above_the_axis_cap,
         crash_between_commit_and_row,
         power_loss_with_clock_back,
         store_lost,
@@ -659,6 +695,7 @@ async fn t9_two_node_convergence() {
         unignore_after_both_edited,
         ignore_pattern_removed,
         ignored_paths_stay_home,
+        served_trust_reset_does_not_fire_again,
     ])
     .await;
 }
@@ -939,8 +976,18 @@ async fn cleared_vouches(sim: &mut Sim) -> Expect {
         sim.step(20).await;
     }
     assert!(logged > 0, "the w rejection never landed on a");
+    let epoch = sim.running(0).handles[&FOLDER].ctx.status().epoch;
+    let reset = sim.hold("reset_commit", 0);
     sim.drop_connection(0, 1);
+    sim.reached(&reset).await;
+    assert_eq!(
+        sim.running(0).handles[&FOLDER].ctx.status().epoch,
+        epoch,
+        "the epoch moves only after the progress delete commits"
+    );
+    reset.release();
     sim.settle().await;
+    assert_ne!(sim.running(0).handles[&FOLDER].ctx.status().epoch, epoch);
     assert_eq!(sim.read(0, "w").as_deref(), Some("second from c"));
     assert_unpaired(sim, 0, 2);
     Expect::kept(&["second from c"])
@@ -992,6 +1039,52 @@ async fn evicted_records_refetched(sim: &mut Sim) -> Expect {
     }
     assert_unpaired(sim, 0, 2);
     Expect::kept(&["from d 0", "from d 4"])
+}
+
+async fn served_trust_reset_does_not_fire_again(sim: &mut Sim) -> Expect {
+    let blind = StoreLimits {
+        rejection_log_cap: 0,
+        ..StoreLimits::default()
+    };
+    folderless(sim, &[blind, StoreLimits::default()]).await;
+    sim.settle().await;
+    for _ in 0..10 {
+        sim.step(0).await;
+    }
+    let store = sim.running(0).store.clone();
+    let trust = sim.running(0).trust.clone();
+    let device = sim.nodes[1].device;
+    let first = sim.hold("reset_commit", 0);
+    let (done, served) = tokio::sync::oneshot::channel();
+    sim.running(0).handles[&FOLDER]
+        .msgs
+        .send(FolderMsg::TrustReset(done))
+        .await
+        .expect("folder alive");
+    for _ in 0..2_000 {
+        if first.reached() {
+            break;
+        }
+        sim.step(0).await;
+    }
+    assert!(first.reached(), "the trust reset never started");
+    trust.pair(device, "node1").await.expect("pair");
+    first.release();
+    let second = sim.hold("reset_commit", 0);
+    served.await.expect("trust reset served");
+    store
+        .log_h2_rejection(FOLDER, 7, None)
+        .await
+        .expect("log rejection");
+    sim.run_for(30_000).await;
+    assert!(
+        !second.reached(),
+        "the change a trust reset served must not reset again"
+    );
+    trust.revoke(&device).await.expect("revoke");
+    sim.reached(&second).await;
+    second.release();
+    Expect::kept(&[])
 }
 
 async fn overflowed_rejection_log(sim: &mut Sim) -> Expect {

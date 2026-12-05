@@ -2,6 +2,7 @@ use super::link::Link;
 use super::messages::Close;
 use super::transfer::STREAM_PING;
 use crate::model::DeviceId;
+use crate::util::sync::MutexExt;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::sync::Arc;
@@ -27,7 +28,7 @@ struct LiveSession {
 impl LiveSession {
     fn eject_with(&self, reason: Close) {
         {
-            let mut slot = self.eject_reason.lock().expect("eject reason lock");
+            let mut slot = self.eject_reason.locked();
             if slot.is_none() || reason == Close::NotTrusted {
                 *slot = Some(reason);
             }
@@ -48,7 +49,7 @@ impl LiveSet {
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<DeviceId, LiveSession>> {
-        self.map.lock().expect("session set lock")
+        self.map.locked()
     }
 }
 
@@ -68,7 +69,7 @@ impl ClaimHandle {
     pub async fn ejected(&self) -> Close {
         loop {
             let notified = self.eject.notified();
-            let reason = *self.eject_reason.lock().expect("eject reason lock");
+            let reason = *self.eject_reason.locked();
             if let Some(close) = reason {
                 return close;
             }
@@ -119,16 +120,16 @@ impl SessionSet {
     }
 
     pub fn note_revoked(&self, key: &DeviceId) {
-        self.revoked.lock().expect("revoked set lock").insert(*key);
+        self.revoked.locked().insert(*key);
         self.eject_revoked(key);
     }
 
     pub fn clear_revoked(&self, key: &DeviceId) {
-        self.revoked.lock().expect("revoked set lock").remove(key);
+        self.revoked.locked().remove(key);
     }
 
     fn is_revoked(&self, key: &DeviceId) -> bool {
-        self.revoked.lock().expect("revoked set lock").contains(key)
+        self.revoked.locked().contains(key)
     }
 
     fn eject_revoked(&self, key: &DeviceId) {
@@ -147,11 +148,7 @@ impl SessionSet {
     }
 
     pub fn error(&self, key: &DeviceId) -> Option<String> {
-        self.errors
-            .lock()
-            .expect("session errors lock")
-            .get(key)
-            .cloned()
+        self.errors.locked().get(key).cloned()
     }
 
     pub async fn claim(
@@ -211,7 +208,7 @@ impl SessionSet {
                         live: self.live.clone(),
                     };
                     live.insert(*key, session);
-                    self.errors.lock().expect("session errors lock").remove(key);
+                    self.errors.locked().remove(key);
                     return Some(Claim::Keeper(handle));
                 }
                 Some(existing) => existing.clone(),
@@ -262,8 +259,7 @@ impl SessionSet {
             } else {
                 existing.eject_with(Close::DuplicateIdentity);
                 self.errors
-                    .lock()
-                    .expect("session errors lock")
+                    .locked()
                     .insert(*key, DUPLICATED_IDENTITY_ERROR.to_string());
                 Some(Claim::Loser(Close::DuplicateIdentity))
             }
@@ -299,7 +295,7 @@ impl SessionSet {
                     live: self.live.clone(),
                 };
                 live.insert(*key, session);
-                self.errors.lock().expect("session errors lock").remove(key);
+                self.errors.locked().remove(key);
                 Some(handle)
             } else {
                 None

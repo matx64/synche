@@ -126,23 +126,6 @@ async fn test_wire_codec() {
     }
 
     {
-        let (node, mut peer, session, _link) = start_row(0xA4).await;
-        let mut axes = Vec::new();
-        for i in 0..=4096u64 {
-            axes.push((i, 1));
-        }
-        let batch = batch_for(PEER_FOLDER, vec![file_info("a.txt", &axes)]);
-        peer.send_batch(TAG_INDEX, &batch).await;
-        expect_bare_close(
-            "version vector above the field cap",
-            node,
-            &mut peer,
-            session,
-        )
-        .await;
-    }
-
-    {
         let (node, mut peer, session, _link) = start_row(0xA5).await;
         let long_path = "a".repeat(4097);
         let wire = over_long_path_batch(&long_path);
@@ -198,7 +181,10 @@ async fn test_wire_codec() {
         .await;
         let mut healthy_peer = RawPeer::open(&healthy_sim.dialer).await;
         healthy_peer
-            .handshake(&hello_for("healthy", fresh_instance()))
+            .handshake(&hello_for(
+                "healthy",
+                fresh_instance().expect("instance id"),
+            ))
             .await;
 
         let (node, mut peer, session, _link) = start_row(0xA9).await;

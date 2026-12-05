@@ -10,6 +10,7 @@ use crate::net::transfer::FileServer;
 use crate::store::Store;
 use crate::util::hash::{ContentHash, FileSignature};
 use crate::util::paths::RelativePath;
+use crate::util::sync::MutexExt;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
@@ -38,27 +39,19 @@ pub struct Offers {
 
 impl Offers {
     pub fn record(&self, offer: Offer) {
-        if let Ok(mut inner) = self.inner.lock() {
-            if inner.len() >= OFFER_CAP && !inner.contains_key(&offer.folder_id) {
-                let oldest = *inner.keys().next().expect("offer cap check found no entry");
-                inner.remove(&oldest);
-            }
-            inner.insert(offer.folder_id, offer);
+        let mut inner = self.inner.locked();
+        if inner.len() >= OFFER_CAP && !inner.contains_key(&offer.folder_id) {
+            inner.pop_first();
         }
+        inner.insert(offer.folder_id, offer);
     }
 
     pub fn remove(&self, folder_id: FolderId) -> Option<Offer> {
-        self.inner
-            .lock()
-            .ok()
-            .and_then(|mut inner| inner.remove(&folder_id))
+        self.inner.locked().remove(&folder_id)
     }
 
     pub fn list(&self) -> Vec<Offer> {
-        self.inner
-            .lock()
-            .map(|inner| inner.values().cloned().collect())
-            .unwrap_or_default()
+        self.inner.locked().values().cloned().collect()
     }
 }
 

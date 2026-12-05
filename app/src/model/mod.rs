@@ -10,7 +10,8 @@ use thiserror::Error;
 pub type FolderId = u128;
 pub type ReplicaId = u64;
 
-pub const MAX_AXES: usize = 4096;
+pub const MAX_AXES: usize = 16_384;
+pub const WARN_AXES: usize = 8192;
 pub const POISON_FLOOR: u64 = (1u64 << 63) - (1u64 << 32);
 pub const MAX_ISSUABLE_COUNTER: u64 = POISON_FLOOR - 1;
 pub const REPLICA_CAP: u64 = 65_536;
@@ -113,6 +114,10 @@ impl ReplicaRecord {
     }
 }
 
+pub trait Attested {
+    fn attested(&self) -> &ReplicaRecord;
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Records {
     map: BTreeMap<ReplicaId, ReplicaRecord>,
@@ -121,15 +126,29 @@ pub struct Records {
 impl Records {
     pub fn admit(&mut self, record: ReplicaRecord) -> Result<ReplicaId, RecordError> {
         let id = record.replica_id();
-        if let Some(existing) = self.map.get(&id) {
-            if existing.device != record.device || existing.nonce != record.nonce {
-                return Err(RecordError::Collision(id));
-            }
+        if self.holds(id, &record)? {
             return Ok(id);
         }
         record.verify()?;
         self.map.insert(id, record);
         Ok(id)
+    }
+
+    pub fn admit_attested(&mut self, attested: &impl Attested) -> Result<ReplicaId, RecordError> {
+        let record = *attested.attested();
+        let id = record.replica_id();
+        if !self.holds(id, &record)? {
+            self.map.insert(id, record);
+        }
+        Ok(id)
+    }
+
+    fn holds(&self, id: ReplicaId, record: &ReplicaRecord) -> Result<bool, RecordError> {
+        match self.map.get(&id) {
+            None => Ok(false),
+            Some(held) if held.device == record.device && held.nonce == record.nonce => Ok(true),
+            Some(_) => Err(RecordError::Collision(id)),
+        }
     }
 
     pub fn get(&self, id: ReplicaId) -> Option<&ReplicaRecord> {
@@ -145,6 +164,10 @@ impl Records {
     }
 }
 
+#[derive(Debug, Error, PartialEq, Eq, Clone, Copy)]
+#[error("version vector would exceed {MAX_AXES} axes")]
+pub struct VersionFull;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct Version(BTreeMap<ReplicaId, u64>);
 
@@ -157,11 +180,22 @@ impl Version {
         self.0.len()
     }
 
+    pub fn over_cap(&self) -> bool {
+        self.axes() > MAX_AXES
+    }
+
+    fn capped(self) -> Result<Version, VersionFull> {
+        if self.over_cap() {
+            return Err(VersionFull);
+        }
+        Ok(self)
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (ReplicaId, u64)> + '_ {
         self.0.iter().map(|(k, v)| (*k, *v))
     }
 
-    pub fn pointwise_max(&self, other: &Version) -> Version {
+    pub fn pointwise_max(&self, other: &Version) -> Result<Version, VersionFull> {
         let mut out = self.0.clone();
         for (axis, counter) in &other.0 {
             let slot = out.entry(*axis).or_insert(0);
@@ -169,14 +203,18 @@ impl Version {
                 *slot = *counter;
             }
         }
-        Version(out)
+        Version(out).capped()
     }
 
-    pub fn author(&self, replica: ReplicaId, counter_next: u64) -> Version {
+    pub fn author(&self, replica: ReplicaId, counter_next: u64) -> Result<Version, VersionFull> {
         let mut out = self.0.clone();
         let previous = out.get(&replica).copied().unwrap_or(0);
         out.insert(replica, counter_next.max(previous + 1));
-        Version(out)
+        Version(out).capped()
+    }
+
+    pub fn has_room_for(&self, replica: Option<ReplicaId>) -> bool {
+        self.0.len() < MAX_AXES || replica.is_some_and(|replica| self.0.contains_key(&replica))
     }
 
     pub fn has_poisoned_counter(&self) -> bool {
@@ -282,7 +320,7 @@ impl FileInfo {
         if self.version.has_poisoned_counter() {
             return Err(PeerReject::Poisoned);
         }
-        if self.version.axes() > MAX_AXES {
+        if self.version.over_cap() {
             return Err(PeerReject::TooManyAxes);
         }
         for axis in self.version.0.keys() {
@@ -311,41 +349,41 @@ pub enum Apply {
     },
 }
 
-pub fn merge(local: &FileInfo, other: &FileInfo) -> Apply {
-    match local.compare(other) {
-        Cmp::Equal => match merge_equal(local, other) {
+pub fn merge(local: &FileInfo, other: &FileInfo) -> Result<Apply, VersionFull> {
+    Ok(match local.compare(other) {
+        Cmp::Equal => match merge_equal(local, other)? {
             None => Apply::Unchanged,
             Some(row) => Apply::Row(row),
         },
         Cmp::Dominates => Apply::Unchanged,
-        Cmp::Dominated => Apply::Row(accept_dominates(local, other)),
+        Cmp::Dominated => Apply::Row(accept_dominates(local, other)?),
         Cmp::Concurrent => {
             let (winner, loser) = winner(local, other);
             let copy = conflict_copy_loser(winner, loser);
             let mut row = winner.clone();
-            row.version = local.version.pointwise_max(&other.version);
+            row.version = local.version.pointwise_max(&other.version)?;
             Apply::Conflict {
                 row,
                 copy: copy.cloned(),
             }
         }
-    }
+    })
 }
 
-pub fn merge_equal(local: &FileInfo, other: &FileInfo) -> Option<FileInfo> {
+pub fn merge_equal(local: &FileInfo, other: &FileInfo) -> Result<Option<FileInfo>, VersionFull> {
     let mut row = local.clone();
-    row.version = local.version.pointwise_max(&other.version);
+    row.version = local.version.pointwise_max(&other.version)?;
     if (other.mtime_ns, &other.modified_by) > (local.mtime_ns, &local.modified_by) {
         row.mtime_ns = other.mtime_ns;
         row.modified_by = other.modified_by;
     }
-    if row == *local { None } else { Some(row) }
+    Ok((row != *local).then_some(row))
 }
 
-pub fn accept_dominates(local: &FileInfo, remote: &FileInfo) -> FileInfo {
+pub fn accept_dominates(local: &FileInfo, remote: &FileInfo) -> Result<FileInfo, VersionFull> {
     let mut row = remote.clone();
-    row.version = local.version.pointwise_max(&remote.version);
-    row
+    row.version = local.version.pointwise_max(&remote.version)?;
+    Ok(row)
 }
 
 pub fn winner<'a>(a: &'a FileInfo, b: &'a FileInfo) -> (&'a FileInfo, &'a FileInfo) {

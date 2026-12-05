@@ -1,3 +1,5 @@
+mod steady;
+
 use super::codec::{self, CodecError, TAG_CLOSE, TAG_FOLDERS, TAG_HELLO, TAG_REPLICAS};
 use super::exchange::{Exchange, ExchangeArgs};
 use super::link::{BoxRecv, BoxSend, Link};
@@ -11,16 +13,17 @@ use super::transfer::{DepsForStreams, dispatch_stream};
 pub use super::transfer::{
     FileServer, MAX_INBOUND_TRANSFERS, PullError, STREAM_FILE, STREAM_GIT, STREAM_PING, pull,
 };
-use crate::identity::{Admission, ConnPath, TrustStore, fresh_instance, now_unix_ms};
+use crate::identity::{Admission, ConnPath, TrustStore, now_unix_ms};
 use crate::model::{DeviceId, FolderId};
 use crate::store::{Store, VerifiedRecord};
+use crate::util::sync::MutexExt;
 use async_trait::async_trait;
 use std::collections::HashSet;
 use std::io;
 use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
+use steady::{PeerSide, SteadyWatches, apply_folder_entries, close_after_cancel, steady_loop};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::{Notify, Semaphore, broadcast, mpsc, watch};
 use tokio::time::{Instant, timeout, timeout_at};
@@ -39,13 +42,13 @@ pub struct SessionConfig {
     pub path: ConnPath,
 }
 
-impl Default for SessionConfig {
-    fn default() -> Self {
+impl SessionConfig {
+    pub fn new(instance: [u8; 16]) -> Self {
         Self {
             device_name: String::new(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             capabilities: 0,
-            instance: fresh_instance(),
+            instance,
             path: ConnPath::Unknown,
         }
     }
@@ -87,7 +90,7 @@ impl RecordsPending {
     }
 
     fn extend(&self, replicas: &[crate::model::ReplicaId]) {
-        let mut set = self.set.lock().unwrap();
+        let mut set = self.set.locked();
         for replica in replicas {
             if !set.contains(replica) {
                 set.push(*replica);
@@ -96,7 +99,7 @@ impl RecordsPending {
     }
 
     fn take(&self) -> Vec<crate::model::ReplicaId> {
-        std::mem::take(&mut self.set.lock().unwrap())
+        std::mem::take(&mut self.set.locked())
     }
 }
 
@@ -211,46 +214,25 @@ impl FrameWriter {
     }
 }
 
-#[derive(Default)]
 struct Control {
-    writer: Option<FrameWriter>,
-    rx: Option<BoxRecv>,
+    writer: FrameWriter,
+    rx: BoxRecv,
 }
 
 impl Control {
     fn new(tx: BoxSend, rx: BoxRecv) -> Self {
         Self {
-            writer: Some(spawn_writer(tx)),
-            rx: Some(rx),
+            writer: spawn_writer(tx),
+            rx,
         }
     }
 
-    fn writer(&self) -> &FrameWriter {
-        self.writer.as_ref().expect("control send side is present")
-    }
-
-    fn take_writer(&mut self) -> Option<FrameWriter> {
-        self.writer.take()
-    }
-
-    fn done_handle(&self) -> watch::Receiver<bool> {
-        self.writer().done.clone()
-    }
-
-    fn take_rx(&mut self) -> Option<BoxRecv> {
-        self.rx.take()
-    }
-
     async fn send<T: serde::Serialize>(&mut self, tag: u8, msg: &T) -> Result<(), CodecError> {
-        self.writer().send(tag, msg).await
+        self.writer.send(tag, msg).await
     }
 
     async fn recv(&mut self) -> Result<ControlMsg, CodecError> {
-        let rx = self
-            .rx
-            .as_mut()
-            .expect("control receive side is still owned");
-        let (tag, payload) = codec::read_frame(rx).await?;
+        let (tag, payload) = codec::read_frame(&mut self.rx).await?;
         ControlMsg::decode(tag, &payload)
     }
 }
@@ -323,10 +305,9 @@ pub async fn run(
             return end;
         }
     };
-    let done = control.done_handle();
-    end = exchange(&mut control, &remote, &deps, claim, greeting, &rt, resyncs).await;
+    let done = control.writer.done.clone();
+    end = exchange(control, &remote, &deps, claim, greeting, &rt, resyncs).await;
     acceptor.abort();
-    drop(control);
     let deadline = *rt.closing_at.get_or_init(|| Instant::now() + CLOSE_DRAIN);
     let _ = timeout_at(deadline, wait_writer_done(&done)).await;
     link.close();
@@ -363,10 +344,13 @@ fn spawn_stream_acceptor(
     })
 }
 
-async fn shutdown_session(mut control: Control, link: &Arc<dyn Link>) {
-    if let Some(done) = control.take_writer().map(|writer| writer.done) {
-        let _ = timeout(CLOSE_DRAIN, wait_writer_done(&done)).await;
-    }
+async fn shutdown_session(control: Control, link: &Arc<dyn Link>) {
+    let Control {
+        writer: FrameWriter { queue, done },
+        rx: _rx,
+    } = control;
+    drop(queue);
+    let _ = timeout(CLOSE_DRAIN, wait_writer_done(&done)).await;
     link.close();
 }
 
@@ -510,7 +494,7 @@ fn failed_with(failed: &mut SessionEnd, problem: String) -> SessionEnd {
 }
 
 async fn send_close(control: &mut Control, close: Close) -> Option<Close> {
-    match control.writer().send(TAG_CLOSE, &close).await {
+    match control.writer.send(TAG_CLOSE, &close).await {
         Ok(()) => Some(close),
         Err(_) => None,
     }
@@ -597,7 +581,7 @@ async fn pre_steady(
 }
 
 async fn exchange(
-    control: &mut Control,
+    mut control: Control,
     remote: &DeviceId,
     deps: &SessionDeps,
     claim: ClaimHandle,
@@ -606,7 +590,7 @@ async fn exchange(
     resyncs: Option<broadcast::Receiver<DeviceId>>,
 ) -> SessionEnd {
     let pre = tokio::select! {
-        result = pre_steady(control, remote, deps, rt, greeting) => Ok(result),
+        result = pre_steady(&mut control, remote, deps, rt, greeting) => Ok(result),
         close = rt.close_signal.wait() => Err(close),
         close = deps.close_signal.wait() => Err(close),
         eject = claim.ejected() => Err(eject),
@@ -617,7 +601,7 @@ async fn exchange(
         Err(close) => {
             rt.close_signal.signal(close);
             let deadline = *rt.closing_at.get_or_init(|| Instant::now() + CLOSE_DRAIN);
-            let sent = match timeout_at(deadline, control.writer().send(TAG_CLOSE, &close)).await {
+            let sent = match timeout_at(deadline, control.writer.send(TAG_CLOSE, &close)).await {
                 Ok(Ok(())) => Some(close),
                 _ => None,
             };
@@ -627,12 +611,7 @@ async fn exchange(
             };
         }
     };
-    let Some(writer) = control.take_writer() else {
-        return SessionEnd {
-            problem: Some("control send side already taken".to_string()),
-            ..SessionEnd::default()
-        };
-    };
+    let Control { writer, rx } = control;
     let state = Exchange::new(ExchangeArgs {
         remote: *remote,
         store: deps.store.clone(),
@@ -656,7 +635,7 @@ async fn exchange(
     let publisher = tokio::spawn(peer.exchange.clone().run());
     let end = steady_loop(
         writer,
-        control.take_rx(),
+        rx,
         deps,
         rt,
         claim,
@@ -669,320 +648,6 @@ async fn exchange(
     .await;
     publisher.abort();
     end
-}
-
-struct PeerSide {
-    exchange: Arc<Exchange>,
-    ever_shared: HashSet<FolderId>,
-}
-
-struct SteadyWatches {
-    resyncs: Option<broadcast::Receiver<DeviceId>>,
-    folder_changes: Option<watch::Receiver<u64>>,
-}
-
-async fn steady_loop(
-    writer: FrameWriter,
-    rx: Option<BoxRecv>,
-    deps: &SessionDeps,
-    rt: &SessionRuntime,
-    claim: ClaimHandle,
-    mut peer: PeerSide,
-    mut watches: SteadyWatches,
-) -> SessionEnd {
-    let mut end = SessionEnd::default();
-    let remote = rt.remote;
-    let Some(rx) = rx else {
-        end.problem = Some("control receive side already taken".to_string());
-        peer.exchange.cancel_senders();
-        return end;
-    };
-    let (frame_tx, mut frame_rx) = mpsc::channel::<Result<ControlMsg, CodecError>>(1);
-    let reader = tokio::spawn(async move {
-        let mut rx = rx;
-        loop {
-            let frame = match codec::read_frame(&mut rx).await {
-                Ok((tag, payload)) => match ControlMsg::decode(tag, &payload) {
-                    Ok(msg) => msg,
-                    Err(e) => {
-                        let _ = frame_tx.send(Err(e)).await;
-                        return;
-                    }
-                },
-                Err(e) => {
-                    let _ = frame_tx.send(Err(e)).await;
-                    return;
-                }
-            };
-            if frame_tx.send(Ok(frame)).await.is_err() {
-                return;
-            }
-        }
-    });
-    loop {
-        tokio::select! {
-            frame = frame_rx.recv() => {
-                let msg = match frame {
-                    Some(Ok(msg)) => msg,
-                    Some(Err(CodecError::UnexpectedEof)) => {
-                        end.problem = Some("peer closed the control stream".to_string());
-                        break;
-                    }
-                    Some(Err(e)) => {
-                        end.problem = Some(format!("bad control frame: {e}"));
-                        break;
-                    }
-                    None => {
-                        end.problem = Some("control reader ended".to_string());
-                        break;
-                    }
-                };
-                match msg {
-                    ControlMsg::Replicas(frame) => {
-                        match race_actor_op(rt, deps, &claim, ingest_records(deps, rt, &remote, &frame))
-                            .await
-                        {
-                            Ok(_) => {}
-                            Err(close) => {
-                                end.sent = close_after_cancel(&writer, &peer, rt, close).await;
-                                break;
-                            }
-                        }
-                    }
-                    ControlMsg::Folders(frame) => {
-                        if let Some(close) =
-                            apply_folder_entries(deps, &mut peer, frame.folders, rt, &claim).await
-                        {
-                            end.sent = close_after_cancel(&writer, &peer, rt, close).await;
-                            break;
-                        }
-                    }
-                    ControlMsg::Index(batch) | ControlMsg::IndexUpdate(batch) => {
-                        if deps.folders.shared(&remote, batch.folder_id)
-                            && peer.exchange.peer_shares(batch.folder_id)
-                        {
-                            let applied = tokio::select! {
-                                applied = deps.folders.forward_batch(&remote, batch) => applied,
-                                close = rt.close_signal.wait() => {
-                                    end.sent = close_after_cancel(&writer, &peer, rt, close).await;
-                                    break;
-                                }
-                                close = deps.close_signal.wait() => {
-                                    end.sent = close_after_cancel(&writer, &peer, rt, close).await;
-                                    break;
-                                }
-                                eject = claim.ejected() => {
-                                    end.sent = close_after_cancel(&writer, &peer, rt, eject).await;
-                                    break;
-                                }
-                            };
-                            let mut over = false;
-                            for _ in 0..applied.violations {
-                                over |= rt.violations.record("hostile index rows").await;
-                            }
-                            if over {
-                                end.sent = close_after_cancel(&writer, &peer, rt, Close::ProtocolError).await;
-                                break;
-                            }
-                            if applied.resync {
-                                tracing::info!("missing replica records from {remote}; resyncing");
-                                end.sent = close_after_cancel(&writer, &peer, rt, Close::Resync).await;
-                                break;
-                            }
-                        } else if peer.ever_shared.contains(&batch.folder_id) {
-                            tracing::debug!("dropped a batch left in flight for folder {}", batch.folder_id);
-                        } else if rt.violations.record("batch for an unshared folder").await {
-                            end.sent = close_after_cancel(&writer, &peer, rt, Close::ProtocolError).await;
-                            break;
-                        }
-                    }
-                    ControlMsg::Close(close) => {
-                        end.received = Some(close);
-                        break;
-                    }
-                    ControlMsg::Hello(_) => {
-                        end.problem = Some("unexpected second Hello".to_string());
-                        break;
-                    }
-                }
-            }
-            resync = next_resync(watches.resyncs.as_mut(), &remote) => {
-                if resync {
-                    end.sent = close_after_cancel(&writer, &peer, rt, Close::Resync).await;
-                    break;
-                }
-                watches.resyncs = None;
-            }
-            change = async {
-                match watches.folder_changes.as_mut() {
-                    Some(changes) => changes.changed().await,
-                    None => std::future::pending().await,
-                }
-            } => {
-                if change.is_ok()
-                    && let Some(close) =
-                        store_pending_vouches(deps, &mut peer, rt, &claim).await
-                {
-                    end.sent = close_after_cancel(&writer, &peer, rt, close).await;
-                    break;
-                }
-            }
-            close = rt.close_signal.wait() => {
-                end.sent = close_after_cancel(&writer, &peer, rt, close).await;
-                break;
-            }
-            close = deps.close_signal.wait() => {
-                end.sent = close_after_cancel(&writer, &peer, rt, close).await;
-                break;
-            }
-            eject = claim.ejected() => {
-                end.sent = close_after_cancel(&writer, &peer, rt, eject).await;
-                break;
-            }
-        }
-    }
-    peer.exchange.cancel_senders();
-    reader.abort();
-    end
-}
-
-async fn next_resync(
-    resyncs: Option<&mut broadcast::Receiver<DeviceId>>,
-    remote: &DeviceId,
-) -> bool {
-    let Some(resyncs) = resyncs else {
-        return std::future::pending().await;
-    };
-    loop {
-        match resyncs.recv().await {
-            Ok(device) if device == *remote => return true,
-            Ok(_) => {}
-            Err(broadcast::error::RecvError::Lagged(_)) => return true,
-            Err(broadcast::error::RecvError::Closed) => return false,
-        }
-    }
-}
-
-async fn close_after_cancel(
-    writer: &FrameWriter,
-    peer: &PeerSide,
-    rt: &SessionRuntime,
-    close: Close,
-) -> Option<Close> {
-    rt.close_signal.signal(close);
-    peer.exchange.cancel_senders();
-    let deadline = *rt.closing_at.get_or_init(|| Instant::now() + CLOSE_DRAIN);
-    let _ = timeout_at(deadline, async {
-        while rt.sender_live.load(Ordering::SeqCst) > 0 {
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    })
-    .await;
-    match timeout_at(deadline, writer.send(TAG_CLOSE, &close)).await {
-        Ok(Ok(())) => Some(close),
-        _ => None,
-    }
-}
-
-async fn race_actor_op<T>(
-    rt: &SessionRuntime,
-    deps: &SessionDeps,
-    claim: &ClaimHandle,
-    op: impl std::future::Future<Output = T>,
-) -> Result<T, Close> {
-    tokio::select! {
-        value = op => Ok(value),
-        close = rt.close_signal.wait() => Err(close),
-        close = deps.close_signal.wait() => Err(close),
-        eject = claim.ejected() => Err(eject),
-    }
-}
-
-async fn store_pending_vouches(
-    deps: &SessionDeps,
-    peer: &mut PeerSide,
-    rt: &SessionRuntime,
-    claim: &ClaimHandle,
-) -> Option<Close> {
-    let remote = peer.exchange.remote;
-    for (folder, entry) in peer.exchange.theirs_entries() {
-        if peer.ever_shared.contains(&folder)
-            || !entry.shared
-            || !deps.folders.shared(&remote, folder)
-        {
-            continue;
-        }
-        match store_vouches(deps, peer, rt, claim, folder, entry.vouches.clone()).await {
-            Ok(true) => return Some(Close::Resync),
-            Ok(false) => {}
-            Err(close) => return Some(close),
-        }
-    }
-    None
-}
-
-async fn store_vouches(
-    deps: &SessionDeps,
-    peer: &mut PeerSide,
-    rt: &SessionRuntime,
-    claim: &ClaimHandle,
-    folder: crate::model::FolderId,
-    vouches: Vec<crate::identity::Vouch>,
-) -> Result<bool, Close> {
-    let remote = peer.exchange.remote;
-    peer.ever_shared.insert(folder);
-    let before = deps.trust.revision();
-    if let Err(e) = deps.trust.store_vouches(folder, &remote, &vouches).await {
-        tracing::warn!("could not store vouches from {remote}: {e}");
-    }
-    if deps.trust.revision() != before {
-        let folders = deps.folders.clone();
-        let task = tokio::spawn(async move { folders.vouches_changed(&remote, folder).await });
-        match race_actor_op(rt, deps, claim, task).await {
-            Ok(Ok(changed)) => return Ok(changed),
-            Ok(Err(_)) => {}
-            Err(close) => return Err(close),
-        }
-    }
-    Ok(false)
-}
-
-async fn apply_folder_entries(
-    deps: &SessionDeps,
-    peer: &mut PeerSide,
-    entries: Vec<FolderState>,
-    rt: &SessionRuntime,
-    claim: &ClaimHandle,
-) -> Option<Close> {
-    let remote = peer.exchange.remote;
-    for entry in entries {
-        let folder = entry.folder_id;
-        let mut resync = false;
-        if entry.shared && deps.folders.shared(&remote, folder) {
-            match store_vouches(deps, peer, rt, claim, folder, entry.vouches.clone()).await {
-                Ok(changed) => resync = changed,
-                Err(close) => return Some(close),
-            }
-        } else if entry.shared {
-            deps.folders.offer(&remote, &entry);
-        }
-        if peer.exchange.peer_entry(entry)
-            && deps.folders.shared(&remote, folder)
-            && let Err(close) =
-                race_actor_op(rt, deps, claim, deps.folders.peer_ready(&remote, folder)).await
-        {
-            return Some(close);
-        }
-        if peer.exchange.peer_folder_count() > MAX_PEER_FOLDERS
-            || peer.ever_shared.len() > MAX_PEER_FOLDERS
-        {
-            return Some(Close::ProtocolError);
-        }
-        if resync {
-            return Some(Close::Resync);
-        }
-    }
-    None
 }
 
 async fn send_records(

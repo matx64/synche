@@ -166,18 +166,17 @@ fn paths_and_conflict_names() {
         name.len()
     );
     assert!(copy.is_conflict_file(), "{copy}");
+    let cut_multi = rel(&format!("reports/{}.txt", long_stem(199)));
     assert_eq!(
-        copy.conflict_origin().as_ref(),
-        Some(&multi_path.conflict_trunc().unwrap()),
+        copy.as_str(),
+        format!(
+            "reports/{}_CONFLICT_4000_brro1nejbrro_07070707.txt",
+            long_stem(199)
+        ),
         "cut on a character boundary, extension kept"
     );
-    assert!(
-        multi_path
-            .conflict_trunc()
-            .unwrap()
-            .as_str()
-            .ends_with(".txt")
-    );
+    assert_eq!(copy.conflict_origin().as_ref(), Some(&cut_multi));
+    assert_eq!(multi_path.conflict_trunc().as_ref(), Ok(&cut_multi));
 
     let deep_dir = std::iter::repeat_n(long_stem(250), 15)
         .chain(std::iter::once(long_stem(150)))
@@ -213,12 +212,19 @@ fn paths_and_conflict_names() {
         "truncated copy with _99999 stays within 255 bytes"
     );
     assert_eq!(
-        with_n.conflict_origin().as_ref(),
-        Some(&long_origin.conflict_trunc().unwrap()),
+        with_n.as_str(),
+        format!(
+            "reports/{}_CONFLICT_0_brro1nejbrro_07070707_99999.txt",
+            long_stem(200)
+        ),
+        "the stem is cut against the fixed reserve"
+    );
+    assert_eq!(
+        with_n.conflict_origin(),
+        Some(rel(&format!("reports/{}.txt", long_stem(200)))),
         "conflict_origin returns trunc(P) for a truncated copy"
     );
 
-    let trunc = multi_path.conflict_trunc().unwrap();
     let four_digit = multi_path
         .conflict_file_name(4_000_000_000, &DEVICE, &HASH, None)
         .expect("copy name");
@@ -264,12 +270,12 @@ fn paths_and_conflict_names() {
 
     assert_eq!(
         four_digit.conflict_origin().as_ref(),
-        Some(&trunc),
+        Some(&cut_multi),
         "4-digit ms"
     );
     assert_eq!(
         negative.conflict_origin().as_ref(),
-        Some(&trunc),
+        Some(&cut_multi),
         "negative mtime"
     );
     let negative_name = negative.as_str().rsplit('/').next().unwrap();

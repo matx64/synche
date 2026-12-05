@@ -28,6 +28,8 @@ const KEY_TEMP_SUFFIX: &str = ".tmp";
 pub enum KeyError {
     #[error("device key file is corrupt")]
     Corrupt,
+    #[error("the OS random source is unavailable")]
+    Entropy,
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -39,10 +41,10 @@ pub struct DeviceKey {
 }
 
 impl DeviceKey {
-    pub fn generate() -> Self {
+    pub fn generate() -> Result<Self, KeyError> {
         let mut secret = [0u8; KEY_LEN];
-        fill_random(&mut secret).expect("OS entropy is unavailable");
-        Self::from_secret(secret)
+        fill_random(&mut secret).map_err(|_| KeyError::Entropy)?;
+        Ok(Self::from_secret(secret))
     }
 
     pub fn from_secret(secret: [u8; KEY_LEN]) -> Self {
@@ -74,7 +76,7 @@ impl DeviceKey {
                 Ok(key)
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let key = Self::generate();
+                let key = Self::generate()?;
                 key.write_new(&path).await?;
                 Ok(key)
             }
@@ -137,10 +139,10 @@ impl store::Signer for DeviceKey {
     }
 }
 
-pub fn fresh_instance() -> [u8; 16] {
+pub fn fresh_instance() -> Result<[u8; 16], KeyError> {
     let mut out = [0u8; 16];
-    fill_random(&mut out).expect("OS entropy is unavailable");
-    out
+    fill_random(&mut out).map_err(|_| KeyError::Entropy)?;
+    Ok(out)
 }
 
 pub async fn load_or_create_api_token(data_dir: &Path) -> Result<[u8; TOKEN_LEN], KeyError> {
@@ -153,7 +155,7 @@ pub async fn load_or_create_api_token(data_dir: &Path) -> Result<[u8; TOKEN_LEN]
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let mut token = [0u8; TOKEN_LEN];
-            fill_random(&mut token).map_err(|_| KeyError::Corrupt)?;
+            fill_random(&mut token).map_err(|_| KeyError::Entropy)?;
             write_token(&path, &token).await?;
             Ok(token)
         }

@@ -418,12 +418,19 @@ impl FolderActor {
             return false;
         };
         let _ = std::fs::remove_file(displaced);
-        let Ok((replica, counter)) = self.take_draw_or_error().await else {
-            return true;
-        };
         let mut row = loser;
         row.path = copy_path.clone();
-        row.version = base.author(replica, counter);
+        row.version = match self.author_version(base).await {
+            Ok(version) => version,
+            Err(error) => {
+                tracing::warn!(
+                    "{copy_path} is left for the next scan to index: {}",
+                    error.to_message()
+                );
+                self.ctx.push_hints(false, [copy_path]);
+                return true;
+            }
+        };
         let sig = lstat(&self.ctx.abs(&copy_path)).ok().map(|s| s.sig());
         bs.write_row(IndexRow::from_parts(row, sig, false));
         true

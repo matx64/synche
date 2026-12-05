@@ -2,7 +2,7 @@ use std::{io::IsTerminal, path::Path};
 
 use tracing_appender::{
     non_blocking::WorkerGuard,
-    rolling::{RollingFileAppender, Rotation},
+    rolling::{InitError, RollingFileAppender, Rotation},
 };
 use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -20,13 +20,12 @@ fn default_directive() -> &'static str {
     }
 }
 
-pub fn init(log_dir: &Path) -> LogGuards {
+pub fn init(log_dir: &Path) -> Result<LogGuards, InitError> {
     let file_appender = RollingFileAppender::builder()
         .rotation(Rotation::DAILY)
         .filename_prefix("synche.log")
         .max_log_files(MAX_LOG_FILES)
-        .build(log_dir)
-        .expect("failed to build rolling log appender");
+        .build(log_dir)?;
     let (file_writer, file_guard) = tracing_appender::non_blocking(file_appender);
 
     let env_filter =
@@ -47,5 +46,5 @@ pub fn init(log_dir: &Path) -> LogGuards {
         .with(file_layer)
         .init();
 
-    LogGuards { _file: file_guard }
+    Ok(LogGuards { _file: file_guard })
 }

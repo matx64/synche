@@ -21,7 +21,7 @@ async fn start(args: &cli::Cli) -> Result<(), String> {
         Some(path) => synche::util::dirs::SyncheDirs::rooted_at(path).map_err(|e| e.to_string())?,
         None => synche::util::dirs::SyncheDirs::from_os().map_err(|e| e.to_string())?,
     };
-    let _log_guards = synche::util::logging::init(dirs.log_dir());
+    let _log_guards = synche::util::logging::init(dirs.log_dir()).map_err(|e| e.to_string())?;
     tracing::info!("Synche v{}", env!("CARGO_PKG_VERSION"));
     synche::supervisor::run(dirs, args.ports())
         .await

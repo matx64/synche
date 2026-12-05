@@ -226,7 +226,8 @@ async fn test_admission_and_pairing() {
         let sim = crate::net::sim::pair();
         let session = spawn_acceptor(&node, sim.acceptor, remote, folders, files).await;
         let mut peer = RawPeer::open(&sim.dialer).await;
-        peer.send_hello(&hello_for("phone", fresh_instance())).await;
+        peer.send_hello(&hello_for("phone", fresh_instance().expect("instance id")))
+            .await;
         assert_eq!(
             peer.read_to_close().await,
             Some(Close::PairingPending),
@@ -250,8 +251,11 @@ async fn test_admission_and_pairing() {
         let sim = crate::net::sim::pair();
         let session = spawn_acceptor(&node, sim.acceptor, remote, folders, files).await;
         let mut peer = RawPeer::open(&sim.dialer).await;
-        peer.send_hello(&hello_for("ex-device", fresh_instance()))
-            .await;
+        peer.send_hello(&hello_for(
+            "ex-device",
+            fresh_instance().expect("instance id"),
+        ))
+        .await;
         assert_eq!(
             peer.read_to_close().await,
             Some(Close::NotTrusted),
@@ -429,7 +433,7 @@ async fn test_admission_and_pairing() {
         )
         .await;
         let mut p1 = RawPeer::open(&sim1.dialer).await;
-        let instance = fresh_instance();
+        let instance = fresh_instance().expect("instance id");
         p1.handshake(&hello_for("twice", instance)).await;
         let _pongs = crate::net::tests::serve_probe_pongs(sim1.dialer);
         let s2 = spawn_acceptor(
@@ -668,8 +672,11 @@ async fn test_admission_and_pairing() {
         )
         .await;
         let mut p1 = RawPeer::open(&sim1.dialer).await;
-        p1.handshake(&hello_for("revoked-mid", fresh_instance()))
-            .await;
+        p1.handshake(&hello_for(
+            "revoked-mid",
+            fresh_instance().expect("instance id"),
+        ))
+        .await;
         node.sessions.note_revoked(&remote);
         let end1 = expect_end(s1).await;
         assert_eq!(
@@ -687,8 +694,11 @@ async fn test_admission_and_pairing() {
         )
         .await;
         let mut p2 = RawPeer::open(&sim2.dialer).await;
-        p2.send_hello(&hello_for("revoked-mid", fresh_instance()))
-            .await;
+        p2.send_hello(&hello_for(
+            "revoked-mid",
+            fresh_instance().expect("instance id"),
+        ))
+        .await;
         assert_eq!(
             p2.read_to_close().await,
             Some(Close::NotTrusted),
@@ -715,8 +725,11 @@ async fn test_admission_and_pairing() {
         )
         .await;
         let mut peer = RawPeer::open(&sim.dialer).await;
-        peer.send_hello(&hello_for("revoked-early", fresh_instance()))
-            .await;
+        peer.send_hello(&hello_for(
+            "revoked-early",
+            fresh_instance().expect("instance id"),
+        ))
+        .await;
         peer.read_peer_exchange().await;
         node.sessions.note_revoked(&remote);
         let end = expect_end(session).await;

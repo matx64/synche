@@ -6,6 +6,7 @@ use crate::net::endpoint::{NetEndpoint, probe_connect};
 use crate::net::link::IrohLink;
 use crate::net::registry::SessionSet;
 use crate::store::Store;
+use crate::util::sync::MutexExt;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -275,29 +276,19 @@ fn handle_command(slots: &mut HashMap<DeviceId, Slot>, ctx: &Ctx, command: DialC
             }
         }
         DialCommand::TailnetOnline(stable) => {
-            let devices = ctx
-                .deps
-                .book
-                .lock()
-                .expect("address book lock")
-                .devices_for_node(&stable);
+            let devices = ctx.deps.book.locked().devices_for_node(&stable);
             if !devices.is_empty() {
                 for device in devices {
                     wake(slots, ctx, &device);
                 }
                 return;
             }
-            let probe_worthy = ctx
-                .deps
-                .book
-                .lock()
-                .expect("address book lock")
-                .is_probe_candidate(&stable);
+            let probe_worthy = ctx.deps.book.locked().is_probe_candidate(&stable);
             if !probe_worthy {
                 return;
             }
             let probe_eligible: Vec<DeviceId> = {
-                let book = ctx.deps.book.lock().expect("address book lock");
+                let book = ctx.deps.book.locked();
                 slots
                     .keys()
                     .filter(|d| !book.mapped_node_online(d))
@@ -362,12 +353,7 @@ fn poke(slots: &mut HashMap<DeviceId, Slot>, device: &DeviceId) {
 
 fn record_seen(ctx: &Ctx, device: DeviceId, addr: SocketAddr) {
     let now = now_unix_ms();
-    let stable = ctx
-        .deps
-        .book
-        .lock()
-        .expect("address book lock")
-        .record_success(device, addr, now);
+    let stable = ctx.deps.book.locked().record_success(device, addr, now);
     if let Err(e) = ctx.seen_tx.try_send(SeenNote::Note {
         device,
         at_ms: now,
@@ -395,12 +381,7 @@ fn dial_due(
             slot.phase = Phase::Connected(now);
             continue;
         }
-        let candidates: Vec<Candidate> = ctx
-            .deps
-            .book
-            .lock()
-            .expect("address book lock")
-            .candidates(device, now_unix_ms());
+        let candidates: Vec<Candidate> = ctx.deps.book.locked().candidates(device, now_unix_ms());
         let endpoint = ctx.deps.endpoint.clone();
         let book = ctx.deps.book.clone();
         let seen_tx = ctx.seen_tx.clone();
@@ -451,9 +432,7 @@ async fn dial_device(
             Err(reason) => {
                 tracing::debug!("dial failed: {reason}");
                 if is_wrong_key(&reason) {
-                    book.lock()
-                        .expect("address book lock")
-                        .clear_success(&device);
+                    book.locked().clear_success(&device);
                     let _ = seen_tx.send(SeenNote::ClearAddr { device }).await;
                     let (set, emptied) =
                         verify_candidates(book, seen_tx, device, &candidates).await;
@@ -527,22 +506,16 @@ async fn verify_candidates(
         match candidate.source {
             Source::LastSuccess => {}
             Source::Static => {
-                book.lock()
-                    .expect("address book lock")
-                    .flag_static_bad(device, candidate.addr);
+                book.locked().flag_static_bad(device, candidate.addr);
             }
             Source::LanMdns => {
-                book.lock()
-                    .expect("address book lock")
-                    .drop_lan_addr(&device, candidate.addr);
+                book.locked().drop_lan_addr(&device, candidate.addr);
             }
             Source::Tailscale => stale_mapping = true,
         }
     }
     if stale_mapping {
-        book.lock()
-            .expect("address book lock")
-            .unmap_device(&device);
+        book.locked().unmap_device(&device);
         let _ = seen_tx.send(SeenNote::ClearMapping { device }).await;
     }
     let emptied = clean.is_empty();
@@ -550,10 +523,7 @@ async fn verify_candidates(
 }
 
 async fn probe_sweep(book: &SharedBook, device: DeviceId) -> Option<(String, SocketAddr)> {
-    let targets = book
-        .lock()
-        .expect("address book lock")
-        .probe_targets(&device);
+    let targets = book.locked().probe_targets(&device);
     if targets.is_empty() {
         return None;
     }
@@ -600,7 +570,7 @@ async fn adopt_probe(
         })
         .await;
     let node_addrs: Vec<SocketAddr> = {
-        let mut book = book.lock().expect("address book lock");
+        let mut book = book.locked();
         book.record_success(device, addr, now);
         book.node_addrs(&stable)
     };

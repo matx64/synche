@@ -41,20 +41,21 @@ Core v1 design: `docs/design/0001-core-v1.md` is the source of truth for behavio
 ```
 app/src/
   main.rs, cli.rs      binary: arg parsing, logging, supervisor start, open/reset-identity
-  supervisor.rs        the wiring: store, trust, endpoint, sessions, dialer, LAN, Tailscale,
-                       folder fleet, HTTP server, SSE observer, signals, clean shutdown
+  supervisor/          the wiring (mod: startup/shutdown order), fleet (folder actors), links
+                       (accept/dial), observer (SSE), tasks (revocation, health, signals)
   config/              toml_edit load/save (comments preserved), 0.0.x upgrade
   identity/            device key (ed25519, 0600), API token, TrustStore, pairing, vouches,
                        TailscaleWhois port
-  net/                 iroh endpoint (ALPN synche/1), postcard codec, sessions, transfer,
-                       SessionSet registry, exchange
+  net/                 iroh endpoint (ALPN synche/1), postcard codec, sessions (session/steady:
+                       the post-handshake loop), transfer, SessionSet registry, exchange
   discovery/           address book, dialer, LAN (iroh-mdns-address-lookup), Tailscale LocalAPI
-  folder/              one actor per folder: scan/apply/author/pull/commit/marker/ignore/watch/
-                       serve/resets + pull_worker
-  store/               sqlx SQLite, schema v1, verified records, sent-progress, tombstones
+  folder/              one actor per folder: scan/walk/apply/apply_remote/author/pull/commit/
+                       marker/ignore/watch/serve/resets + pull_worker
+  store/               sqlx SQLite, schema v1: records (verified replica records), peers, folders,
+                       folder_tx (transactions), folder_ops (rows, sent-progress, tombstones)
   model/               FileInfo, Version, ReplicaRecord, compare/merge, hostile-peer rules
   util/                paths (RelativePath, conflict names, z-base-32 ids), hash (BLAKE3),
-                       dirs (SyncheDirs), logging
+                       dirs (SyncheDirs), logging, sync (std lock accessors)
   http/                axum server (guard, token gate), api handlers, SSE, assets, GUI
   sim/                 in-memory link + harness + T9 table (cfg(test))
 ```
@@ -64,6 +65,7 @@ Dependency rule: `model`/`util` know nothing about the rest; `store`/`config` kn
 ### Startup and shutdown (supervisor)
 
 - Order: config load → device key + API token → store open → address book → TrustStore → SessionSet/registry/pull worker → iroh endpoint (`NetEndpoint::bind_with`, LAN name only when `lan_discovery`) → static addresses → `load_seen` → Tailscale session → dialer task → HTTP listener → folder fleet → accept loop → dialed-link loop → SSE observer → signal watcher.
+- The `Hello` instance id is drawn once per process (`SupDeps::instance`); accepted and dialed sessions both send it. Two ids make an honest device look duplicated when both sides dial at once.
 - Authoring holdoff comes from `store.authoring_hold_off()` (unclean-open count); `health_task` releases it when the holdoff ends and marks the store healthy 10 minutes past that point.
 - Shutdown: `CloseSignal` fires `Close::Shutdown`, endpoint closes, dialer aborts, sessions drain (15 s cap), folder actors shut down, puller drains, `store.shutdown_clean()` + `store.close()`.
 - Home-path change (PUT /api/settings) goes through `SupCommand::ReloadHome`: fleet shuts down and respawns actors under the new root; sessions stay up.
@@ -87,9 +89,13 @@ Folder shares live in the store (`shares` table) and in each folder ctx (`set_sh
 
 ### Key single sources (do not fork)
 
+- Std lock poisoning: `util::sync` (`locked` / `reading` / `writing`) recovers the guard; critical sections stay plain in-memory mutation. No `lock().expect`, `lock().unwrap`, or silent skip on poison.
+- `unwrap` / `expect` on runtime paths: only for cases that cannot fail, as `expect("<why>")`; input, I/O and peer data return errors. A failing OS random source is an error too: fatal at startup (`KeyError::Entropy`), a 500 over HTTP.
 - Conflict copy names: `util::paths::conflict_file_name` / `is_conflict_file` / `conflict_origin`.
 - Content hash + signature retry: `util::hash`.
 - Version compare/merge and the hostile-peer rules: `model`.
+- Replica record signatures: checked once, where a record enters (`store::VerifiedRecord::verify`). Stored records re-enter `model::Records` through `Store::stored_record` and `admit_attested`; only a `store` type implements `model::Attested`. `folder::apply` keeps one `Records` per batch and never verifies per row.
+- Version axis cap: `model::MAX_AXES` / `WARN_AXES`. `Version::author` and `pointwise_max` return `VersionFull` rather than build a wider vector; folder authoring checks `Version::has_room_for` before it draws a counter, and a conflict copy it cannot author gets a scan hint; a received over-cap row is a per-row H4 rejection in `folder::apply`, never a codec field cap.
 - Marker decisions: `folder::marker::decide` / `check_offer_target` / `adopt_after_confirmation`.
 - Trust admission and auto-approve gates: `identity::TrustStore`.
 - Guard/token/ticket logic: `http::server` + `http::auth`.

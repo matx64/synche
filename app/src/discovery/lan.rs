@@ -2,6 +2,7 @@ use super::SharedBook;
 use super::dialer::DialerHandle;
 use crate::model::DeviceId;
 use crate::net::endpoint::LanEvents;
+use crate::util::sync::MutexExt;
 use futures::StreamExt;
 use iroh_mdns_address_lookup::DiscoveryEvent;
 use std::net::SocketAddr;
@@ -16,17 +17,14 @@ pub async fn run(mut events: LanEvents, local: DeviceId, book: SharedBook, diale
                 }
                 let addrs: Vec<SocketAddr> = endpoint_info.data.ip_addrs().copied().collect();
                 let name = endpoint_info.data.user_data().map(|data| data.to_string());
-                let fresh = book
-                    .lock()
-                    .expect("address book lock")
-                    .observe_lan(device, &addrs, name);
+                let fresh = book.locked().observe_lan(device, &addrs, name);
                 if fresh {
                     dialer.wake(device);
                 }
             }
             DiscoveryEvent::Expired { endpoint_id } => {
                 let device = DeviceId::from_bytes(*endpoint_id.as_bytes());
-                book.lock().expect("address book lock").expire_lan(&device);
+                book.locked().expire_lan(&device);
             }
             _ => {}
         }

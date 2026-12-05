@@ -2,6 +2,7 @@ use super::{Vouch, merge_vouches, now_unix_ms, rfc3339_utc, select_vouches};
 use crate::config::{ConfigDoc, IntroducedBy};
 use crate::model::{DeviceId, FolderId};
 use crate::store::{Store, StoreError};
+use crate::util::sync::RwLockExt;
 use async_trait::async_trait;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
@@ -174,7 +175,7 @@ impl PairingRequests {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Settings {
     pub home_path: PathBuf,
-    pub relays: String,
+    pub relays: crate::config::RelayChoice,
     pub lan_discovery: bool,
     pub tailscale_auto_approve: bool,
 }
@@ -244,7 +245,7 @@ impl TrustStore {
     }
 
     pub fn accepted_keys(&self) -> HashSet<DeviceId> {
-        let snapshot = self.snapshot.read().expect("trust snapshot lock");
+        let snapshot = self.snapshot.reading();
         let mut keys = HashSet::new();
         keys.insert(snapshot.local);
         keys.extend(snapshot.devices.keys().copied());
@@ -269,37 +270,24 @@ impl TrustStore {
     }
 
     pub fn local_id(&self) -> DeviceId {
-        self.snapshot.read().expect("trust snapshot lock").local
+        self.snapshot.reading().local
     }
 
     pub fn is_trusted(&self, key: &DeviceId) -> bool {
-        self.snapshot
-            .read()
-            .expect("trust snapshot lock")
-            .devices
-            .contains_key(key)
+        self.snapshot.reading().devices.contains_key(key)
     }
 
     pub fn is_revoked(&self, key: &DeviceId) -> bool {
-        self.snapshot
-            .read()
-            .expect("trust snapshot lock")
-            .revoked
-            .contains(key)
+        self.snapshot.reading().revoked.contains(key)
     }
 
     pub fn revoked_keys(&self) -> HashSet<DeviceId> {
-        self.snapshot
-            .read()
-            .expect("trust snapshot lock")
-            .revoked
-            .clone()
+        self.snapshot.reading().revoked.clone()
     }
 
     pub fn device_name(&self, key: &DeviceId) -> Option<String> {
         self.snapshot
-            .read()
-            .expect("trust snapshot lock")
+            .reading()
             .devices
             .get(key)
             .map(|(name, _)| name.clone())
@@ -307,8 +295,7 @@ impl TrustStore {
 
     pub fn devices(&self) -> Vec<(DeviceId, String)> {
         self.snapshot
-            .read()
-            .expect("trust snapshot lock")
+            .reading()
             .devices
             .iter()
             .map(|(id, (name, _))| (*id, name.clone()))
@@ -327,7 +314,7 @@ impl TrustStore {
         let config = self.doc.lock().await.config().clone();
         Settings {
             home_path: config.home_path,
-            relays: config.relays.as_text(),
+            relays: config.relays,
             lan_discovery: config.lan_discovery,
             tailscale_auto_approve: config.tailscale_auto_approve,
         }
@@ -341,7 +328,7 @@ impl TrustStore {
         apply(&mut doc);
         doc.save(&self.config_dir).await?;
         let snapshot = Self::snapshot_from(doc.config(), self.local_id());
-        *self.snapshot.write().expect("trust snapshot lock") = snapshot;
+        *self.snapshot.writing() = snapshot;
         Ok(())
     }
 
@@ -355,7 +342,7 @@ impl TrustStore {
 
     pub async fn key_accepted(&self, folder: FolderId, key: &DeviceId) -> bool {
         {
-            let snapshot = self.snapshot.read().expect("trust snapshot lock");
+            let snapshot = self.snapshot.reading();
             if key == &snapshot.local
                 || snapshot.devices.contains_key(key)
                 || snapshot.revoked.contains(key)
@@ -420,7 +407,7 @@ impl TrustStore {
         doc.add_device(key, name, Vec::new(), introduced_by);
         doc.save(&self.config_dir).await?;
         let snapshot = Self::snapshot_from(doc.config(), self.local_id());
-        *self.snapshot.write().expect("trust snapshot lock") = snapshot;
+        *self.snapshot.writing() = snapshot;
         drop(doc);
         self.bump_revision();
         Ok(())
@@ -452,7 +439,7 @@ impl TrustStore {
             }
             doc.save(&self.config_dir).await?;
             let snapshot = Self::snapshot_from(doc.config(), self.local_id());
-            *self.snapshot.write().expect("trust snapshot lock") = snapshot;
+            *self.snapshot.writing() = snapshot;
         }
         self.pairing.drop_from(key).await;
         self.bump_revision();
@@ -495,7 +482,7 @@ impl TrustStore {
         receiver: &DeviceId,
     ) -> Result<Vec<Vouch>, TrustError> {
         let mut candidates = {
-            let snapshot = self.snapshot.read().expect("trust snapshot lock");
+            let snapshot = self.snapshot.reading();
             let mut candidates = vec![Vouch {
                 device: snapshot.local,
                 revoked: false,

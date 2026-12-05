@@ -4,14 +4,16 @@ use super::commit::{self, Displaced};
 use super::ignore::{ChainCache, IgnoreRules};
 use super::marker::{self, OfferCheck, StartDecision};
 use super::needs::{self, TrackedNeed};
-use super::scan::{Scope, WalkInput, run_walk};
 use super::serve;
+use super::walk::{Scope, WalkInput, run_walk};
 use super::{
     ApiCommand, FolderCtx, FolderMsg, FolderOptions, FolderRegistry, FolderSpec, ResolveAction,
     SpawnArgs,
 };
 use crate::identity::{DeviceKey, NoWhois, TrustStore, now_unix_ms};
-use crate::model::{DeviceId, FileInfo, FolderId, Kind, ReplicaId, ReplicaRecord, Version};
+use crate::model::{
+    DeviceId, FileInfo, FolderId, Kind, MAX_AXES, ReplicaId, ReplicaRecord, Version,
+};
 use crate::net::messages::IndexBatch;
 use crate::store::VerifiedRecord;
 use crate::store::{FileWrite, Store, StoreLimits};
@@ -686,6 +688,8 @@ const T6_ROWS: &[&str] = &[
     "symlink conflict copy waits for the holdoff",
     "merged copy rewrite keeps the origin behind it",
     "restore recheck treats a missing file as absent",
+    "a full version vector is an item error, never a wider row",
+    "a batch trusts the stored records without verifying them again",
 ];
 
 #[tokio::test]
@@ -1176,6 +1180,85 @@ async fn run_t6_row(name: &str) {
                     origin_after.seq > copy_after.seq,
                     "the origin must be re-written after the copy"
                 );
+            })
+            .await
+        }
+        "a full version vector is an item error, never a wider row" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let full = Version::from_pairs((1..=MAX_AXES as u64).map(|a| (a, 1)).collect());
+                let origin = RelativePath::try_new("merged.txt").expect("path");
+                let copy = origin
+                    .conflict_file_name(999, &env.device, &hash(b"COPY"), None)
+                    .expect("copy name");
+                for (path, content) in [
+                    ("edited.txt", b"OLD".as_slice()),
+                    (origin.as_str(), b"MINE"),
+                    (copy.as_str(), b"COPY"),
+                ] {
+                    env.seed_file(path, content, full.clone(), env.peer, 1_000, false)
+                        .await;
+                }
+                std::fs::write(env.abs("edited.txt"), b"NEWER").expect("edit");
+                std::fs::write(env.abs("fresh.txt"), b"FRESH").expect("fresh");
+                env.settle().await;
+                let edited = env.stored_file("edited.txt").await.expect("row");
+                assert_eq!(edited.version, full, "authoring never widens a full row");
+                assert_eq!(edited.hash, Some(hash(b"OLD")));
+                assert!(env.actor.item_errors.contains_key(&edited.path));
+                assert!(env.stored_file("fresh.txt").await.is_some());
+                let issued = env.store.issued_max().await;
+                env.settle().await;
+                assert_eq!(
+                    env.store.issued_max().await,
+                    issued,
+                    "a row that cannot be authored draws no counter"
+                );
+
+                for content in [b"MINE".as_slice(), b"THEIRS"] {
+                    let mut remote = env.file(
+                        origin.as_str(),
+                        Kind::File,
+                        fld(content.len() as u64, Some(hash(content)), false),
+                        env.peer_version(1),
+                        env.peer,
+                    );
+                    remote.mtime_ns = 2_000;
+                    assert_eq!(env.apply_batch(vec![remote]).await, 0);
+                    let row = env.stored_file(origin.as_str()).await.expect("row");
+                    assert_eq!(row.version, full, "merging never widens a full row");
+                    assert_eq!(row.hash, Some(hash(b"MINE")));
+                    assert_eq!(env.need_state(origin.as_str()).as_deref(), Some("failed"));
+                    assert_eq!(env.disk_bytes(origin.as_str()), b"MINE".to_vec());
+                }
+
+                env.actor
+                    .handle_command(ApiCommand::ResolveConflict {
+                        copy_path: copy.clone(),
+                        action: ResolveAction::KeepMine,
+                    })
+                    .await;
+                assert_eq!(env.disk_bytes(copy.as_str()), b"COPY".to_vec());
+                assert!(!env.stored_file(copy.as_str()).await.expect("row").deleted);
+                assert!(env.actor.item_errors.contains_key(&copy));
+
+                let displaced = env.abs("displaced");
+                std::fs::write(&displaced, b"DISPLACED").expect("displaced");
+                env.actor.ctx.take_hints();
+                let mut bs = BatchState::new();
+                env.actor
+                    .keep_displaced(&displaced, &origin, &full, &mut bs)
+                    .await;
+                let hinted: Vec<RelativePath> =
+                    env.actor.ctx.take_hints().paths.into_iter().collect();
+                assert_eq!(
+                    hinted.len(),
+                    1,
+                    "the unindexed copy is scheduled for a scan"
+                );
+                env.actor.run_scan(Some(hinted.clone())).await;
+                let kept = env.stored_file(hinted[0].as_str()).await.expect("copy row");
+                assert_eq!(kept.hash, Some(hash(b"DISPLACED")));
             })
             .await
         }
@@ -2150,7 +2233,16 @@ async fn run_t6_row(name: &str) {
                     env.peer_version(1),
                     env.peer,
                 );
-                assert_eq!(env.apply_batch(vec![hashless]).await, 1);
+                let wide = Version::from_pairs((0..=MAX_AXES as u64).map(|a| (a, 1)).collect());
+                let oversize = env.file(
+                    "wide.txt",
+                    Kind::File,
+                    fld(1, Some(hash(b"W")), false),
+                    wide,
+                    env.peer,
+                );
+                assert_eq!(env.apply_batch(vec![hashless, oversize]).await, 2);
+                assert!(env.stored_file("wide.txt").await.is_none());
             })
             .await
         }
@@ -2748,6 +2840,29 @@ async fn run_t6_row(name: &str) {
             })
             .await
         }
+        "a batch trusts the stored records without verifying them again" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let rows = env
+                    .store
+                    .test_exec("UPDATE replicas SET sig = zeroblob(64)", &[])
+                    .await;
+                assert_eq!(rows, 2, "the seeded peer record and our own");
+                let remote = env.file(
+                    "dir",
+                    Kind::Dir,
+                    fld(0, None, false),
+                    env.peer_version(1),
+                    env.peer,
+                );
+                env.apply_batch(vec![remote]).await;
+                assert!(
+                    env.abs("dir").is_dir(),
+                    "signatures are checked at ingest, never per applied row"
+                );
+            })
+            .await
+        }
         other => panic!("unknown T6 row: {other}"),
     }
 }
@@ -2789,6 +2904,8 @@ const T7_ROWS: &[&str] = &[
     "persisted user pause survives a restart",
     "readopt resumes the folder",
     "watch limit error is noted",
+    "a dev change keeps the old root dev until the restore walk completes",
+    "a failed marker write leaves the store generation",
 ];
 
 #[tokio::test]
@@ -3056,7 +3173,7 @@ async fn run_t7_row(name: &str) {
                     false,
                 )
                 .await;
-            env.set_flags(false, None, Some(5), None).await;
+            env.set_flags(false, Some(999_999), Some(5), None).await;
             let old_adoption = env.row().await.adoption_id;
             marker::write(&env.root, &marker::Marker::new(FOLDER, old_adoption, 4))
                 .expect("backup marker");
@@ -3493,6 +3610,21 @@ async fn run_t7_row(name: &str) {
             );
             env.apply_batch(vec![remote]).await;
             assert!(env.row().await.generation > before);
+            env.actor.last_generation_bump_ms = 0;
+            env.actor.restore_mode = true;
+            let guarded = env.row().await.generation;
+            let remote = env.file(
+                "second",
+                Kind::Dir,
+                fld(0, None, false),
+                env.peer_version(1),
+                env.peer,
+            );
+            env.apply_batch(vec![remote]).await;
+            assert!(
+                env.row().await.generation > guarded,
+                "index commits bump the generation when the guard does not"
+            );
         }
         "readdir failure is an error not a short listing" => {
             let dirs = TempDir::new().expect("temp dir");
@@ -3692,6 +3824,81 @@ async fn run_t7_row(name: &str) {
                 "only the chunk committed before the marker vanished may tombstone"
             );
             assert!(matches!(env.actor.state, super::FolderStateKind::Paused(_)));
+        }
+        "a dev change keeps the old root dev until the restore walk completes" => {
+            let mut env = new_env("t7", true, vec![]).await;
+            let _ = env
+                .seed_file(
+                    "gone.txt",
+                    b"GONE",
+                    env.peer_version(1),
+                    env.peer,
+                    1_000,
+                    false,
+                )
+                .await;
+            std::fs::remove_file(env.abs("gone.txt")).expect("missing from backup");
+            std::fs::write(env.abs("new1.txt"), b"N1").expect("new1");
+            std::fs::write(env.abs("new2.txt"), b"N2").expect("new2");
+            env.set_flags(false, Some(999_999), Some(1), None).await;
+            env.actor.options.chunk_rows = 1;
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let marker_dir = env.abs(".synche");
+            env.actor.hook = Some(Arc::new(move |point| {
+                if point == "scan_chunk"
+                    && calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+                {
+                    std::fs::remove_dir_all(&marker_dir).expect("unmount mid-scan");
+                }
+            }));
+            env.actor.run_scan(None).await;
+            assert!(matches!(env.actor.state, super::FolderStateKind::Paused(_)));
+            assert!(
+                env.stored_file("new1.txt").await.is_some(),
+                "the walk stops between chunks"
+            );
+            let row = env.row().await;
+            assert!(row.restore_pending, "the interrupted restore stays pending");
+            assert_eq!(
+                row.root_dev, 999_999,
+                "root_dev is written only with the final restore chunk"
+            );
+        }
+        "a failed marker write leaves the store generation" => {
+            let mut env = new_env("t7", true, vec![]).await;
+            env.settle().await;
+            let blocker = env.abs(".synche/folder.toml.tmp");
+            let before = env.row().await.generation;
+            env.actor.last_generation_bump_ms = 0;
+            std::fs::create_dir(&blocker).expect("block the marker write");
+            env.actor.run_scan(None).await;
+            std::fs::remove_dir(&blocker).expect("unblock");
+            assert_eq!(
+                env.row().await.generation,
+                before,
+                "the scan guard writes the marker before the store"
+            );
+            env.actor.last_generation_bump_ms = 0;
+            env.actor.restore_mode = true;
+            let remote = env.file(
+                "fresh",
+                Kind::Dir,
+                fld(0, None, false),
+                env.peer_version(1),
+                env.peer,
+            );
+            std::fs::create_dir(&blocker).expect("block the marker write");
+            env.apply_batch(vec![remote]).await;
+            std::fs::remove_dir(&blocker).expect("unblock");
+            assert!(
+                env.stored_file("fresh").await.is_some(),
+                "the batch commits"
+            );
+            assert_eq!(
+                env.row().await.generation,
+                before,
+                "the post-commit bump writes the marker before the store"
+            );
         }
         "restore chunks never tombstone absent rows" => {
             let mut env = new_env("t7", true, vec![]).await;

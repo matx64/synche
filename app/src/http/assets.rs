@@ -22,6 +22,8 @@ pub(crate) async fn static_handler(uri: Uri, headers: HeaderMap) -> Response {
     };
 
     let etag = sha256_etag(&file);
+    let etag_value =
+        HeaderValue::from_str(&etag).expect("a quoted hex digest is always a valid header value");
     if let Some(inm) = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok())
@@ -31,9 +33,7 @@ pub(crate) async fn static_handler(uri: Uri, headers: HeaderMap) -> Response {
         response
             .headers_mut()
             .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-        response
-            .headers_mut()
-            .insert(header::ETAG, HeaderValue::from_str(&etag).unwrap());
+        response.headers_mut().insert(header::ETAG, etag_value);
         return response;
     }
 
@@ -47,9 +47,7 @@ pub(crate) async fn static_handler(uri: Uri, headers: HeaderMap) -> Response {
     response
         .headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    response
-        .headers_mut()
-        .insert(header::ETAG, HeaderValue::from_str(&etag).unwrap());
+    response.headers_mut().insert(header::ETAG, etag_value);
     response
 }
 

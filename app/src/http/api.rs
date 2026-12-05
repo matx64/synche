@@ -1,3 +1,4 @@
+use crate::config::RelayChoice;
 use crate::folder::{ApiCommand, FolderMsg, ResolveAction};
 use crate::http::HttpState;
 use crate::http::auth;
@@ -6,6 +7,7 @@ use crate::identity::TrustError;
 use crate::model::DeviceId;
 use crate::supervisor::{self, SupCommand};
 use crate::util::paths::{RelativePath, device_id_from_text, device_id_text};
+use crate::util::sync::MutexExt;
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -124,13 +126,13 @@ async fn info(State(state): State<Arc<HttpState>>) -> Response {
     if let crate::discovery::tailscale::TailscaleStatus::Unavailable(reason) = tailscale {
         warnings.push(reason);
     }
-    match settings.relays.as_str() {
-        "off" => warnings.push(
+    match settings.relays {
+        RelayChoice::Off => warnings.push(
             "relays are off; devices behind NAT need LAN, Tailscale or a static address"
                 .to_string(),
         ),
-        "n0" => {}
-        _ => warnings.push("a custom relay is configured".to_string()),
+        RelayChoice::N0 => {}
+        RelayChoice::Custom(_) => warnings.push("a custom relay is configured".to_string()),
     }
     if !settings.lan_discovery {
         warnings.push("LAN discovery is off; peers need static addresses".to_string());
@@ -188,11 +190,7 @@ async fn devices(State(state): State<Arc<HttpState>>) -> Response {
     for (id, name) in state.trust.devices() {
         let connected = state.sessions.is_live(&id);
         let error = state.sessions.error(&id);
-        let candidates = state
-            .book
-            .lock()
-            .expect("address book lock")
-            .candidates(&id, now);
+        let candidates = state.book.locked().candidates(&id, now);
         let path = connected.then(|| path_kind(&candidates));
         rows.push(json!({
             "id": device_id_text(id),
@@ -219,8 +217,7 @@ async fn devices(State(state): State<Arc<HttpState>>) -> Response {
         .collect();
     let nearby: Vec<serde_json::Value> = state
         .book
-        .lock()
-        .expect("address book lock")
+        .locked()
         .lan_peers()
         .into_iter()
         .filter(|peer| !state.trust.is_trusted(&peer.id))
@@ -311,11 +308,7 @@ fn folder_state_view(
     name: String,
     state_text: String,
 ) -> serde_json::Value {
-    let crashed = state
-        .crashed
-        .lock()
-        .ok()
-        .and_then(|crashed| crashed.get(&id).cloned());
+    let crashed = state.crashed.locked().get(&id).cloned();
     let mut view = json!({
         "id": format!("{id:x}"),
         "name": name,
@@ -737,15 +730,7 @@ async fn restore_settings(
             for key in changed {
                 match key.as_str() {
                     "home_path" => doc.set_home_path(&previous.home_path),
-                    "relays" => doc.set_relays(match previous.relays.as_str() {
-                        "off" => crate::config::RelayChoice::Off,
-                        "n0" => crate::config::RelayChoice::N0,
-                        other => crate::config::RelayChoice::Custom(
-                            other
-                                .parse::<iroh::RelayUrl>()
-                                .expect("the stored relay setting parses"),
-                        ),
-                    }),
+                    "relays" => doc.set_relays(previous.relays.clone()),
                     "lan_discovery" => doc.set_lan_discovery(previous.lan_discovery),
                     "tailscale_auto_approve" => {
                         doc.set_auto_approve(previous.tailscale_auto_approve)
@@ -766,7 +751,7 @@ async fn settings(State(state): State<Arc<HttpState>>) -> Response {
     let settings = state.trust.settings().await;
     ok_json(json!({
         "home_path": settings.home_path.display().to_string(),
-        "relays": settings.relays,
+        "relays": settings.relays.as_text(),
         "lan_discovery": settings.lan_discovery,
         "tailscale_auto_approve": settings.tailscale_auto_approve,
     }))
@@ -784,13 +769,9 @@ async fn update_settings(
     State(state): State<Arc<HttpState>>,
     Json(body): Json<SettingsBody>,
 ) -> Response {
-    if let Some(relays) = &body.relays
-        && relays != "off"
-        && relays != "n0"
-        && relays.parse::<iroh::RelayUrl>().is_err()
-    {
+    let Ok(relays) = body.relays.as_deref().map(RelayChoice::parse).transpose() else {
         return bad_request("relays must be \"off\", \"n0\" or a relay URL");
-    }
+    };
     if let Some(home_path) = &body.home_path
         && !std::path::Path::new(home_path).is_dir()
     {
@@ -802,14 +783,7 @@ async fn update_settings(
             doc.set_home_path(&std::path::PathBuf::from(home_path));
             changed.push("home_path".to_string());
         }
-        if let Some(relays) = &body.relays {
-            let choice = match relays.as_str() {
-                "off" => crate::config::RelayChoice::Off,
-                "n0" => crate::config::RelayChoice::N0,
-                other => crate::config::RelayChoice::Custom(
-                    other.parse::<iroh::RelayUrl>().expect("validated above"),
-                ),
-            };
+        if let Some(choice) = relays {
             doc.set_relays(choice);
             changed.push("relays".to_string());
         }

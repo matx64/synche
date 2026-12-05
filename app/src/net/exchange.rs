@@ -4,6 +4,7 @@ use super::session::{FolderExchange, FrameWriter};
 use crate::identity::TrustStore;
 use crate::model::{DeviceId, FolderId};
 use crate::store::Store;
+use crate::util::sync::MutexExt;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -100,7 +101,7 @@ impl Exchange {
         let folder = entry.folder_id;
         let mut first = false;
         let displaced = {
-            let mut theirs = self.theirs.lock().expect("peer folder lock");
+            let mut theirs = self.theirs.locked();
             match theirs.get_mut(&folder) {
                 None => {
                     first = entry.shared;
@@ -118,14 +119,7 @@ impl Exchange {
                 }
             }
         };
-        if displaced
-            && let Some(slot) = self
-                .slots
-                .lock()
-                .expect("sender slot lock")
-                .running
-                .remove(&folder)
-        {
+        if displaced && let Some(slot) = self.slots.locked().running.remove(&folder) {
             slot.cancel.send_replace(true);
         }
         self.wake.notify_one();
@@ -134,8 +128,7 @@ impl Exchange {
 
     pub(super) fn theirs_entries(&self) -> Vec<(FolderId, FolderState)> {
         self.theirs
-            .lock()
-            .expect("peer folder lock")
+            .locked()
             .iter()
             .map(|(folder, theirs)| (*folder, theirs.entry.clone()))
             .collect()
@@ -143,18 +136,17 @@ impl Exchange {
 
     pub(super) fn peer_shares(&self, folder: FolderId) -> bool {
         self.theirs
-            .lock()
-            .expect("peer folder lock")
+            .locked()
             .get(&folder)
             .is_some_and(|theirs| theirs.entry.shared)
     }
 
     pub(super) fn peer_folder_count(&self) -> usize {
-        self.theirs.lock().expect("peer folder lock").len()
+        self.theirs.locked().len()
     }
 
     pub(super) fn cancel_senders(&self) {
-        let mut slots = self.slots.lock().expect("sender slot lock");
+        let mut slots = self.slots.locked();
         slots.closed = true;
         for (_, slot) in slots.running.drain() {
             slot.cancel.send_replace(true);
@@ -254,12 +246,7 @@ impl Exchange {
         ids.extend(self.ours.lock().await.keys().copied());
         for folder in ids {
             let ours = self.announce(folder, check_vouches).await;
-            let theirs = self
-                .theirs
-                .lock()
-                .expect("peer folder lock")
-                .get(&folder)
-                .cloned();
+            let theirs = self.theirs.locked().get(&folder).cloned();
             let wanted = match (ours, theirs) {
                 (Some((true, serial)), Some(theirs))
                     if active(&theirs.entry) && self.folders.shared(&self.remote, folder) =>
@@ -269,13 +256,7 @@ impl Exchange {
                 _ => None,
             };
             let Some((serial, theirs)) = wanted else {
-                if let Some(slot) = self
-                    .slots
-                    .lock()
-                    .expect("sender slot lock")
-                    .running
-                    .remove(&folder)
-                {
+                if let Some(slot) = self.slots.locked().running.remove(&folder) {
                     slot.cancel.send_replace(true);
                 }
                 continue;
@@ -304,8 +285,7 @@ impl Exchange {
 
     fn is_running(&self, folder: FolderId, key: SenderKey) -> bool {
         self.slots
-            .lock()
-            .expect("sender slot lock")
+            .locked()
             .running
             .get(&folder)
             .is_some_and(|slot| slot.key == key)
@@ -357,7 +337,7 @@ impl Exchange {
         peer_entry: FolderState,
     ) {
         let (cancel, cancelled) = watch::channel(false);
-        let mut slots = self.slots.lock().expect("sender slot lock");
+        let mut slots = self.slots.locked();
         if slots.closed {
             return;
         }

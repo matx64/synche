@@ -1,6 +1,5 @@
 use crate::folder::sys::{StatInfo, lstat};
-use crate::model::ReplicaId;
-use crate::model::{FileInfo, Kind, Version};
+use crate::model::{FileInfo, Kind, Version, VersionFull};
 use crate::util::hash::{ContentHash, FileSignature, compute_hash_blocking};
 use crate::util::paths::RelativePath;
 
@@ -9,6 +8,7 @@ use super::apply::{BatchState, IndexRow};
 
 pub(crate) enum DrawFail {
     Holdoff,
+    Full,
     Other(String),
 }
 
@@ -16,6 +16,7 @@ impl DrawFail {
     pub(crate) fn to_message(&self) -> String {
         match self {
             DrawFail::Holdoff => "authoring held off".to_string(),
+            DrawFail::Full => VersionFull.to_string(),
             DrawFail::Other(msg) => msg.clone(),
         }
     }
@@ -118,25 +119,25 @@ impl FolderActor {
         stat: Option<StatInfo>,
         bs: &mut BatchState,
     ) -> Result<IndexRow, DrawFail> {
-        let content = match &stat {
-            Some(stat) => Some(
-                self.disk_content(path, stat)
+        let present = match stat {
+            Some(stat) => {
+                let content = self
+                    .disk_content(path, &stat)
                     .await
-                    .map_err(DrawFail::Other)?,
-            ),
+                    .map_err(DrawFail::Other)?;
+                Some((stat, content))
+            }
             None => None,
         };
-        let (replica, counter) = self.take_draw_or_error().await?;
-        match stat {
-            Some(stat) => {
-                let content = content.expect("content read for a present file");
-                let existing = self.read_row(path, bs).await;
-                let version = existing
-                    .as_ref()
-                    .map(|row| row.file.version.clone())
-                    .unwrap_or_default();
+        let existing = self.read_row(path, bs).await;
+        let base = existing
+            .as_ref()
+            .map(|row| row.file.version.clone())
+            .unwrap_or_default();
+        let version = self.author_version(&base).await?;
+        match present {
+            Some((stat, content)) => {
                 let kind = content_kind(&content);
-                let version = version.author(replica, counter);
                 let (hash, symlink_target, executable) = match &content {
                     DiskContent::Regular { hash, executable } => (Some(*hash), None, *executable),
                     DiskContent::Directory => (None, None, false),
@@ -158,13 +159,7 @@ impl FolderActor {
                 Ok(IndexRow::from_parts(file, Some(stat.sig()), false))
             }
             None => {
-                let existing = self.read_row(path, bs).await;
-                let version = existing
-                    .as_ref()
-                    .map(|row| row.file.version.clone())
-                    .unwrap_or_default();
                 let kind = existing.map(|row| row.file.kind).unwrap_or(Kind::File);
-                let version = version.author(replica, counter);
                 let file = FileInfo {
                     path: path.clone(),
                     kind,
@@ -208,12 +203,12 @@ impl FolderActor {
             (Some(_), None) => match self.authored_row_for_disk(path, None, bs).await {
                 Ok(authored) => Ok(Self::persist_authored(authored, bs)),
                 Err(DrawFail::Holdoff) => Ok(Recheck::Holdoff),
-                Err(DrawFail::Other(e)) => Err(e),
+                Err(error) => Err(error.to_message()),
             },
             (None, Some(stat)) => match self.authored_row_for_disk(path, Some(stat), bs).await {
                 Ok(authored) => Ok(Self::persist_authored(authored, bs)),
                 Err(DrawFail::Holdoff) => Ok(Recheck::Holdoff),
-                Err(DrawFail::Other(e)) => Err(e),
+                Err(error) => Err(error.to_message()),
             },
             (Some(local), Some(stat)) => {
                 if local.sig_matches(&stat) {
@@ -226,15 +221,15 @@ impl FolderActor {
                 match self.authored_row_for_disk(path, Some(stat), bs).await {
                     Ok(authored) => Ok(Self::persist_authored(authored, bs)),
                     Err(DrawFail::Holdoff) => Ok(Recheck::Holdoff),
-                    Err(DrawFail::Other(e)) => Err(e),
+                    Err(error) => Err(error.to_message()),
                 }
             }
         }
     }
 
     fn persist_authored(authored: IndexRow, bs: &mut BatchState) -> Recheck {
-        bs.write_row(authored);
-        Recheck::Authored(Box::new(bs.row_writes.last().expect("authored").clone()))
+        bs.write_row(authored.clone());
+        Recheck::Authored(Box::new(authored))
     }
 
     async fn disk_content(
@@ -276,11 +271,10 @@ impl FolderActor {
         mtime_ns: i64,
         size: u64,
     ) -> Result<FileInfo, String> {
-        let (replica, counter) = self
-            .take_draw_or_error()
+        let version = self
+            .author_version(base_version)
             .await
             .map_err(|e| e.to_message())?;
-        let version = base_version.author(replica, counter);
         let (hash, symlink_target, executable) = match content {
             DiskContent::Regular { hash, executable } => (Some(*hash), None, *executable),
             DiskContent::Directory => (None, None, false),
@@ -301,14 +295,26 @@ impl FolderActor {
         })
     }
 
-    pub(crate) async fn take_draw_or_error(&mut self) -> Result<(ReplicaId, u64), DrawFail> {
-        if let Some(drawn) = self.cached_draw.take() {
-            return Ok(drawn);
+    pub(crate) async fn require_room(&self, base: &Version) -> Result<(), DrawFail> {
+        if base.has_room_for(self.store.replica().await) {
+            Ok(())
+        } else {
+            Err(DrawFail::Full)
         }
-        match self.draw_author().await {
-            Ok(drawn) => Ok(drawn),
-            Err(super::actor::DrawError::Holdoff) => Err(DrawFail::Holdoff),
-            Err(super::actor::DrawError::Store(e)) => Err(DrawFail::Other(e.to_string())),
-        }
+    }
+
+    pub(crate) async fn author_version(&mut self, base: &Version) -> Result<Version, DrawFail> {
+        self.require_room(base).await?;
+        let (replica, counter) = match self.cached_draw.take() {
+            Some(drawn) => drawn,
+            None => match self.draw_author().await {
+                Ok(drawn) => drawn,
+                Err(super::actor::DrawError::Holdoff) => return Err(DrawFail::Holdoff),
+                Err(super::actor::DrawError::Store(e)) => {
+                    return Err(DrawFail::Other(e.to_string()));
+                }
+            },
+        };
+        base.author(replica, counter).map_err(|_| DrawFail::Full)
     }
 }

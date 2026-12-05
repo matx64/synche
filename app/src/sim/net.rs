@@ -35,8 +35,7 @@ impl Endpoint {
             close_signal: self.close_signal.clone(),
             config: SessionConfig {
                 device_name: self.name.clone(),
-                instance: self.instance,
-                ..SessionConfig::default()
+                ..SessionConfig::new(self.instance)
             },
             admitted: None,
         }

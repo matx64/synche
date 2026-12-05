@@ -386,7 +386,7 @@ impl Sim {
         let endpoint = Endpoint {
             name: format!("node{node}"),
             device: key.id(),
-            instance: fresh_instance(),
+            instance: fresh_instance().expect("instance id"),
             store: store.clone(),
             trust: trust.clone(),
             folders: Arc::new(LocalFolderExchange {
