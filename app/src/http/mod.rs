@@ -11,6 +11,7 @@ mod tests;
 use crate::discovery::SharedBook;
 use crate::discovery::tailscale::TailscaleStatus;
 use crate::folder::{FolderRegistry, Offers, WallClock};
+use crate::git::GitCapability;
 use crate::http::auth::Auth;
 use crate::model::DeviceId;
 use crate::net::registry::SessionSet;
@@ -44,6 +45,7 @@ pub struct HttpState {
     pub http_port: u16,
     pub clock: Arc<dyn WallClock>,
     pub crashed: Arc<StdMutex<HashMap<u128, String>>>,
+    pub git: GitCapability,
 }
 
 pub use crate::supervisor::SupCommand;

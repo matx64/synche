@@ -10,6 +10,7 @@ use super::{
     ApiCommand, FolderCtx, FolderMsg, FolderOptions, FolderRegistry, FolderSpec, ResolveAction,
     SpawnArgs,
 };
+use crate::git::{GitCapability, RepoKind};
 use crate::identity::{DeviceKey, NoWhois, TrustStore, now_unix_ms};
 use crate::model::{
     DeviceId, FileInfo, FolderId, Kind, MAX_AXES, ReplicaId, ReplicaRecord, Version,
@@ -362,6 +363,9 @@ const T5_ROWS: &[&str] = &[
     "ignore files above the folder root are not applied",
     "repo exclude and linked worktree apply",
     "symlinked ignore file outside the root is refused",
+    "worktree and submodule boundaries are never synced",
+    "a worktree .git file is never synced",
+    "a separate git directory and a worktree folder root stay synced",
 ];
 
 #[tokio::test]
@@ -455,11 +459,11 @@ fn run_t5_row(name: &str) {
             std::fs::create_dir_all(bare.join("refs")).expect("refs");
             std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
             assert!(
-                super::is_bare_repository(&bare),
+                crate::git::is_bare_repository(&bare),
                 "a directory with HEAD, objects and refs is a bare repository"
             );
             assert!(
-                !super::is_bare_repository(&root.join("vendor")),
+                !crate::git::is_bare_repository(&root.join("vendor")),
                 "plain directories are not bare repositories"
             );
             assert!(
@@ -613,6 +617,111 @@ fn run_t5_row(name: &str) {
                 &mut cache,
             );
             assert!(inroot.is_ignored(), "an in-folder symlink still applies");
+        }
+        "worktree and submodule boundaries are never synced" => {
+            std::fs::create_dir_all(root.join(".git")).expect("repository");
+            write("main.rs", "main");
+            write("wt/.git", "gitdir: ../.git/worktrees/wt\n");
+            write("wt/src/lib.rs", "worktree");
+            write("vendor/lib/.git", "gitdir: ../../.git/modules/vendor/lib\n");
+            write("vendor/lib/lib.rs", "submodule");
+            let rules = IgnoreRules::new(vec![]);
+            for (rel, is_dir) in [
+                ("wt", true),
+                ("wt", false),
+                ("wt/src/lib.rs", false),
+                ("vendor/lib", true),
+                ("vendor/lib/lib.rs", false),
+            ] {
+                assert!(
+                    ignored(&rules, rel, is_dir),
+                    "{rel:?} lies in a repository boundary"
+                );
+            }
+            for (rel, is_dir) in [("main.rs", false), ("vendor", true), ("gone/a.rs", false)] {
+                assert!(!ignored(&rules, rel, is_dir), "{rel:?} must stay synced");
+            }
+            for rel in ["wt/new.rs", "vendor/lib/new.rs"] {
+                assert!(
+                    super::commit::check_ancestors(
+                        &root,
+                        &RelativePath::try_new(rel).expect("path")
+                    )
+                    .is_err(),
+                    "nothing is written or served through a boundary: {rel}"
+                );
+            }
+            let synced = RelativePath::try_new("wt/src/lib.rs").expect("path");
+            let row = crate::model::FileInfo {
+                path: synced.clone(),
+                kind: crate::model::Kind::File,
+                size: 8,
+                mtime_ns: 0,
+                executable: false,
+                hash: Some(hash(b"worktree")),
+                symlink_target: None,
+                deleted: false,
+                version: Version::from_pairs(vec![(1, 1)]),
+                modified_by: DeviceId::from_bytes([1u8; 32]),
+                seq: 0,
+            };
+            let mut live = std::collections::HashMap::new();
+            live.insert(synced.clone(), (row, None));
+            let output = run_walk(WalkInput {
+                root: root.clone(),
+                ignore_rules: rules,
+                live,
+                scopes: vec![Scope::All],
+                root_dev: super::sys::lstat(&root).expect("stat").dev,
+            });
+            assert!(
+                output.missing.is_empty(),
+                "a new boundary must not tombstone: {:?}",
+                output.missing
+            );
+            assert_eq!(output.to_flag, vec![synced]);
+            let mut authored: Vec<&str> = output
+                .pending
+                .iter()
+                .map(|change| change.path.as_str())
+                .collect();
+            authored.sort();
+            assert_eq!(authored, ["main.rs", "vendor"]);
+            let mut repos: Vec<(Option<&str>, RepoKind)> = output
+                .repos
+                .iter()
+                .map(|repo| (repo.path.as_ref().map(RelativePath::as_str), repo.kind))
+                .collect();
+            repos.sort_by_key(|(path, _)| *path);
+            assert_eq!(
+                repos,
+                [
+                    (None, RepoKind::Repository),
+                    (Some("vendor/lib"), RepoKind::Submodule),
+                    (Some("wt"), RepoKind::LinkedWorktree),
+                ]
+            );
+        }
+        "a worktree .git file is never synced" => {
+            let rel = RelativePath::try_new("elsewhere/wt/.git").expect("path");
+            assert!(
+                super::is_permanently_excluded(&rel),
+                "a peer's row for a .git file is excluded even where no worktree exists here"
+            );
+            assert!(ignored(&IgnoreRules::new(vec![]), rel.as_str(), false));
+        }
+        "a separate git directory and a worktree folder root stay synced" => {
+            write(".git", "gitdir: /srv/main/.git/worktrees/folder\n");
+            write("src/a.rs", "a");
+            write("tool/.git", "gitdir: /srv/stores/tool.git\n");
+            write("tool/b.rs", "b");
+            let rules = IgnoreRules::new(vec![]);
+            for rel in ["src/a.rs", "tool/b.rs"] {
+                assert!(!ignored(&rules, rel, false), "{rel:?} must stay synced");
+            }
+            for rel in [".git", "tool/.git"] {
+                assert!(ignored(&rules, rel, false), "{rel:?} is never synced");
+            }
         }
         other => panic!("unknown T5 row: {other}"),
     }
@@ -2880,6 +2989,7 @@ const T7_ROWS: &[&str] = &[
     "in-place restore re-adopts",
     "replaced root fails the guard",
     "git exclude line is written once",
+    "git exclude line needs a capable git",
     "foreign adoption re-adopts",
     "foreign folder id pauses",
     "unreadable subtree is not tombstoned",
@@ -3270,8 +3380,8 @@ async fn run_t7_row(name: &str) {
             let ctx = FolderCtx::new(env.actor.ctx.spec.clone(), root.clone());
             env.actor.ctx = ctx.clone();
             env.actor.adopt_folder(1).await.expect("adopt");
-            marker::write_exclude_line(&root);
-            marker::write_exclude_line(&root);
+            marker::write_exclude_line(&root, crate::git::probe());
+            marker::write_exclude_line(&root, crate::git::probe());
             let exclude = std::fs::read_to_string(repo.join(".git/info/exclude")).expect("exclude");
             let hits = exclude
                 .lines()
@@ -3281,6 +3391,29 @@ async fn run_t7_row(name: &str) {
                 hits, 1,
                 "the exclude entry must be written exactly once: {exclude:?}"
             );
+        }
+        "git exclude line needs a capable git" => {
+            let dirs = TempDir::new().expect("temp dir");
+            let repo = dirs.path().join("repo");
+            let status = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .arg(&repo)
+                .status()
+                .expect("git init");
+            assert!(status.success(), "git init must succeed");
+            let exclude = repo.join(".git/info/exclude");
+            let before = std::fs::read(&exclude).ok();
+            for git in [
+                GitCapability::Missing,
+                GitCapability::from_version_output("git version 2.47.0"),
+            ] {
+                marker::write_exclude_line(&repo, git);
+                assert_eq!(
+                    std::fs::read(&exclude).ok(),
+                    before,
+                    "nothing is written under .git with {git:?}"
+                );
+            }
         }
         "foreign adoption re-adopts" => {
             let mut env = new_env("t7", true, vec![]).await;
@@ -3712,7 +3845,7 @@ async fn run_t7_row(name: &str) {
                 &["worktree", "add", "-q", linked.to_str().expect("utf8")],
                 &repo,
             );
-            marker::write_exclude_line(&linked);
+            marker::write_exclude_line(&linked, crate::git::probe());
             let exclude =
                 std::fs::read_to_string(repo.join(".git/info/exclude")).expect("common exclude");
             assert!(

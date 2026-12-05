@@ -1,5 +1,6 @@
 use super::ignore::{ChainCache, IgnoreRules};
 use crate::folder::sys::{DirHandle, StatInfo, lstat};
+use crate::git::Repo;
 use crate::model::{FileInfo, Kind};
 use crate::util::hash::{FileSignature, compute_hash_blocking};
 use crate::util::paths::RelativePath;
@@ -181,6 +182,7 @@ pub(crate) struct WalkOutput {
     pub(crate) ignored_skipped: usize,
     pub(crate) warnings: Vec<String>,
     pub(crate) item_errors: Vec<(RelativePath, String)>,
+    pub(crate) repos: Vec<Repo>,
 }
 
 pub(crate) struct WalkInput {
@@ -210,6 +212,7 @@ pub(crate) fn run_walk(input: WalkInput) -> WalkOutput {
         ignored_skipped: 0,
         warnings: Vec::new(),
         item_errors: Vec::new(),
+        repos: Vec::new(),
     };
     for scope in &input.scopes {
         walk_scope(&input, scope, &mut output);
@@ -227,6 +230,7 @@ fn walk_scope(input: &WalkInput, scope: &Scope, output: &mut WalkOutput) {
             .decide(&input.root, path, is_dir, &mut ChainCache::new())
             .is_ignored()
         {
+            note_boundary(input, path, output);
             return;
         }
     }
@@ -432,6 +436,9 @@ fn walk_dir(
                 continue;
             }
         };
+        if name == ".git" {
+            note_repo(input, key, output);
+        }
         let is_dir = stat.as_ref().is_some_and(StatInfo::is_dir);
         if super::is_permanently_excluded(&child_rel)
             || input
@@ -440,6 +447,9 @@ fn walk_dir(
                 .is_ignored()
         {
             output.ignored_skipped += 1;
+            if is_dir {
+                note_boundary(input, &child_rel, output);
+            }
             continue;
         }
         let Some(stat) = stat else {
@@ -453,6 +463,25 @@ fn walk_dir(
     }
 }
 
+fn note_repo(input: &WalkInput, key: &DirKey, output: &mut WalkOutput) {
+    let (path, abs) = match key {
+        DirKey::Root => (None, input.root.clone()),
+        DirKey::Dir(path) => (Some(path.clone()), input.root.join(path.as_str())),
+    };
+    if let Some(kind) = crate::git::repo_kind(&abs) {
+        output.repos.push(Repo { path, kind });
+    }
+}
+
+fn note_boundary(input: &WalkInput, path: &RelativePath, output: &mut WalkOutput) {
+    if let Some(kind) = crate::git::boundary_kind(&input.root.join(path.as_str())) {
+        output.repos.push(Repo {
+            path: Some(path.clone()),
+            kind,
+        });
+    }
+}
+
 fn walk_child_dir(
     input: &WalkInput,
     dir: &DirHandle,
@@ -462,7 +491,7 @@ fn walk_child_dir(
     depth: usize,
 ) {
     let abs = input.root.join(child_rel.as_str());
-    if super::is_bare_repository(&abs) {
+    if crate::git::is_bare_repository(&abs) {
         output.seen.insert(child_rel.clone());
         output.warnings.push(format!(
             "warning: bare repository not synced at {child_rel}"

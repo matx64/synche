@@ -1,3 +1,4 @@
+use crate::git::BoundaryCache;
 use crate::util::paths::RelativePath;
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -24,7 +25,8 @@ impl Decision {
 #[derive(Default)]
 pub struct ChainCache {
     entries: HashMap<PathBuf, Option<Gitignore>>,
-    boundary: Option<PathBuf>,
+    repo_top: Option<PathBuf>,
+    boundaries: BoundaryCache,
 }
 
 impl ChainCache {
@@ -64,7 +66,9 @@ impl IgnoreRules {
         is_dir: bool,
         cache: &mut ChainCache,
     ) -> Decision {
-        if super::is_permanently_excluded(rel) {
+        if super::is_permanently_excluded(rel)
+            || crate::git::within_boundary(root, rel, &mut cache.boundaries)
+        {
             return Decision::Ignore;
         }
         let Some(test_path) = ignore_test_path(rel) else {
@@ -87,7 +91,7 @@ impl IgnoreRules {
         file_name: &str,
         with_config: bool,
     ) -> Decision {
-        let boundary = boundary_for(root, cache);
+        let boundary = repo_top(root, cache);
         let mut decision = Decision::None;
         if !with_config {
             let exclude = info_exclude_path(&boundary);
@@ -150,17 +154,17 @@ fn ancestor_dirs(abs: &Path, boundary: &Path) -> Vec<PathBuf> {
     dirs
 }
 
-fn boundary_for(root: &Path, cache: &mut ChainCache) -> PathBuf {
-    if let Some(boundary) = &cache.boundary {
-        return boundary.clone();
+fn repo_top(root: &Path, cache: &mut ChainCache) -> PathBuf {
+    if let Some(top) = &cache.repo_top {
+        return top.clone();
     }
-    let boundary = root
+    let top = root
         .ancestors()
         .find(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
         .unwrap_or(root)
         .to_path_buf();
-    cache.boundary = Some(boundary.clone());
-    boundary
+    cache.repo_top = Some(top.clone());
+    top
 }
 
 fn info_exclude_path(boundary: &Path) -> Option<PathBuf> {
@@ -169,14 +173,7 @@ fn info_exclude_path(boundary: &Path) -> Option<PathBuf> {
     let git_dir = if meta.is_dir() {
         dot_git
     } else {
-        let text = std::fs::read_to_string(&dot_git).ok()?;
-        let target = text.lines().find_map(|line| line.strip_prefix("gitdir:"))?;
-        let target = Path::new(target.trim());
-        let git_dir = if target.is_absolute() {
-            target.to_path_buf()
-        } else {
-            boundary.join(target)
-        };
+        let git_dir = crate::git::gitdir_target(boundary)?;
         match std::fs::read_to_string(git_dir.join("commondir")) {
             Ok(common) => {
                 let common = Path::new(common.trim());

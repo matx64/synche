@@ -1,0 +1,95 @@
+use crate::util::paths::RelativePath;
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
+
+const DOT_GIT: &str = ".git";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepoKind {
+    Repository,
+    LinkedWorktree,
+    Submodule,
+}
+
+impl RepoKind {
+    pub fn is_boundary(self) -> bool {
+        self != RepoKind::Repository
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Repo {
+    pub path: Option<RelativePath>,
+    pub kind: RepoKind,
+}
+
+#[derive(Default)]
+pub struct BoundaryCache {
+    entries: HashMap<PathBuf, bool>,
+}
+
+pub fn is_never_synced(rel: &RelativePath) -> bool {
+    rel.as_str().split('/').any(|c| c == DOT_GIT)
+}
+
+pub fn within_boundary(root: &Path, rel: &RelativePath, cache: &mut BoundaryCache) -> bool {
+    let mut current = root.to_path_buf();
+    rel.as_str().split('/').any(|component| {
+        current.push(component);
+        *cache
+            .entries
+            .entry(current.clone())
+            .or_insert_with(|| boundary_kind(&current).is_some())
+    })
+}
+
+pub fn boundary_kind(dir: &Path) -> Option<RepoKind> {
+    let kind = repo_kind(dir).filter(|kind| kind.is_boundary())?;
+    std::fs::symlink_metadata(dir)
+        .is_ok_and(|meta| meta.is_dir())
+        .then_some(kind)
+}
+
+pub fn repo_kind(dir: &Path) -> Option<RepoKind> {
+    let meta = std::fs::metadata(dir.join(DOT_GIT)).ok()?;
+    if meta.is_dir() {
+        return Some(RepoKind::Repository);
+    }
+    gitdir_pointer(dir).map(|target| classify_gitdir(&target))
+}
+
+pub fn gitdir_target(work_tree: &Path) -> Option<PathBuf> {
+    gitdir_pointer(work_tree).map(|target| work_tree.join(target))
+}
+
+fn gitdir_pointer(work_tree: &Path) -> Option<PathBuf> {
+    let dot_git = work_tree.join(DOT_GIT);
+    if !std::fs::metadata(&dot_git).ok()?.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(dot_git).ok()?;
+    let target = text.lines().find_map(|line| line.strip_prefix("gitdir:"))?;
+    Some(PathBuf::from(target.trim())).filter(|path| !path.as_os_str().is_empty())
+}
+
+fn classify_gitdir(target: &Path) -> RepoKind {
+    let names: Vec<&OsStr> = target
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    match names.as_slice() {
+        [.., parent, directory, _] if *directory == "worktrees" && *parent != "modules" => {
+            RepoKind::LinkedWorktree
+        }
+        _ if names.iter().any(|name| *name == "modules") => RepoKind::Submodule,
+        _ => RepoKind::Repository,
+    }
+}
+
+pub fn is_bare_repository(dir: &Path) -> bool {
+    dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
+}

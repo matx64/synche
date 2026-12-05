@@ -103,6 +103,12 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
         tracing::warn!("0.0.x directory {name:?} is no longer synced; add folders through the API");
     }
     let config = load.doc.config().clone();
+    let git = tokio::task::spawn_blocking(crate::git::probe)
+        .await
+        .unwrap_or_default();
+    if let Some(warning) = git.warning() {
+        tracing::warn!("{warning}");
+    }
     let key = DeviceKey::load_or_create(dirs.data_dir()).await?;
     let token = load_or_create_api_token(dirs.data_dir()).await?;
     let store = Arc::new(
@@ -213,6 +219,7 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
         sessions: sessions.clone(),
         puller: puller.clone(),
         holdoff: Arc::new(AtomicBool::new(store.authoring_hold_off() > 0)),
+        git,
         clock: clock.clone(),
         start_watcher: true,
         mailbox: 128,
@@ -250,6 +257,7 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
         http_port: bound.port(),
         clock: clock.clone(),
         crashed: crashed.clone(),
+        git,
     });
     let mut http_task = tokio::spawn(http::server::serve(listener, state));
     if !bound.ip().is_loopback() {

@@ -753,7 +753,8 @@ impl FolderActor {
 
     async fn write_exclude_line(&self) {
         let root = self.ctx.root.clone();
-        let _ = tokio::task::spawn_blocking(move || marker::write_exclude_line(&root)).await;
+        let git = self.options.git;
+        let _ = tokio::task::spawn_blocking(move || marker::write_exclude_line(&root, git)).await;
     }
 
     pub(crate) async fn adopt_folder(&mut self, generation: u64) -> Result<(), String> {

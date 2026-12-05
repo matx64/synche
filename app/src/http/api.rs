@@ -137,6 +137,7 @@ async fn info(State(state): State<Arc<HttpState>>) -> Response {
     if !settings.lan_discovery {
         warnings.push("LAN discovery is off; peers need static addresses".to_string());
     }
+    warnings.extend(state.git.warning());
     ok_json(json!({
         "version": env!("CARGO_PKG_VERSION"),
         "device": device_id_text(state.device),
@@ -144,6 +145,10 @@ async fn info(State(state): State<Arc<HttpState>>) -> Response {
         "device_name": state.device_name,
         "http_port": state.http_port,
         "sync_ports": state.sync_ports,
+        "git": {
+            "supported": state.git.supported(),
+            "version": state.git.version().map(|version| version.to_string()),
+        },
         "warnings": warnings,
     }))
 }

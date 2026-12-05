@@ -88,6 +88,7 @@ async fn test_http() -> TestHttp {
         puller,
         holdoff: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         clock: clock.clone(),
+        git: Default::default(),
         start_watcher: false,
         mailbox: 64,
         crashed: Arc::new(StdMutex::new(Default::default())),
@@ -113,6 +114,7 @@ async fn test_http() -> TestHttp {
         http_port: 1,
         clock: clock.clone(),
         crashed: deps.crashed.clone(),
+        git: deps.git,
     });
     let router = server::served_router(state.clone(), std::net::IpAddr::from([127, 0, 0, 1]), 1)
         .layer(TraceLayer::new_for_http());

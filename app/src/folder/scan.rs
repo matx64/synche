@@ -392,6 +392,16 @@ impl FolderActor {
                 }
             });
         }
+        self.ctx.update_repos(
+            |repo| {
+                completed
+                    && scopes.iter().any(|scope| match &repo.path {
+                        Some(path) => scope.covers(path),
+                        None => matches!(scope, Scope::All),
+                    })
+            },
+            walk.repos,
+        );
         let mut rows: Vec<IndexRow> = Vec::new();
         let mut authoring_failed = false;
         for change in walk.pending {
