@@ -1,5 +1,6 @@
 pub mod actor;
 pub mod apply;
+mod apply_remote;
 pub mod author;
 pub mod commit;
 pub mod ignore;
