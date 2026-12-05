@@ -355,16 +355,21 @@ impl ConfigDoc {
 }
 
 fn set_opt_u16(doc: &mut DocumentMut, key: &'static str, port: Option<u16>) {
-    match port {
-        Some(port) => {
-            doc["ports"][key] = value(i64::from(port));
-        }
-        None => {
-            if let Some(ports) = doc["ports"].as_table_mut() {
-                ports.remove(key);
+    {
+        let section = section_mut(doc, "ports");
+        match port {
+            Some(port) => {
+                section.insert(key, value(i64::from(port)));
+            }
+            None => {
+                section.remove(key);
             }
         }
+        if !section.is_empty() {
+            return;
+        }
     }
+    doc.remove("ports");
 }
 
 pub async fn load(config_dir: &Path) -> Result<LoadResult, ConfigError> {

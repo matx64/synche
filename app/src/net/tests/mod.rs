@@ -142,7 +142,6 @@ pub(crate) struct StubFoldersState {
     pub advertise: HashMap<DeviceId, Vec<FolderState>>,
     pub batches: Vec<IndexBatch>,
     pub forwarded: Vec<(DeviceId, IndexBatch)>,
-    pub offered: Vec<(DeviceId, FolderId)>,
     pub violations: usize,
     pub stall: bool,
 }
@@ -150,6 +149,7 @@ pub(crate) struct StubFoldersState {
 pub(crate) struct StubFolders {
     pub state: TokioMutex<StubFoldersState>,
     changes: tokio::sync::watch::Sender<u64>,
+    offered: std::sync::Mutex<Vec<(DeviceId, FolderId)>>,
 }
 
 impl StubFolders {
@@ -158,6 +158,7 @@ impl StubFolders {
         Arc::new(Self {
             state: TokioMutex::new(StubFoldersState::default()),
             changes,
+            offered: std::sync::Mutex::new(Vec::new()),
         })
     }
 
@@ -166,7 +167,7 @@ impl StubFolders {
     }
 
     pub async fn offered(&self) -> Vec<(DeviceId, FolderId)> {
-        self.state.lock().await.offered.clone()
+        self.offered.lock().expect("offered lock").clone()
     }
 
     pub async fn share_with(&self, peer: DeviceId, folder: FolderId) {
@@ -212,9 +213,10 @@ impl FolderExchange for StubFolders {
     }
 
     fn offer(&self, peer: &DeviceId, entry: &FolderState) {
-        if let Ok(mut state) = self.state.try_lock() {
-            state.offered.push((*peer, entry.folder_id));
-        }
+        self.offered
+            .lock()
+            .expect("offered lock")
+            .push((*peer, entry.folder_id));
     }
 
     fn changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {

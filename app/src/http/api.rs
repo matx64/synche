@@ -726,27 +726,40 @@ async fn resolve_conflict(
     StatusCode::NO_CONTENT.into_response()
 }
 
-async fn restore_settings(state: &Arc<HttpState>, previous: &crate::identity::Settings) {
+async fn restore_settings(
+    state: &Arc<HttpState>,
+    previous: &crate::identity::Settings,
+    changed: &[String],
+) {
     let _ = state
         .trust
         .modify_config(|doc| {
-            doc.set_home_path(&previous.home_path);
-            doc.set_relays(match previous.relays.as_str() {
-                "off" => crate::config::RelayChoice::Off,
-                "n0" => crate::config::RelayChoice::N0,
-                other => crate::config::RelayChoice::Custom(
-                    other
-                        .parse::<iroh::RelayUrl>()
-                        .expect("the stored relay setting parses"),
-                ),
-            });
-            doc.set_lan_discovery(previous.lan_discovery);
-            doc.set_auto_approve(previous.tailscale_auto_approve);
+            for key in changed {
+                match key.as_str() {
+                    "home_path" => doc.set_home_path(&previous.home_path),
+                    "relays" => doc.set_relays(match previous.relays.as_str() {
+                        "off" => crate::config::RelayChoice::Off,
+                        "n0" => crate::config::RelayChoice::N0,
+                        other => crate::config::RelayChoice::Custom(
+                            other
+                                .parse::<iroh::RelayUrl>()
+                                .expect("the stored relay setting parses"),
+                        ),
+                    }),
+                    "lan_discovery" => doc.set_lan_discovery(previous.lan_discovery),
+                    "tailscale_auto_approve" => {
+                        doc.set_auto_approve(previous.tailscale_auto_approve)
+                    }
+                    _ => {}
+                }
+            }
         })
         .await;
-    state
-        .trust
-        .set_auto_approve(previous.tailscale_auto_approve);
+    if changed.iter().any(|key| key == "tailscale_auto_approve") {
+        state
+            .trust
+            .set_auto_approve(previous.tailscale_auto_approve);
+    }
 }
 
 async fn settings(State(state): State<Arc<HttpState>>) -> Response {
@@ -827,12 +840,12 @@ async fn update_settings(
             .await
             .is_err()
         {
-            restore_settings(&state, &previous).await;
+            restore_settings(&state, &previous, &changed).await;
             return supervisor_down();
         }
         let outcome = answer.await;
         if !matches!(outcome, Ok(Ok(()))) {
-            restore_settings(&state, &previous).await;
+            restore_settings(&state, &previous, &changed).await;
             let message = match outcome {
                 Ok(Err(message)) => message,
                 _ => "the supervisor dropped the command".to_string(),

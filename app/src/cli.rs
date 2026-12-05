@@ -190,10 +190,9 @@ async fn http_post(
             response.status().as_u16()
         ));
     }
-    let bytes = response
-        .into_body()
-        .collect()
+    let bytes = tokio::time::timeout(REQUEST_TIMEOUT, response.into_body().collect())
         .await
+        .map_err(|_| "the API did not answer in time".to_string())?
         .map_err(|e| e.to_string())?
         .to_bytes();
     Ok(String::from_utf8_lossy(&bytes).into_owned())
