@@ -24,7 +24,7 @@ use crate::git::{GitCapability, Repo};
 use crate::model::{DeviceId, FolderId};
 use crate::util::paths::RelativePath;
 use crate::util::sync::{MutexExt, RwLockExt};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
@@ -175,6 +175,7 @@ pub struct FolderCtx {
     pub shared_with: StdRwLock<HashSet<DeviceId>>,
     hints: StdMutex<HintBuffer>,
     repos: StdRwLock<Vec<Repo>>,
+    git_notes: StdMutex<BTreeMap<String, String>>,
     watch_limit: AtomicBool,
     changes: std::sync::OnceLock<tokio_watch::Sender<u64>>,
 }
@@ -211,6 +212,7 @@ impl FolderCtx {
             shared_with: StdRwLock::new(HashSet::new()),
             hints: StdMutex::new(HintBuffer::default()),
             repos: StdRwLock::new(Vec::new()),
+            git_notes: StdMutex::new(BTreeMap::new()),
             watch_limit: AtomicBool::new(false),
             changes: std::sync::OnceLock::new(),
         })
@@ -242,9 +244,43 @@ impl FolderCtx {
     }
 
     pub(crate) fn update_repos(&self, stale: impl Fn(&Repo) -> bool, found: Vec<Repo>) {
-        let mut repos = self.repos.writing();
-        repos.retain(|repo| !stale(repo) && !found.iter().any(|new| new.path == repo.path));
-        repos.extend(found);
+        let changed = {
+            let mut repos = self.repos.writing();
+            let mut next: Vec<Repo> = repos
+                .iter()
+                .filter(|repo| !stale(repo) && !found.iter().any(|new| new.path == repo.path))
+                .cloned()
+                .collect();
+            next.extend(found);
+            let changed =
+                next.len() != repos.len() || next.iter().any(|repo| !repos.contains(repo));
+            *repos = next;
+            changed
+        };
+        if changed {
+            self.notify_changed();
+        }
+    }
+
+    pub fn set_git_note(&self, repo: &str, note: Option<String>) {
+        let changed = {
+            let mut notes = self.git_notes.locked();
+            match note {
+                Some(note) => notes.insert(repo.to_string(), note.clone()) != Some(note),
+                None => notes.remove(repo).is_some(),
+            }
+        };
+        if changed {
+            self.notify_changed();
+        }
+    }
+
+    pub fn warning(&self) -> Option<String> {
+        self.status().warning.or_else(|| {
+            let notes = self.git_notes.locked();
+            let joined = notes.values().cloned().collect::<Vec<_>>().join("; ");
+            (!joined.is_empty()).then_some(joined)
+        })
     }
 
     pub fn note_watch_limit(&self) {

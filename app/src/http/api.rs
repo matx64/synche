@@ -333,7 +333,8 @@ async fn folders(State(state): State<Arc<HttpState>>) -> Response {
     let mut out = Vec::new();
     for row in rows {
         let id = row.folder_id;
-        let status = state.registry.get(id).map(|ctx| ctx.status());
+        let ctx = state.registry.get(id);
+        let status = ctx.as_ref().map(|ctx| ctx.status());
         let state_text = match &status {
             Some(status) => supervisor::folder_state_text(&status.state),
             None => row.state.clone(),
@@ -343,7 +344,7 @@ async fn folders(State(state): State<Arc<HttpState>>) -> Response {
         view["items"] = json!(counts.items);
         view["needs"] = json!(counts.needs);
         view["errors"] = json!(counts.errors);
-        view["warning"] = json!(status.as_ref().and_then(|status| status.warning.clone()));
+        view["warning"] = json!(ctx.as_ref().and_then(|ctx| ctx.warning()));
         view["shares"] = json!(
             state
                 .store
