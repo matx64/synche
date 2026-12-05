@@ -66,8 +66,29 @@ impl IgnoreRules {
         is_dir: bool,
         cache: &mut ChainCache,
     ) -> Decision {
+        self.decide_entry(root, rel, is_dir, true, cache)
+    }
+
+    pub fn decide_listed(
+        &self,
+        root: &Path,
+        rel: &RelativePath,
+        is_dir: bool,
+        cache: &mut ChainCache,
+    ) -> Decision {
+        self.decide_entry(root, rel, is_dir, is_dir, cache)
+    }
+
+    fn decide_entry(
+        &self,
+        root: &Path,
+        rel: &RelativePath,
+        is_dir: bool,
+        leaf_may_be_dir: bool,
+        cache: &mut ChainCache,
+    ) -> Decision {
         if super::is_permanently_excluded(rel)
-            || crate::git::within_boundary(root, rel, &mut cache.boundaries)
+            || crate::git::within_boundary(root, rel, leaf_may_be_dir, &mut cache.boundaries)
         {
             return Decision::Ignore;
         }

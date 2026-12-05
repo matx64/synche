@@ -424,7 +424,9 @@ fn walk_dir(
     };
     output.listed_ok.insert(key.clone());
     let mut cache = ChainCache::new();
+    let mut has_dot_git = false;
     for (name, stat) in entries {
+        has_dot_git |= crate::git::is_dot_git(&name);
         let child_rel = match key.join(&name) {
             Ok(child_rel) => child_rel,
             Err(problem) => {
@@ -436,14 +438,11 @@ fn walk_dir(
                 continue;
             }
         };
-        if name == ".git" {
-            note_repo(input, key, output);
-        }
         let is_dir = stat.as_ref().is_some_and(StatInfo::is_dir);
         if super::is_permanently_excluded(&child_rel)
             || input
                 .ignore_rules
-                .decide(&input.root, &child_rel, is_dir, &mut cache)
+                .decide_listed(&input.root, &child_rel, is_dir, &mut cache)
                 .is_ignored()
         {
             output.ignored_skipped += 1;
@@ -460,6 +459,9 @@ fn walk_dir(
         } else {
             diff_entry(input, child_rel, &stat, output);
         }
+    }
+    if has_dot_git {
+        note_repo(input, key, output);
     }
 }
 

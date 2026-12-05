@@ -103,9 +103,7 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
         tracing::warn!("0.0.x directory {name:?} is no longer synced; add folders through the API");
     }
     let config = load.doc.config().clone();
-    let git = tokio::task::spawn_blocking(crate::git::probe)
-        .await
-        .unwrap_or_default();
+    let git = crate::git::probe().await;
     if let Some(warning) = git.warning() {
         tracing::warn!("{warning}");
     }

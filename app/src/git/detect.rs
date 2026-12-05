@@ -1,9 +1,11 @@
 use crate::util::paths::RelativePath;
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 const DOT_GIT: &str = ".git";
+const GITFILE_MAX_BYTES: u64 = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepoKind {
@@ -29,19 +31,36 @@ pub struct BoundaryCache {
     entries: HashMap<PathBuf, bool>,
 }
 
-pub fn is_never_synced(rel: &RelativePath) -> bool {
-    rel.as_str().split('/').any(|c| c == DOT_GIT)
+pub fn is_dot_git(name: &OsStr) -> bool {
+    name.eq_ignore_ascii_case(DOT_GIT)
 }
 
-pub fn within_boundary(root: &Path, rel: &RelativePath, cache: &mut BoundaryCache) -> bool {
+pub fn is_never_synced(rel: &RelativePath) -> bool {
+    rel.as_str().split('/').any(|c| is_dot_git(c.as_ref()))
+}
+
+pub fn within_boundary(
+    root: &Path,
+    rel: &RelativePath,
+    leaf_may_be_dir: bool,
+    cache: &mut BoundaryCache,
+) -> bool {
     let mut current = root.to_path_buf();
-    rel.as_str().split('/').any(|component| {
+    let mut components = rel.as_str().split('/').peekable();
+    while let Some(component) = components.next() {
+        if components.peek().is_none() && !leaf_may_be_dir {
+            break;
+        }
         current.push(component);
-        *cache
+        let boundary = *cache
             .entries
             .entry(current.clone())
-            .or_insert_with(|| boundary_kind(&current).is_some())
-    })
+            .or_insert_with(|| boundary_kind(&current).is_some());
+        if boundary {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn boundary_kind(dir: &Path) -> Option<RepoKind> {
@@ -68,8 +87,16 @@ fn gitdir_pointer(work_tree: &Path) -> Option<PathBuf> {
     if !std::fs::metadata(&dot_git).ok()?.is_file() {
         return None;
     }
-    let text = std::fs::read_to_string(dot_git).ok()?;
-    let target = text.lines().find_map(|line| line.strip_prefix("gitdir:"))?;
+    let mut text = String::new();
+    std::fs::File::open(dot_git)
+        .ok()?
+        .take(GITFILE_MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
+    if text.len() as u64 > GITFILE_MAX_BYTES {
+        return None;
+    }
+    let target = text.lines().next()?.strip_prefix("gitdir:")?;
     Some(PathBuf::from(target.trim())).filter(|path| !path.as_os_str().is_empty())
 }
 

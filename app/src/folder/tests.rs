@@ -365,6 +365,7 @@ const T5_ROWS: &[&str] = &[
     "symlinked ignore file outside the root is refused",
     "worktree and submodule boundaries are never synced",
     "a worktree .git file is never synced",
+    "a .git component in any case is never synced",
     "a separate git directory and a worktree folder root stay synced",
 ];
 
@@ -651,22 +652,35 @@ fn run_t5_row(name: &str) {
                     "nothing is written or served through a boundary: {rel}"
                 );
             }
-            let synced = RelativePath::try_new("wt/src/lib.rs").expect("path");
-            let row = crate::model::FileInfo {
-                path: synced.clone(),
-                kind: crate::model::Kind::File,
-                size: 8,
-                mtime_ns: 0,
-                executable: false,
-                hash: Some(hash(b"worktree")),
-                symlink_target: None,
-                deleted: false,
-                version: Version::from_pairs(vec![(1, 1)]),
-                modified_by: DeviceId::from_bytes([1u8; 32]),
-                seq: 0,
-            };
-            let mut live = std::collections::HashMap::new();
-            live.insert(synced.clone(), (row, None));
+            let rows = [
+                ("wt", crate::model::Kind::Dir, None),
+                ("wt/src", crate::model::Kind::Dir, None),
+                (
+                    "wt/src/lib.rs",
+                    crate::model::Kind::File,
+                    Some(hash(b"worktree")),
+                ),
+            ];
+            let live: std::collections::HashMap<_, _> = rows
+                .into_iter()
+                .map(|(rel, kind, hash)| {
+                    let path = RelativePath::try_new(rel).expect("path");
+                    let row = crate::model::FileInfo {
+                        path: path.clone(),
+                        kind,
+                        size: 0,
+                        mtime_ns: 0,
+                        executable: false,
+                        hash,
+                        symlink_target: None,
+                        deleted: false,
+                        version: Version::from_pairs(vec![(1, 1)]),
+                        modified_by: DeviceId::from_bytes([1u8; 32]),
+                        seq: 0,
+                    };
+                    (path, (row, None))
+                })
+                .collect();
             let output = run_walk(WalkInput {
                 root: root.clone(),
                 ignore_rules: rules,
@@ -679,7 +693,9 @@ fn run_t5_row(name: &str) {
                 "a new boundary must not tombstone: {:?}",
                 output.missing
             );
-            assert_eq!(output.to_flag, vec![synced]);
+            let mut flagged: Vec<&str> = output.to_flag.iter().map(RelativePath::as_str).collect();
+            flagged.sort();
+            assert_eq!(flagged, ["wt", "wt/src", "wt/src/lib.rs"]);
             let mut authored: Vec<&str> = output
                 .pending
                 .iter()
@@ -709,6 +725,17 @@ fn run_t5_row(name: &str) {
                 "a peer's row for a .git file is excluded even where no worktree exists here"
             );
             assert!(ignored(&IgnoreRules::new(vec![]), rel.as_str(), false));
+        }
+        "a .git component in any case is never synced" => {
+            let rules = IgnoreRules::new(vec![]);
+            for rel in [".GIT/config", "a/.Git/HEAD"] {
+                let path = RelativePath::try_new(rel).expect("path");
+                assert!(
+                    super::is_permanently_excluded(&path),
+                    "{rel:?} is .git on a case-insensitive volume"
+                );
+                assert!(ignored(&rules, rel, false), "{rel:?} must never sync");
+            }
         }
         "a separate git directory and a worktree folder root stay synced" => {
             write(".git", "gitdir: /srv/main/.git/worktrees/folder\n");
@@ -2350,8 +2377,17 @@ async fn run_t6_row(name: &str) {
                     wide,
                     env.peer,
                 );
-                assert_eq!(env.apply_batch(vec![hashless, oversize]).await, 2);
+                let hook = env.file(
+                    "sub/.Git/config",
+                    Kind::File,
+                    fld(1, Some(hash(b"H")), false),
+                    env.peer_version(1),
+                    env.peer,
+                );
+                assert_eq!(env.apply_batch(vec![hashless, oversize, hook]).await, 3);
                 assert!(env.stored_file("wide.txt").await.is_none());
+                assert!(env.stored_file("sub/.Git/config").await.is_none());
+                assert!(env.need_state("sub/.Git/config").is_none());
             })
             .await
         }
@@ -3380,8 +3416,8 @@ async fn run_t7_row(name: &str) {
             let ctx = FolderCtx::new(env.actor.ctx.spec.clone(), root.clone());
             env.actor.ctx = ctx.clone();
             env.actor.adopt_folder(1).await.expect("adopt");
-            marker::write_exclude_line(&root, crate::git::probe());
-            marker::write_exclude_line(&root, crate::git::probe());
+            marker::write_exclude_line(&root, crate::git::probe().await);
+            marker::write_exclude_line(&root, crate::git::probe().await);
             let exclude = std::fs::read_to_string(repo.join(".git/info/exclude")).expect("exclude");
             let hits = exclude
                 .lines()
@@ -3404,7 +3440,7 @@ async fn run_t7_row(name: &str) {
             let exclude = repo.join(".git/info/exclude");
             let before = std::fs::read(&exclude).ok();
             for git in [
-                GitCapability::Missing,
+                GitCapability::default(),
                 GitCapability::from_version_output("git version 2.47.0"),
             ] {
                 marker::write_exclude_line(&repo, git);
@@ -3845,7 +3881,7 @@ async fn run_t7_row(name: &str) {
                 &["worktree", "add", "-q", linked.to_str().expect("utf8")],
                 &repo,
             );
-            marker::write_exclude_line(&linked, crate::git::probe());
+            marker::write_exclude_line(&linked, crate::git::probe().await);
             let exclude =
                 std::fs::read_to_string(repo.join(".git/info/exclude")).expect("common exclude");
             assert!(

@@ -4,6 +4,7 @@ use tempfile::TempDir;
 enum Row {
     Version(&'static str, Option<(bool, GitVersion)>),
     Pointer(&'static str, Option<RepoKind>),
+    Oversized,
     Directory,
     Absent,
     LinkToWorktree,
@@ -100,6 +101,11 @@ fn t12_repo_detection() {
             "a .git file that points nowhere",
             Row::Pointer("notes\n", None),
         ),
+        (
+            "gitdir below the first line",
+            Row::Pointer("notes\ngitdir: ../.git/worktrees/wt\n", None),
+        ),
+        ("oversized .git file", Row::Oversized),
         ("symlink to a worktree", Row::LinkToWorktree),
     ];
     for (name, row) in rows {
@@ -130,6 +136,11 @@ fn t12_repo_detection() {
                     expected.filter(|kind| *kind != RepoKind::Repository),
                     "{name}"
                 );
+            }
+            Row::Oversized => {
+                let text = format!("gitdir: ../.git/worktrees/wt\n{}", "x".repeat(4096));
+                std::fs::write(dir.join(".git"), text).expect("pointer");
+                assert_eq!(repo_kind(&dir), None, "{name}");
             }
             Row::Directory => {
                 std::fs::create_dir_all(dir.join(".git")).expect("git dir");

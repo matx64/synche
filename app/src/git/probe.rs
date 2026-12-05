@@ -1,4 +1,8 @@
 use std::fmt;
+use std::process::Stdio;
+use std::time::Duration;
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub const MIN_VERSION: GitVersion = GitVersion {
     major: 2,
@@ -45,12 +49,17 @@ fn leading_number(text: &str) -> Option<u32> {
     text[..end].parse().ok()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitCapability {
-    #[default]
-    Missing,
+    Missing(&'static str),
     Outdated(GitVersion),
     Ready(GitVersion),
+}
+
+impl Default for GitCapability {
+    fn default() -> Self {
+        GitCapability::Missing("git was not probed")
+    }
 }
 
 impl GitCapability {
@@ -58,7 +67,7 @@ impl GitCapability {
         match GitVersion::parse(output) {
             Some(version) if version >= MIN_VERSION => GitCapability::Ready(version),
             Some(version) => GitCapability::Outdated(version),
-            None => GitCapability::Missing,
+            None => GitCapability::Missing("git did not report a version"),
         }
     }
 
@@ -68,7 +77,7 @@ impl GitCapability {
 
     pub fn version(self) -> Option<GitVersion> {
         match self {
-            GitCapability::Missing => None,
+            GitCapability::Missing(_) => None,
             GitCapability::Outdated(version) | GitCapability::Ready(version) => Some(version),
         }
     }
@@ -77,7 +86,7 @@ impl GitCapability {
         let found = match self {
             GitCapability::Ready(_) => return None,
             GitCapability::Outdated(version) => format!("git {version} is too old"),
-            GitCapability::Missing => "git was not found".to_string(),
+            GitCapability::Missing(reason) => reason.to_string(),
         };
         Some(format!(
             "{found}; repo mode needs git {}.{} or newer, so .git stays excluded and nothing is written under it",
@@ -86,11 +95,21 @@ impl GitCapability {
     }
 }
 
-pub fn probe() -> GitCapability {
-    match std::process::Command::new("git").arg("--version").output() {
-        Ok(output) if output.status.success() => {
+pub async fn probe() -> GitCapability {
+    let mut command = tokio::process::Command::new("git");
+    command
+        .arg("--version")
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    match tokio::time::timeout(PROBE_TIMEOUT, command.output()).await {
+        Ok(Ok(output)) if output.status.success() => {
             GitCapability::from_version_output(&String::from_utf8_lossy(&output.stdout))
         }
-        _ => GitCapability::Missing,
+        Ok(Ok(_)) => GitCapability::Missing("git --version failed"),
+        Ok(Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            GitCapability::Missing("git was not found")
+        }
+        Ok(Err(_)) => GitCapability::Missing("git could not be run"),
+        Err(_) => GitCapability::Missing("git --version timed out"),
     }
 }
