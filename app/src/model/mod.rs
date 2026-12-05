@@ -14,6 +14,8 @@ pub const MAX_AXES: usize = 4096;
 pub const POISON_FLOOR: u64 = (1u64 << 63) - (1u64 << 32);
 pub const MAX_ISSUABLE_COUNTER: u64 = POISON_FLOOR - 1;
 pub const REPLICA_CAP: u64 = 65_536;
+pub const UNTRUSTED_KEY_CAP: u64 = 1024;
+pub const UNTRUSTED_RECORD_CAP: u64 = 262_144;
 pub const REPLICA_MESSAGE_PREFIX: &[u8] = b"synche-replica-v1";
 
 #[derive(Debug, Error, PartialEq, Eq, Clone)]

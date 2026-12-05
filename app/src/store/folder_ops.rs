@@ -199,26 +199,30 @@ impl Store {
         Ok(out)
     }
 
-    pub async fn has_live_child(
+    pub async fn live_descendants(
         &self,
         folder_id: FolderId,
         dir: &RelativePath,
-    ) -> Result<bool, StoreError> {
+        limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
         let prefix = format!("{}/", dir.as_str());
         let len = prefix.len() as i64 + 1;
-        let row = sqlx::query(
-            "SELECT 1 FROM files
+        let rows = sqlx::query(
+            "SELECT path FROM files
              WHERE folder_id = ? AND deleted = 0 AND ignored = 0
                AND length(path) >= ? AND substr(path, 1, ?) = ?
-             LIMIT 1",
+             LIMIT ?",
         )
         .bind(folder_to_blob(folder_id).as_slice())
         .bind(len)
         .bind(prefix.len() as i64)
         .bind(&prefix)
-        .fetch_optional(&self.pool)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
         .await?;
-        Ok(row.is_some())
+        rows.iter()
+            .map(|row| row.try_get::<String, _>("path").map_err(StoreError::from))
+            .collect()
     }
 
     pub async fn needs_for_folder(&self, folder_id: FolderId) -> Result<Vec<NeedRow>, StoreError> {
@@ -295,31 +299,9 @@ impl Store {
         replica: ReplicaId,
         device: Option<&DeviceId>,
     ) -> Result<(), StoreError> {
+        let cap = self.limits.rejection_log_cap;
         let mut tx = self.begin_folder_tx(folder_id).await?;
-        sqlx::query(
-            "INSERT INTO h2_rejections (folder_id, replica, device) VALUES (?, ?, ?)
-             ON CONFLICT(folder_id, replica) DO UPDATE SET device = excluded.device",
-        )
-        .bind(folder_to_blob(folder_id).as_slice())
-        .bind(replica as i64)
-        .bind(device.map(|d| d.as_bytes().as_slice()))
-        .execute(&mut *tx.tx)
-        .await?;
-        let count: i64 =
-            sqlx::query_scalar("SELECT COUNT(*) FROM h2_rejections WHERE folder_id = ?")
-                .bind(folder_to_blob(folder_id).as_slice())
-                .fetch_one(&mut *tx.tx)
-                .await?;
-        if count > 4096 {
-            sqlx::query("DELETE FROM h2_rejections WHERE folder_id = ?")
-                .bind(folder_to_blob(folder_id).as_slice())
-                .execute(&mut *tx.tx)
-                .await?;
-            sqlx::query("UPDATE folders SET rejections_overflow = 1 WHERE folder_id = ?")
-                .bind(folder_to_blob(folder_id).as_slice())
-                .execute(&mut *tx.tx)
-                .await?;
-        }
+        tx.log_rejection(replica, device, cap).await?;
         tx.commit().await
     }
 
@@ -602,6 +584,55 @@ impl FolderTx {
 
     pub async fn delete_progress(&mut self) -> Result<(), StoreError> {
         sqlx::query("DELETE FROM progress WHERE folder_id = ?")
+            .bind(folder_to_blob(self.folder_id).as_slice())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn log_rejection(
+        &mut self,
+        replica: ReplicaId,
+        device: Option<&DeviceId>,
+        cap: usize,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO h2_rejections (folder_id, replica, device) VALUES (?, ?, ?)
+             ON CONFLICT(folder_id, replica) DO UPDATE SET device = excluded.device",
+        )
+        .bind(folder_to_blob(self.folder_id).as_slice())
+        .bind(replica as i64)
+        .bind(device.map(|d| d.as_bytes().as_slice()))
+        .execute(&mut *self.tx)
+        .await?;
+        let count: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM h2_rejections WHERE folder_id = ?")
+                .bind(folder_to_blob(self.folder_id).as_slice())
+                .fetch_one(&mut *self.tx)
+                .await?;
+        if count as usize > cap {
+            sqlx::query("DELETE FROM h2_rejections WHERE folder_id = ?")
+                .bind(folder_to_blob(self.folder_id).as_slice())
+                .execute(&mut *self.tx)
+                .await?;
+            sqlx::query("UPDATE folders SET rejections_overflow = 1 WHERE folder_id = ?")
+                .bind(folder_to_blob(self.folder_id).as_slice())
+                .execute(&mut *self.tx)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn clear_rejections(&mut self) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM h2_rejections WHERE folder_id = ?")
+            .bind(folder_to_blob(self.folder_id).as_slice())
+            .execute(&mut *self.tx)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn clear_rejections_overflow(&mut self) -> Result<(), StoreError> {
+        sqlx::query("UPDATE folders SET rejections_overflow = 0 WHERE folder_id = ?")
             .bind(folder_to_blob(self.folder_id).as_slice())
             .execute(&mut *self.tx)
             .await?;

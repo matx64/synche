@@ -10,7 +10,7 @@ use crate::model::{
 use crate::store::{FileWrite, StoreError};
 use crate::util::hash::{ContentHash, FileSignature};
 use crate::util::paths::RelativePath;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::actor::FolderActor;
 use super::author::Recheck;
@@ -68,6 +68,9 @@ pub(crate) struct BatchState {
     pub item_error_clears: Vec<RelativePath>,
     pub touched_replicas: Vec<ReplicaId>,
     pub violations: usize,
+    pub peer: Option<crate::model::DeviceId>,
+    pub resync: bool,
+    pub reset_progress: bool,
 }
 
 impl BatchState {
@@ -85,6 +88,9 @@ impl BatchState {
             item_error_clears: Vec::new(),
             touched_replicas: Vec::new(),
             violations: 0,
+            peer: None,
+            resync: false,
+            reset_progress: false,
         }
     }
 
@@ -136,12 +142,17 @@ impl FolderActor {
         &mut self,
         peer: crate::model::DeviceId,
         batch: crate::net::messages::IndexBatch,
-    ) -> usize {
+    ) -> super::BatchOutcome {
+        self.hold_at("batch").await;
         if self.state.paused() || !self.remote_guard().await {
             tracing::debug!("folder paused; dropping a batch from {peer}");
-            return 0;
+            return super::BatchOutcome::default();
         }
         let mut bs = BatchState::new();
+        bs.peer = Some(peer);
+        if let Some(puller) = &self.options.puller {
+            puller.forget(self.folder_id(), peer);
+        }
         let mut batch = batch;
         for row in std::mem::take(&mut batch.files) {
             if let Err(error) = self.apply_one(row, &mut bs).await {
@@ -149,14 +160,77 @@ impl FolderActor {
             }
         }
         let violations = bs.violations;
+        let resync = bs.resync;
         if let Err(error) = self.commit_batch(Some((peer, &batch)), &mut bs).await {
             tracing::warn!("batch transaction failed; disk state wins on the next scan: {error}");
-            return violations;
+            return super::BatchOutcome {
+                violations,
+                resync: false,
+            };
+        }
+        if resync {
+            self.ctx.bump_epoch();
         }
         self.apply_pending_needs(&mut bs);
         self.release_unblocked().await;
+        self.retry_under_new_dirs().await;
         self.publish_max_seq();
-        violations
+        super::BatchOutcome { violations, resync }
+    }
+
+    fn keep_newer_needs(&self, bs: &mut BatchState) {
+        let written: HashMap<&RelativePath, &Version> = bs
+            .row_writes
+            .iter()
+            .map(|row| (&row.file.path, &row.file.version))
+            .collect();
+        bs.need_deletes.retain(|path| {
+            let Some(version) = written.get(path) else {
+                return true;
+            };
+            !self.needs.get(path).is_some_and(|tracked| {
+                tracked.row.state != needs::STATE_IGNORED
+                    && tracked.row.target.version.compare(version) == Cmp::Dominates
+            })
+        });
+    }
+
+    async fn keep_origins_behind_copies(&self, bs: &mut BatchState) -> Result<(), StoreError> {
+        let mut origins = Vec::new();
+        for row in &bs.row_writes {
+            if row.file.deleted {
+                continue;
+            }
+            let Some(origin) = row.file.path.conflict_origin() else {
+                continue;
+            };
+            let stored = self
+                .store
+                .get_file(self.folder_id(), &row.file.path)
+                .await?;
+            if stored.is_some_and(|old| !old.file.deleted && old.file.hash == row.file.hash) {
+                origins.push(origin);
+            }
+        }
+        for origin in origins {
+            let queued = bs
+                .row_writes
+                .iter()
+                .rposition(|row| row.file.path == origin);
+            if let Some(index) = queued {
+                let row = bs.row_writes.remove(index);
+                bs.row_writes.push(row);
+            } else if let Some(stored) = self.store.get_file(self.folder_id(), &origin).await?
+                && !stored.file.deleted
+            {
+                bs.row_writes.push(IndexRow::from_parts(
+                    stored.file,
+                    stored.local_sig,
+                    stored.ignored,
+                ));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) async fn commit_batch(
@@ -164,6 +238,14 @@ impl FolderActor {
         progress: Option<(crate::model::DeviceId, &crate::net::messages::IndexBatch)>,
         bs: &mut BatchState,
     ) -> Result<(), StoreError> {
+        self.keep_newer_needs(bs);
+        self.keep_origins_behind_copies(bs).await?;
+        self.new_dirs.extend(
+            bs.row_writes
+                .iter()
+                .filter(|row| !row.file.deleted && row.file.kind == Kind::Dir)
+                .map(|row| row.file.path.clone()),
+        );
         let seqs = self.alloc_seqs(bs.row_writes.len());
         let writes: Vec<FileWrite> = bs.row_writes.iter().map(IndexRow::as_write).collect();
         let now_ms = self.wall_now_ms();
@@ -184,7 +266,10 @@ impl FolderActor {
         for path in &bs.item_error_clears {
             tx.delete_item_error(path).await?;
         }
-        if let Some((peer, batch)) = progress
+        if bs.reset_progress {
+            tx.delete_progress().await?;
+            tx.clear_rejections().await?;
+        } else if let Some((peer, batch)) = progress
             && batch.epoch == self.ctx.status().epoch
         {
             tx.set_progress(&peer, batch.index_id, batch.last_seq)
@@ -207,13 +292,11 @@ impl FolderActor {
     pub(crate) fn apply_pending_needs(&mut self, bs: &mut BatchState) {
         for path in std::mem::take(&mut bs.need_deletes) {
             self.needs.remove(&path);
+            self.sources.remove(&path);
         }
         let wall_now = self.wall_now_ms();
         for row in std::mem::take(&mut bs.need_writes) {
-            let mut tracked = TrackedNeed::from_row(row).armed(wall_now);
-            if let Some(existing) = self.needs.get(&tracked.row.path) {
-                tracked.row.attempts = tracked.row.attempts.max(existing.row.attempts);
-            }
+            let tracked = TrackedNeed::from_row(row).armed(wall_now);
             self.needs.insert(tracked.row.path.clone(), tracked);
         }
         for (path, error) in std::mem::take(&mut bs.item_errors) {
@@ -264,6 +347,11 @@ impl FolderActor {
                     .store
                     .log_h2_rejection(self.folder_id(), *replica, device.as_ref())
                     .await;
+            }
+            if let PeerReject::MissingRecord(replica) = &reject
+                && let Some(peer) = bs.peer
+            {
+                self.handle_missing_record(*replica, peer, bs).await;
             }
             return Err(ApplyError::Reject(format!(
                 "row {} rejected: {reject}",
@@ -319,6 +407,49 @@ impl FolderActor {
         }
     }
 
+    async fn handle_missing_record(
+        &mut self,
+        replica: ReplicaId,
+        peer: crate::model::DeviceId,
+        bs: &mut BatchState,
+    ) {
+        match self.store.over_cap_replica_device(replica).await {
+            Ok(Some(device)) => {
+                self.ctx.publish(|status| {
+                    status.warning = Some(format!(
+                        "device {} exceeded the replica limit",
+                        device.short()
+                    ));
+                });
+                return;
+            }
+            Err(error) => {
+                tracing::warn!("over-cap lookup failed: {error}");
+                return;
+            }
+            Ok(None) => {}
+        }
+        let now = self.wall_now_ms();
+        match self.store.resync_decision(&peer, replica, now).await {
+            Ok(crate::store::ResyncDecision::Allowed) => {
+                if let Err(error) = self
+                    .store
+                    .mark_replicas_resync(&peer, Some((replica, now)))
+                    .await
+                {
+                    tracing::warn!("clearing replicas_have failed: {error}");
+                    return;
+                }
+                bs.resync = true;
+                bs.reset_progress = true;
+            }
+            Ok(reason) => {
+                tracing::debug!("resync with {peer} for replica {replica:x} withheld: {reason:?}");
+            }
+            Err(error) => tracing::warn!("resync decision failed: {error}"),
+        }
+    }
+
     async fn compare_and_recheck(
         &mut self,
         row: &FileInfo,
@@ -334,6 +465,7 @@ impl FolderActor {
         };
         match self.recheck_disk(&path, local_now, bs).await {
             Ok(Recheck::Fresh) => compared,
+            Ok(Recheck::Missing) => map_compare(None, row.clone()),
             Ok(Recheck::InSync(sig)) => match compared {
                 Compared::Dominates {
                     merged, local_now, ..
@@ -583,6 +715,21 @@ impl FolderActor {
                 return Ok(());
             }
             let _ = self.ensure_parents_blocking(&merged.path).await;
+            let abs = self.ctx.abs(&merged.path);
+            let mut sig = sig;
+            if lstat(&abs).is_ok_and(|stat| stat.is_dir()) {
+                match std::fs::remove_dir(&abs) {
+                    Ok(()) => sig = None,
+                    Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                        return self.keep_directory_over(merged, bs).await;
+                    }
+                    Err(e) => {
+                        let message = format!("directory replace failed: {e}");
+                        self.record_failed_need(merged, &message, bs);
+                        return Ok(());
+                    }
+                }
+            }
             let Some(target) = merged.symlink_target.clone() else {
                 self.record_failed_need(merged, "symlink row without a target", bs);
                 return Ok(());
@@ -620,6 +767,25 @@ impl FolderActor {
                 }
             }
         }
+    }
+
+    async fn keep_directory_over(
+        &mut self,
+        merged: FileInfo,
+        bs: &mut BatchState,
+    ) -> Result<(), String> {
+        if !self.has_live_children(&merged.path, bs).await {
+            self.record_failed_need(merged, "blocked by ignored content", bs);
+            return Ok(());
+        }
+        let authored = self.author_change_of(Kind::Dir, &merged.path, bs).await?;
+        let sig = lstat(&self.ctx.abs(&merged.path)).ok().map(|s| s.sig());
+        if !self.materialize_copy_row(&merged, bs).await? {
+            return Err("local change pending".to_string());
+        }
+        bs.write_row(IndexRow::from_parts(authored, sig, false));
+        bs.need_deletes.push(merged.path);
+        Ok(())
     }
 
     async fn apply_metadata_only(
@@ -750,18 +916,24 @@ impl FolderActor {
         let mut target = loser.clone();
         target.path = copy_path.clone();
         let need = needs::new_row(
-            copy_path,
+            copy_path.clone(),
             STATE_COPY,
             target,
             Some(winner_row.path.clone()),
             self.wall_now_ms(),
         );
+        if let Some(peer) = bs.peer {
+            self.sources.insert(copy_path, peer);
+        }
         bs.put_need(need);
         Ok(())
     }
 
     pub(crate) fn record_pull_need(&mut self, target: FileInfo, bs: &mut BatchState) {
         let path = target.path.clone();
+        if let Some(peer) = bs.peer {
+            self.sources.insert(path.clone(), peer);
+        }
         let new_hash = target.hash;
         let row = match self.needs.get(&path) {
             Some(existing) if existing.row.state == STATE_PULL => {
@@ -1000,23 +1172,21 @@ impl FolderActor {
     }
 
     pub(crate) async fn has_live_children(&self, dir: &RelativePath, bs: &mut BatchState) -> bool {
-        let mut paths: Vec<&RelativePath> = bs.rows.keys().collect();
-        for row in &bs.row_writes {
-            paths.push(&row.file.path);
-        }
-        for path in paths {
-            if path.as_str() != dir.as_str()
+        let pending = bs.rows.iter().any(|(path, row)| {
+            path.as_str() != dir.as_str()
                 && path.starts_with_dir(dir)
-                && let Some(Some(row)) = bs.rows.get(path)
-                && !row.file.deleted
-            {
-                return true;
-            }
+                && row
+                    .as_ref()
+                    .is_some_and(|row| !row.file.deleted && !row.ignored)
+        });
+        if pending {
+            return true;
         }
+        let overridden: HashSet<&str> = bs.rows.keys().map(|path| path.as_str()).collect();
         self.store
-            .has_live_child(self.folder_id(), dir)
+            .live_descendants(self.folder_id(), dir, overridden.len() + 1)
             .await
-            .unwrap_or(false)
+            .is_ok_and(|paths| paths.iter().any(|path| !overridden.contains(path.as_str())))
     }
 
     pub(crate) fn write_row_now(

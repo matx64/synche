@@ -11,6 +11,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex as TokioMutex, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 const CHANNEL_CAP: usize = 256;
+const JITTER_MS: u64 = 4;
 const FRAGMENT_GAP_MS: u64 = 1;
 
 #[derive(Clone, Copy, Default)]
@@ -19,6 +20,7 @@ pub struct Sabotage {
     pub delay_ms: Option<u64>,
     pub kill_after_bytes: Option<u64>,
     pub fragment_after: Option<usize>,
+    pub jitter_seed: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,6 +57,7 @@ pub fn pair() -> SimPair {
         dialer_out: StdMutex::new(Sabotage::default()),
         acceptor_out: StdMutex::new(Sabotage::default()),
     });
+    let activity = Arc::new(AtomicU64::new(0));
     let dialer = SimLink {
         peer_accept: TokioMutex::new(Some(b_accept_tx.clone())),
         peer_accept_keep: StdMutex::new(Some(b_accept_tx)),
@@ -63,6 +66,7 @@ pub fn pair() -> SimPair {
         streams: Arc::new(StdMutex::new(Vec::new())),
         wire: wire.clone(),
         side: Side::Dialer,
+        activity: activity.clone(),
         closed_rx: a_closed_rx,
         closed_tx: a_closed_tx.clone(),
         peer_closed_tx: b_closed_tx.clone(),
@@ -75,6 +79,7 @@ pub fn pair() -> SimPair {
         streams: Arc::new(StdMutex::new(Vec::new())),
         wire,
         side: Side::Acceptor,
+        activity,
         closed_rx: b_closed_rx,
         closed_tx: b_closed_tx,
         peer_closed_tx: a_closed_tx,
@@ -132,9 +137,12 @@ async fn forward_pipeline(
     mut rx: mpsc::Receiver<Chunk>,
     tx: mpsc::Sender<Chunk>,
     drained: Arc<Semaphore>,
+    activity: Arc<AtomicU64>,
     sabotage: Sabotage,
 ) {
+    let mut jitter = sabotage.jitter_seed;
     while let Some(chunk) = rx.recv().await {
+        activity.fetch_add(1, Ordering::Relaxed);
         notify_drained(&drained);
         let pieces: Vec<Chunk> = match chunk {
             Chunk::Data(data)
@@ -152,12 +160,22 @@ async fn forward_pipeline(
             if let Some(ms) = sabotage.delay_ms {
                 tokio::time::sleep(Duration::from_millis(ms)).await;
             }
+            if let Some(state) = jitter.as_mut() {
+                *state ^= *state << 13;
+                *state ^= *state >> 7;
+                *state ^= *state << 17;
+                let ms = *state % JITTER_MS;
+                if ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(ms)).await;
+                }
+            }
             if index > 0 {
                 tokio::time::sleep(Duration::from_millis(FRAGMENT_GAP_MS)).await;
             }
             if tx.send(piece).await.is_err() {
                 return;
             }
+            activity.fetch_add(1, Ordering::Relaxed);
             notify_drained(&drained);
         }
     }
@@ -303,12 +321,16 @@ pub struct SimLink {
     streams: Arc<StdMutex<Vec<mpsc::Sender<Chunk>>>>,
     wire: Arc<SimWire>,
     side: Side,
+    activity: Arc<AtomicU64>,
     closed_rx: watch::Receiver<bool>,
     closed_tx: watch::Sender<bool>,
     peer_closed_tx: watch::Sender<bool>,
 }
 
 impl SimLink {
+    pub fn wire_activity(&self) -> u64 {
+        self.activity.load(Ordering::Relaxed)
+    }
     pub fn set_outbound(&self, sabotage: Sabotage) {
         *self.wire.slot(self.side).lock().expect("sim wire lock") = sabotage;
     }
@@ -347,24 +369,32 @@ impl SimLink {
             .extend([a_to_b_tx.clone(), b_to_a_tx.clone()]);
         let local_drained = Arc::new(Semaphore::new(0));
         let remote_drained = Arc::new(Semaphore::new(0));
-        let local_sabotage = *self.wire.slot(self.side).lock().expect("sim wire lock");
+        let streams = self.streams.lock().expect("sim streams lock").len() as u64;
+        let mut local_sabotage = *self.wire.slot(self.side).lock().expect("sim wire lock");
         let peer_side = match self.side {
             Side::Dialer => Side::Acceptor,
             Side::Acceptor => Side::Dialer,
         };
-        let peer_sabotage = *self.wire.slot(peer_side).lock().expect("sim wire lock");
+        let mut peer_sabotage = *self.wire.slot(peer_side).lock().expect("sim wire lock");
+        for sabotage in [&mut local_sabotage, &mut peer_sabotage] {
+            if let Some(seed) = sabotage.jitter_seed.as_mut() {
+                *seed = (*seed ^ streams.wrapping_mul(0x9E37_79B9_7F4A_7C15)) | 1;
+            }
+        }
         let (local_pipeline_tx, local_pipeline_rx) = mpsc::channel::<Chunk>(CHANNEL_CAP);
         let (remote_pipeline_tx, remote_pipeline_rx) = mpsc::channel::<Chunk>(CHANNEL_CAP);
         tokio::spawn(forward_pipeline(
             local_pipeline_rx,
             a_to_b_tx.clone(),
             local_drained.clone(),
+            self.activity.clone(),
             local_sabotage,
         ));
         tokio::spawn(forward_pipeline(
             remote_pipeline_rx,
             b_to_a_tx.clone(),
             remote_drained.clone(),
+            self.activity.clone(),
             peer_sabotage,
         ));
         let local_tx = ChanTx {

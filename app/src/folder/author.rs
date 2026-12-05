@@ -26,6 +26,7 @@ pub(crate) enum Recheck {
     InSync(Option<FileSignature>),
     Authored(Box<IndexRow>),
     Holdoff,
+    Missing,
 }
 
 pub(crate) enum DiskContent {
@@ -188,10 +189,22 @@ impl FolderActor {
         local: Option<IndexRow>,
         bs: &mut BatchState,
     ) -> Result<Recheck, String> {
-        let stat = lstat(&self.ctx.abs(path)).ok();
+        let stat = match lstat(&self.ctx.abs(path)) {
+            Ok(stat) => Some(stat),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                None
+            }
+            Err(error) => return Err(error.to_string()),
+        };
         match (&local, stat) {
             (None, None) => Ok(Recheck::Fresh),
             (Some(local), None) if local.file.deleted => Ok(Recheck::InSync(None)),
+            (Some(_), None) if self.restore_mode => Ok(Recheck::Missing),
             (Some(_), None) => match self.authored_row_for_disk(path, None, bs).await {
                 Ok(authored) => Ok(Self::persist_authored(authored, bs)),
                 Err(DrawFail::Holdoff) => Ok(Recheck::Holdoff),

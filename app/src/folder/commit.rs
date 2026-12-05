@@ -492,22 +492,23 @@ fn materialize_copy_blocking(
             .map_err(|_| CopyNameError)?;
         let candidate_abs = root.join(candidate.as_str());
         match local_content {
-            Some(source) => match std::fs::hard_link(source, &candidate_abs) {
-                Ok(()) => return Ok(Some(candidate)),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    if existing_matches(&candidate_abs, &hash) {
-                        return Ok(Some(candidate));
+            Some(source) => {
+                let staged = root
+                    .join(".synche/tmp")
+                    .join(format!("{}.copy", path_key(&candidate)));
+                match copy_through(source, &staged, &candidate_abs, &hash) {
+                    Ok(()) => return Ok(Some(candidate)),
+                    Err(error) => {
+                        let _ = std::fs::remove_file(&staged);
+                        if existing_matches(&candidate_abs, &hash) {
+                            return Ok(Some(candidate));
+                        }
+                        if error.kind() != io::ErrorKind::AlreadyExists {
+                            return Err(CopyNameError);
+                        }
                     }
                 }
-                Err(_) => {
-                    if copy_create_new(source, &candidate_abs).is_ok() {
-                        return Ok(Some(candidate));
-                    }
-                    if existing_matches(&candidate_abs, &hash) {
-                        return Ok(Some(candidate));
-                    }
-                }
-            },
+            }
             None => {
                 if !candidate_abs.exists() {
                     return Ok(Some(candidate));
@@ -602,7 +603,26 @@ fn copy_create_new(source: &Path, target: &Path) -> io::Result<()> {
         .create_new(true)
         .open(target)?;
     std::io::copy(&mut source_file, &mut target_file)?;
+    let meta = source_file.metadata()?;
+    target_file.set_permissions(meta.permissions())?;
+    target_file.set_modified(meta.modified()?)?;
     target_file.sync_all()
+}
+
+fn copy_through(source: &Path, staged: &Path, target: &Path, hash: &ContentHash) -> io::Result<()> {
+    if let Some(tmp) = staged.parent() {
+        std::fs::create_dir_all(tmp)?;
+    }
+    let _ = std::fs::remove_file(staged);
+    copy_create_new(source, staged)?;
+    if !existing_matches(staged, hash) {
+        return Err(io::Error::other("content changed while being copied"));
+    }
+    rename_noreplace(staged, target)?;
+    if let Some(parent) = target.parent() {
+        fsync_dir(parent)?;
+    }
+    Ok(())
 }
 
 fn wanted_hashes(needs: &NeedMap) -> Vec<String> {

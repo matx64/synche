@@ -6,6 +6,8 @@ pub mod ignore;
 pub mod marker;
 pub mod needs;
 pub mod pull;
+pub mod pull_worker;
+pub mod resets;
 pub mod scan;
 pub mod serve;
 pub mod sys;
@@ -28,6 +30,11 @@ pub const DEFAULT_RESCAN_INTERVAL_MS: i64 = 3_600_000;
 pub const WATCH_LIMIT_RESCAN_INTERVAL_MS: i64 = 60_000;
 pub const SCAN_CHUNK_ROWS: usize = 1000;
 pub const GENERATION_BUMP_INTERVAL_MS: i64 = 60_000;
+pub const TOMBSTONE_RETENTION_MS: i64 = 30 * 24 * 3_600_000;
+pub const TOMBSTONE_GC_INTERVAL_MS: i64 = 6 * 3_600_000;
+pub const RESET_DEBOUNCE_MS: u64 = 5_000;
+pub const PULL_WORKER_CAP: usize = 16;
+pub const PULL_PER_PEER_CAP: usize = 8;
 
 static EPOCH_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -89,6 +96,12 @@ impl FolderStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct BatchOutcome {
+    pub violations: usize,
+    pub resync: bool,
+}
+
 #[derive(Debug)]
 pub enum FolderMsg {
     Rescan,
@@ -96,8 +109,11 @@ pub enum FolderMsg {
     RemoteBatch(
         DeviceId,
         crate::net::messages::IndexBatch,
-        tokio::sync::oneshot::Sender<usize>,
+        tokio::sync::oneshot::Sender<BatchOutcome>,
     ),
+    RecordsStored(Vec<crate::model::ReplicaId>),
+    TrustReset(tokio::sync::oneshot::Sender<()>),
+    PeerReady(DeviceId),
     PullDone {
         path: RelativePath,
         staged: PathBuf,
@@ -143,6 +159,7 @@ pub struct FolderCtx {
     pub shared_with: StdRwLock<HashSet<DeviceId>>,
     hints: StdMutex<HintBuffer>,
     watch_limit: AtomicBool,
+    changes: std::sync::OnceLock<tokio_watch::Sender<u64>>,
 }
 
 const HINT_PATH_CAP: usize = 4096;
@@ -177,6 +194,7 @@ impl FolderCtx {
             shared_with: StdRwLock::new(HashSet::new()),
             hints: StdMutex::new(HintBuffer::default()),
             watch_limit: AtomicBool::new(false),
+            changes: std::sync::OnceLock::new(),
         })
     }
 
@@ -229,13 +247,27 @@ impl FolderCtx {
     }
 
     pub fn set_shared(&self, peer: DeviceId, on: bool) {
-        if let Ok(mut set) = self.shared_with.write() {
+        let changed = if let Ok(mut set) = self.shared_with.write() {
+            let was = set.contains(&peer);
             if on {
                 set.insert(peer);
             } else {
                 set.remove(&peer);
             }
+            was != on
+        } else {
+            false
+        };
+        if changed {
+            self.bump_epoch();
         }
+    }
+
+    pub fn peers(&self) -> Vec<DeviceId> {
+        self.shared_with
+            .read()
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default()
     }
 
     pub fn status(&self) -> FolderStatus {
@@ -243,9 +275,14 @@ impl FolderCtx {
     }
 
     pub fn publish(&self, update: impl FnOnce(&mut FolderStatus)) {
-        let mut status = self.status_tx.borrow().clone();
-        update(&mut status);
-        let _ = self.status_tx.send(status);
+        self.status_tx.send_modify(update);
+        self.notify_changed();
+    }
+
+    fn notify_changed(&self) {
+        if let Some(changes) = self.changes.get() {
+            changes.send_modify(|revision| *revision += 1);
+        }
     }
 
     pub fn bump_epoch(&self) {
@@ -299,24 +336,71 @@ impl Default for FolderOptions {
 }
 
 pub trait Puller: Send + Sync {
-    fn request(&self, folder: FolderId, need: &crate::folder::needs::NeedRow);
+    fn request(
+        &self,
+        folder: FolderId,
+        need: &crate::folder::needs::NeedRow,
+        source: Option<DeviceId>,
+    );
+
+    fn forget(&self, folder: FolderId, peer: DeviceId) {
+        let _ = (folder, peer);
+    }
+
+    fn pending(&self) -> bool {
+        false
+    }
 }
 
-#[derive(Default)]
 pub struct FolderRegistry {
     folders: StdRwLock<HashMap<FolderId, Arc<FolderCtx>>>,
     senders: StdRwLock<HashMap<FolderId, mpsc::Sender<FolderMsg>>>,
+    changes: tokio::sync::watch::Sender<u64>,
+    resyncs: tokio::sync::broadcast::Sender<DeviceId>,
+    resynced: StdMutex<HashMap<DeviceId, u64>>,
 }
 
 impl FolderRegistry {
     pub fn new() -> Arc<FolderRegistry> {
-        Arc::new(FolderRegistry::default())
+        let (changes, _) = tokio::sync::watch::channel(0u64);
+        Arc::new(FolderRegistry {
+            folders: StdRwLock::new(HashMap::new()),
+            senders: StdRwLock::new(HashMap::new()),
+            changes,
+            resyncs: tokio::sync::broadcast::channel(64).0,
+            resynced: StdMutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    pub fn resync_requests(&self) -> tokio::sync::broadcast::Receiver<DeviceId> {
+        self.resyncs.subscribe()
+    }
+
+    pub fn claim_resync(&self, peer: DeviceId, revision: u64) -> bool {
+        let Ok(mut resynced) = self.resynced.lock() else {
+            return false;
+        };
+        if resynced.get(&peer).is_some_and(|last| *last >= revision) {
+            return false;
+        }
+        resynced.insert(peer, revision);
+        true
+    }
+
+    pub fn resync(&self, peer: DeviceId) {
+        let _ = self.resyncs.send(peer);
     }
 
     pub fn register(&self, ctx: Arc<FolderCtx>) {
+        let _ = ctx.changes.set(self.changes.clone());
         if let Ok(mut folders) = self.folders.write() {
             folders.insert(ctx.spec.folder_id, ctx);
         }
+        self.changes.send_modify(|revision| *revision += 1);
     }
 
     pub fn register_sender(&self, folder_id: FolderId, sender: mpsc::Sender<FolderMsg>) {
@@ -332,6 +416,14 @@ impl FolderRegistry {
             .and_then(|s| s.get(&folder_id).cloned())
     }
 
+    pub fn all_senders(&self) -> Vec<mpsc::Sender<FolderMsg>> {
+        self.senders
+            .read()
+            .ok()
+            .map(|s| s.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
     pub fn remove(&self, folder_id: FolderId) {
         if let Ok(mut folders) = self.folders.write() {
             folders.remove(&folder_id);
@@ -339,6 +431,7 @@ impl FolderRegistry {
         if let Ok(mut senders) = self.senders.write() {
             senders.remove(&folder_id);
         }
+        self.changes.send_modify(|revision| *revision += 1);
     }
 
     pub fn get(&self, folder_id: FolderId) -> Option<Arc<FolderCtx>> {

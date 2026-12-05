@@ -1,5 +1,6 @@
 pub mod codec;
 pub mod endpoint;
+mod exchange;
 pub mod link;
 pub mod messages;
 pub mod registry;

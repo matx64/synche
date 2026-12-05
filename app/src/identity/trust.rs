@@ -198,6 +198,7 @@ pub struct TrustStore {
     store: Arc<Store>,
     doc: Mutex<ConfigDoc>,
     config_dir: PathBuf,
+    revision: tokio::sync::watch::Sender<u64>,
 }
 
 impl TrustStore {
@@ -218,7 +219,29 @@ impl TrustStore {
             store,
             doc: Mutex::new(doc),
             config_dir,
+            revision: tokio::sync::watch::channel(0).0,
         })
+    }
+
+    pub fn revision(&self) -> u64 {
+        *self.revision.borrow()
+    }
+
+    pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.revision.subscribe()
+    }
+
+    fn bump_revision(&self) {
+        self.revision.send_modify(|revision| *revision += 1);
+    }
+
+    pub fn accepted_keys(&self) -> HashSet<DeviceId> {
+        let snapshot = self.snapshot.read().expect("trust snapshot lock");
+        let mut keys = HashSet::new();
+        keys.insert(snapshot.local);
+        keys.extend(snapshot.devices.keys().copied());
+        keys.extend(snapshot.revoked.iter().copied());
+        keys
     }
 
     fn snapshot_from(config: &crate::config::Config, local: DeviceId) -> Snapshot {
@@ -346,6 +369,8 @@ impl TrustStore {
         doc.save(&self.config_dir).await?;
         let snapshot = Self::snapshot_from(doc.config(), self.local_id());
         *self.snapshot.write().expect("trust snapshot lock") = snapshot;
+        drop(doc);
+        self.bump_revision();
         Ok(())
     }
 
@@ -378,6 +403,7 @@ impl TrustStore {
             *self.snapshot.write().expect("trust snapshot lock") = snapshot;
         }
         self.pairing.drop_from(key).await;
+        self.bump_revision();
         Ok(())
     }
 
@@ -397,12 +423,18 @@ impl TrustStore {
         let merged = merge_vouches(&current, incoming);
         let referenced = referenced_keys(self, folder).await;
         let selected = select_vouches(&referenced, &merged);
+        if same_vouches(&current, &selected) {
+            return Ok(());
+        }
         self.store.set_vouches(folder, &selected).await?;
+        self.bump_revision();
         Ok(())
     }
 
     pub async fn clear_vouches(&self, folder: FolderId) -> Result<u64, TrustError> {
-        Ok(self.store.clear_vouches(folder).await?)
+        let removed = self.store.clear_vouches(folder).await?;
+        self.bump_revision();
+        Ok(removed)
     }
 
     pub async fn folder_vouches_for_peer(
@@ -437,6 +469,16 @@ impl TrustStore {
         let referenced = referenced_keys(self, folder).await;
         Ok(select_vouches(&referenced, &candidates))
     }
+}
+
+fn same_vouches(a: &[Vouch], b: &[Vouch]) -> bool {
+    let key = |vouches: &[Vouch]| {
+        vouches
+            .iter()
+            .map(|vouch| (vouch.device, vouch.revoked))
+            .collect::<BTreeSet<_>>()
+    };
+    key(a) == key(b)
 }
 
 async fn sender_vouches_accepted(trust: &Arc<TrustStore>, sender: &DeviceId) -> bool {

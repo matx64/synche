@@ -38,6 +38,7 @@ pub(crate) struct FolderActor {
     pub(crate) watcher: Option<WatchHandle>,
     pub(crate) services_started: bool,
     pub(crate) restore_mode: bool,
+    pub(crate) scan_due: bool,
     pub(crate) pending_root_dev_write: bool,
     pub(crate) cached_row_adoption: Option<u128>,
     pub(crate) last_generation_bump_ms: i64,
@@ -45,6 +46,10 @@ pub(crate) struct FolderActor {
     pub(crate) next_seq: u64,
     pub(crate) max_seq: u64,
     pub(crate) in_flight: HashSet<RelativePath>,
+    pub(crate) new_dirs: HashSet<RelativePath>,
+    pub(crate) sources: HashMap<RelativePath, crate::model::DeviceId>,
+    pub(crate) reset_watch: super::resets::ResetWatch,
+    pub(crate) registry: Arc<super::FolderRegistry>,
     pub(crate) watcher_limit_60s: bool,
     pub(crate) msgs: tokio::sync::mpsc::Sender<FolderMsg>,
     #[cfg(test)]
@@ -65,6 +70,7 @@ impl FolderActor {
             watcher: None,
             services_started: false,
             restore_mode: false,
+            scan_due: false,
             pending_root_dev_write: false,
             cached_row_adoption: None,
             last_generation_bump_ms: 0,
@@ -72,11 +78,15 @@ impl FolderActor {
             next_seq: 1,
             max_seq: 0,
             in_flight: HashSet::new(),
+            new_dirs: HashSet::new(),
+            sources: HashMap::new(),
+            reset_watch: super::resets::ResetWatch::default(),
             watcher_limit_60s: false,
             msgs,
             #[cfg(test)]
             hook: None,
             ctx,
+            registry: args.registry,
             store: args.store,
             trust: args.trust,
             device: args.device,
@@ -94,6 +104,15 @@ impl FolderActor {
     #[cfg(not(test))]
     #[inline(always)]
     pub(crate) fn race(&self, _point: &str) {}
+
+    #[cfg(test)]
+    pub(crate) async fn hold_at(&self, point: &'static str) {
+        crate::sim::holds::wait(point, self.device, self.folder_id()).await;
+    }
+
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(crate) async fn hold_at(&self, _point: &'static str) {}
 
     pub(crate) fn folder_id(&self) -> crate::model::FolderId {
         self.ctx.spec.folder_id
@@ -117,7 +136,15 @@ impl FolderActor {
         let limit = Duration::from_millis(crate::folder::WATCH_LIMIT_RESCAN_INTERVAL_MS as u64);
         let mut limit_tick = tokio::time::interval_at(tokio::time::Instant::now() + limit, limit);
         limit_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let gc = Duration::from_millis(crate::folder::TOMBSTONE_GC_INTERVAL_MS as u64);
+        let mut gc_tick =
+            tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_millis(1), gc);
+        gc_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            if self.scan_due && !matches!(self.state, FolderStateKind::Paused(_)) {
+                self.run_scan(None).await;
+                self.retry_failed(None, true).await;
+            }
             let msg = tokio::select! {
                 msg = rx.recv() => match msg {
                     Some(FolderMsg::Shutdown) | None => break,
@@ -125,8 +152,27 @@ impl FolderActor {
                 },
                 _ = pull_tick.tick() => {
                     self.drain_hints().await;
+                    self.check_resets().await;
+                    self.release_unblocked().await;
+                    self.retry_under_new_dirs().await;
                     self.dispatch_due_pulls();
                     self.retry_failed(None, false).await;
+                    continue;
+                }
+                _ = gc_tick.tick() => {
+                    let cutoff = self.wall_now_ms() - crate::folder::TOMBSTONE_RETENTION_MS;
+                    match self.store.gc_tombstones(self.folder_id(), cutoff).await {
+                        Ok(0) => {}
+                        Ok(removed) => {
+                            tracing::debug!(
+                                "folder {} collected {removed} expired tombstones",
+                                self.ctx.spec.name
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!("tombstone gc failed: {error}");
+                        }
+                    }
                     continue;
                 }
                 _ = periodic_tick.tick(), if !self.watcher_limit_60s => {
@@ -144,6 +190,19 @@ impl FolderActor {
                     continue;
                 }
             };
+            #[cfg(test)]
+            let msg = match msg {
+                Some(msg) => {
+                    let device = self.device;
+                    let folder = self.folder_id();
+                    let Some(msg) = crate::sim::holds::intercept(device, folder, msg, &self.msgs)
+                    else {
+                        continue;
+                    };
+                    Some(msg)
+                }
+                None => None,
+            };
             match msg {
                 Some(FolderMsg::Wake) => self.drain_hints().await,
                 Some(FolderMsg::Rescan) => {
@@ -153,8 +212,22 @@ impl FolderActor {
                     }
                 }
                 Some(FolderMsg::RemoteBatch(peer, batch, done)) => {
-                    let violations = self.apply_batch(peer, batch).await;
-                    let _ = done.send(violations);
+                    let outcome = self.apply_batch(peer, batch).await;
+                    let _ = done.send(outcome);
+                }
+                Some(FolderMsg::RecordsStored(replicas)) => {
+                    self.handle_records_stored(&replicas).await;
+                }
+                Some(FolderMsg::PeerReady(peer)) => {
+                    self.handle_peer_ready(peer);
+                }
+                Some(FolderMsg::TrustReset(done)) => {
+                    self.perform_reset(super::resets::RESET_TRUST).await;
+                    if let Err(e) = self.store.clear_resync_lacks().await {
+                        tracing::warn!("could not clear resend marks: {e}");
+                    }
+                    self.record_reset_revision().await;
+                    let _ = done.send(());
                 }
                 Some(FolderMsg::PullDone { path, staged }) => {
                     self.handle_pull_done(path, staged).await;
@@ -594,6 +667,8 @@ impl FolderActor {
             .replica()
             .await
             .ok_or(DrawError::Store(crate::store::StoreError::BadOwnRecord))?;
+        #[cfg(test)]
+        crate::sim::holds::issued(replica, counter);
         Ok((replica, counter))
     }
 
@@ -681,8 +756,17 @@ impl FolderActor {
         self.pending_root_dev_write = true;
         self.needs.clear();
         self.item_errors.clear();
+        self.sources.clear();
         self.last_generation_bump_ms = self.wall_now_ms();
-        self.ctx.publish(|status| status.index_id = index_id);
+        if self.state == FolderStateKind::Active {
+            self.state = FolderStateKind::Scanning;
+            self.scan_due = true;
+        }
+        let state = self.state.clone();
+        self.ctx.publish(|status| {
+            status.index_id = index_id;
+            status.state = state;
+        });
         self.ctx.bump_epoch();
         self.write_exclude_line().await;
         Ok(())

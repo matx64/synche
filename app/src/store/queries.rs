@@ -1,5 +1,8 @@
 use super::schema;
-use super::{CORRUPT_BAK_SUFFIX, FileRow, LEGACY_BAK_SUFFIX, StoreError, VerifiedRecord};
+use super::{
+    CORRUPT_BAK_SUFFIX, FileRow, KEY_FLAG_RECORDS_MISSING, LEGACY_BAK_SUFFIX, StoreError,
+    StoreLimits, VerifiedRecord,
+};
 use crate::model::{DeviceId, FileInfo, FolderId, Kind, ReplicaId, ReplicaRecord, Version};
 use crate::util::hash::FileSignature;
 use crate::util::paths::RelativePath;
@@ -255,7 +258,7 @@ pub(super) async fn set_meta_u64_in_tx(
     Ok(())
 }
 
-async fn meta_u64_in_tx(
+pub(crate) async fn meta_u64_in_tx(
     tx: &mut Transaction<'_, Sqlite>,
     key: &str,
 ) -> Result<Option<u64>, StoreError> {
@@ -352,6 +355,153 @@ pub(super) async fn insert_records_in_tx(
     }
     set_meta_u64_in_tx(tx, "rseq", (next - 1).max(0) as u64).await?;
     Ok(collisions)
+}
+
+pub(super) async fn record_count_tx(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    device: &DeviceId,
+) -> Result<u64, StoreError> {
+    let row = sqlx::query("SELECT COUNT(*) AS n FROM replicas WHERE device = ?")
+        .bind(device.as_bytes().as_slice())
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(row.try_get::<i64, _>("n")? as u64)
+}
+
+pub(super) async fn insert_one_record(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    verified: &VerifiedRecord,
+) -> Result<bool, StoreError> {
+    let record = verified.record();
+    let existing = sqlx::query("SELECT device, nonce FROM replicas WHERE replica = ?")
+        .bind(verified.replica_id() as i64)
+        .fetch_optional(&mut **tx)
+        .await?;
+    if let Some(row) = existing {
+        let device: Vec<u8> = row.try_get("device")?;
+        let nonce: Vec<u8> = row.try_get("nonce")?;
+        let same = device.as_slice() == record.device.as_bytes().as_slice()
+            && nonce.as_slice() == record.nonce.as_slice();
+        if !same {
+            tracing::warn!(
+                "replica id {:x} collision: stored (device, nonce) differs from the incoming record; rejected",
+                verified.replica_id()
+            );
+        }
+        return Ok(false);
+    }
+    let table_max: i64 = sqlx::query("SELECT COALESCE(MAX(rseq), 0) AS max_rseq FROM replicas")
+        .fetch_one(&mut **tx)
+        .await?
+        .try_get("max_rseq")?;
+    let stored = meta_u64_in_tx(tx, "rseq").await?.unwrap_or(0) as i64;
+    let next = table_max.max(stored) + 1;
+    sqlx::query(
+        "INSERT INTO replicas (replica, device, nonce, sig, rseq, last_ref)
+         VALUES (?, ?, ?, ?, ?, NULL)",
+    )
+    .bind(record.replica_id() as i64)
+    .bind(record.device.as_bytes().as_slice())
+    .bind(record.nonce.as_slice())
+    .bind(record.sig.as_slice())
+    .bind(next)
+    .execute(&mut **tx)
+    .await?;
+    set_meta_u64_in_tx(tx, "rseq", next.max(0) as u64).await?;
+    Ok(true)
+}
+
+pub(super) async fn collisions_of(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    records: &[VerifiedRecord],
+) -> Result<Vec<ReplicaId>, StoreError> {
+    let mut collisions = Vec::new();
+    for verified in records {
+        let record = verified.record();
+        let row = sqlx::query("SELECT device, nonce FROM replicas WHERE replica = ?")
+            .bind(verified.replica_id() as i64)
+            .fetch_optional(&mut **tx)
+            .await?;
+        let Some(row) = row else { continue };
+        let device: Vec<u8> = row.try_get("device")?;
+        let nonce: Vec<u8> = row.try_get("nonce")?;
+        let same = device.as_slice() == record.device.as_bytes().as_slice()
+            && nonce.as_slice() == record.nonce.as_slice();
+        if !same {
+            collisions.push(verified.replica_id());
+        }
+    }
+    Ok(collisions)
+}
+
+pub(super) async fn enforce_untrusted_caps_tx(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    trusted: &std::collections::HashSet<DeviceId>,
+    limits: StoreLimits,
+    _now_ms: i64,
+) -> Result<Vec<DeviceId>, StoreError> {
+    let rows = sqlx::query(
+        "SELECT r.device, COUNT(*) AS n, MAX(r.last_ref) AS newest
+         FROM replicas r
+         WHERE NOT EXISTS (SELECT 1 FROM vouches v WHERE v.device = r.device)
+         GROUP BY r.device",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut candidates: Vec<(DeviceId, u64, i64)> = Vec::new();
+    for row in rows {
+        let bytes: Vec<u8> = row.try_get("device")?;
+        let Ok(bytes) = <[u8; 32]>::try_from(bytes.as_slice()) else {
+            continue;
+        };
+        let device = DeviceId::from_bytes(bytes);
+        if trusted.contains(&device) {
+            continue;
+        }
+        let n: i64 = row.try_get("n")?;
+        let newest: Option<i64> = row.try_get("newest")?;
+        candidates.push((device, n as u64, newest.unwrap_or(i64::MIN)));
+    }
+    let mut evicted = Vec::new();
+    while candidates.len() as u64 > limits.untrusted_key_cap
+        || candidates.iter().map(|(_, n, _)| n).sum::<u64>() > limits.untrusted_record_cap
+    {
+        let Some(index) = candidates
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, (_, _, rank))| *rank)
+            .map(|(index, _)| index)
+        else {
+            break;
+        };
+        let (victim, _, _) = candidates.remove(index);
+        sqlx::query("DELETE FROM replicas WHERE device = ?")
+            .bind(victim.as_bytes().as_slice())
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO key_flags (device, flags) VALUES (?, ?)
+             ON CONFLICT(device) DO UPDATE SET flags = flags | ?",
+        )
+        .bind(victim.as_bytes().as_slice())
+        .bind(KEY_FLAG_RECORDS_MISSING)
+        .bind(KEY_FLAG_RECORDS_MISSING)
+        .execute(&mut **tx)
+        .await?;
+        evicted.push(victim);
+    }
+    Ok(evicted)
+}
+
+pub(super) async fn resync_pending_tx(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
+    device: &DeviceId,
+) -> Result<bool, StoreError> {
+    let row = sqlx::query("SELECT 1 FROM resync_pending WHERE device = ?")
+        .bind(device.as_bytes().as_slice())
+        .fetch_optional(&mut **tx)
+        .await?;
+    Ok(row.is_some())
 }
 
 pub(super) async fn read_generation(path: &Path) -> Result<GenerationFile, std::io::Error> {

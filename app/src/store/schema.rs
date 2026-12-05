@@ -32,6 +32,10 @@ CREATE TABLE IF NOT EXISTS missing_resync (
   PRIMARY KEY (peer, replica)
 );
 
+CREATE TABLE IF NOT EXISTS resync_pending (
+  device BLOB PRIMARY KEY
+);
+
 CREATE INDEX IF NOT EXISTS replicas_device ON replicas (device);
 
 CREATE TABLE IF NOT EXISTS replicas_have (

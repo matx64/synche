@@ -1,13 +1,12 @@
-use super::codec::{
-    self, CodecError, TAG_CLOSE, TAG_FOLDERS, TAG_HELLO, TAG_INDEX, TAG_INDEX_UPDATE, TAG_REPLICAS,
-};
+use super::codec::{self, CodecError, TAG_CLOSE, TAG_FOLDERS, TAG_HELLO, TAG_REPLICAS};
+use super::exchange::{Exchange, ExchangeArgs};
 use super::link::{BoxRecv, BoxSend, Link};
 use super::messages::{
     CAP_GIT, Close, ControlMsg, FOLDERS_SPLIT_BYTES, FolderState, Folders, Hello, IndexBatch,
     MAX_RECORDS_PER_FRAME, PROTOCOL_VERSION, Replicas,
 };
 pub use super::registry::{Claim, ClaimHandle, DUPLICATED_IDENTITY_ERROR, SessionSet};
-pub use super::session_types::{CloseSignal, Violations};
+pub use super::session_types::{Applied, CloseSignal, Published, Violations};
 use super::transfer::{DepsForStreams, dispatch_stream};
 pub use super::transfer::{
     FileServer, MAX_INBOUND_TRANSFERS, PullError, STREAM_FILE, STREAM_GIT, STREAM_PING, pull,
@@ -16,13 +15,14 @@ use crate::identity::{Admission, ConnPath, TrustStore, fresh_instance, now_unix_
 use crate::model::{DeviceId, FolderId};
 use crate::store::{Store, VerifiedRecord};
 use async_trait::async_trait;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::io;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{Mutex as TokioMutex, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, broadcast, mpsc, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 
 pub const HELLO_DEADLINE: Duration = Duration::from_secs(10);
@@ -68,8 +68,49 @@ pub struct SessionRuntime {
     pub ping_permits: Arc<Semaphore>,
     pub close_signal: CloseSignal,
     pub sender_live: Arc<AtomicUsize>,
-    pub send_lock: Arc<TokioMutex<()>>,
+    pub records_pending: Arc<RecordsPending>,
     closing_at: OnceLock<Instant>,
+}
+
+pub struct RecordsPending {
+    set: Mutex<Vec<crate::model::ReplicaId>>,
+    notify: Notify,
+}
+
+impl RecordsPending {
+    fn new() -> Self {
+        Self {
+            set: Mutex::new(Vec::new()),
+            notify: Notify::new(),
+        }
+    }
+
+    fn extend(&self, replicas: &[crate::model::ReplicaId]) {
+        let mut set = self.set.lock().unwrap();
+        for replica in replicas {
+            if !set.contains(replica) {
+                set.push(*replica);
+            }
+        }
+    }
+
+    fn take(&self) -> Vec<crate::model::ReplicaId> {
+        std::mem::take(&mut self.set.lock().unwrap())
+    }
+}
+
+fn spawn_records_worker(rt: &SessionRuntime, deps: &SessionDeps) {
+    let pending = Arc::downgrade(&rt.records_pending);
+    let folders = deps.folders.clone();
+    tokio::spawn(async move {
+        while let Some(state) = pending.upgrade() {
+            state.notify.notified().await;
+            let batch = state.take();
+            if !batch.is_empty() {
+                folders.records_stored(&batch).await;
+            }
+        }
+    });
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -83,22 +124,48 @@ pub struct SessionEnd {
 pub trait FolderExchange: Send + Sync {
     async fn advertise(&self, peer: &DeviceId) -> Vec<FolderState>;
     fn shared(&self, peer: &DeviceId, folder: FolderId) -> bool;
-    fn watch(
-        &self,
-        peer: &DeviceId,
-        folder: FolderId,
-    ) -> Option<tokio::sync::watch::Receiver<FolderState>>;
     async fn outbound(
         &self,
         peer: &DeviceId,
         peer_entry: &FolderState,
         incremental: bool,
     ) -> mpsc::Receiver<IndexBatch>;
-    async fn forward_batch(&self, peer: &DeviceId, batch: IndexBatch) -> usize;
+    async fn forward_batch(&self, peer: &DeviceId, batch: IndexBatch) -> Applied;
+    async fn entry(&self, peer: &DeviceId, folder: FolderId) -> Option<FolderState> {
+        let _ = (peer, folder);
+        None
+    }
+    fn published(&self, peer: &DeviceId, folder: FolderId) -> Option<Published> {
+        let _ = (peer, folder);
+        None
+    }
+    fn shared_folders(&self, peer: &DeviceId) -> Vec<FolderId> {
+        let _ = peer;
+        Vec::new()
+    }
+    fn changes(&self) -> Option<watch::Receiver<u64>> {
+        None
+    }
+    async fn index_rotated(&self, folder: FolderId) {
+        let _ = folder;
+    }
+    async fn records_stored(&self, replicas: &[crate::model::ReplicaId]) {
+        let _ = replicas;
+    }
+    async fn peer_ready(&self, peer: &DeviceId, folder: FolderId) {
+        let _ = (peer, folder);
+    }
+    async fn vouches_changed(&self, peer: &DeviceId, folder: FolderId) -> bool {
+        let _ = (peer, folder);
+        false
+    }
+    fn resync_requests(&self) -> Option<broadcast::Receiver<DeviceId>> {
+        None
+    }
 }
 
 #[derive(Clone)]
-struct FrameWriter {
+pub(super) struct FrameWriter {
     queue: mpsc::Sender<Vec<u8>>,
     done: watch::Receiver<bool>,
 }
@@ -120,7 +187,11 @@ fn spawn_writer(tx: BoxSend) -> FrameWriter {
 }
 
 impl FrameWriter {
-    async fn send<T: serde::Serialize>(&self, tag: u8, msg: &T) -> Result<(), CodecError> {
+    pub(super) async fn send<T: serde::Serialize>(
+        &self,
+        tag: u8,
+        msg: &T,
+    ) -> Result<(), CodecError> {
         let payload = codec::encode(tag, msg)?;
         self.queue
             .send(codec::encode_frame(tag, &payload))
@@ -178,21 +249,6 @@ impl Control {
     }
 }
 
-struct ExchangeState {
-    peer_folders: HashMap<FolderId, FolderState>,
-    ours: HashMap<FolderId, FolderState>,
-    senders: HashMap<FolderId, watch::Sender<bool>>,
-    ever_shared: HashSet<FolderId>,
-}
-
-impl ExchangeState {
-    fn cancel_senders(&mut self) {
-        for (_, slot) in self.senders.drain() {
-            slot.send_replace(true);
-        }
-    }
-}
-
 const CLOSE_DRAIN: Duration = Duration::from_secs(1);
 
 async fn note_peer_close(control: &mut Control, end: &mut SessionEnd) {
@@ -224,9 +280,11 @@ pub async fn run(
         ping_permits: Arc::new(Semaphore::new(super::transfer::PING_PERMITS)),
         close_signal: CloseSignal::default(),
         sender_live: Arc::new(AtomicUsize::new(0)),
-        send_lock: Arc::new(TokioMutex::new(())),
+        records_pending: Arc::new(RecordsPending::new()),
         closing_at: OnceLock::new(),
     };
+    spawn_records_worker(&rt, &deps);
+    let resyncs = deps.folders.resync_requests();
     let (admitted_tx, admitted_rx) = watch::channel(false);
     let acceptor = spawn_stream_acceptor(&link, &deps, &rt, admitted_rx);
     let admit_deadline = Instant::now() + HELLO_DEADLINE;
@@ -242,7 +300,7 @@ pub async fn run(
         ),
     )
     .await;
-    let (claim, peer_claim) = match admission {
+    let (claim, greeting) = match admission {
         Ok(Ok(pair)) => {
             let _ = admitted_tx.send(true);
             pair
@@ -260,7 +318,7 @@ pub async fn run(
         }
     };
     let done = control.done_handle();
-    end = exchange(&mut control, &remote, &deps, claim, peer_claim, &rt).await;
+    end = exchange(&mut control, &remote, &deps, claim, greeting, &rt, resyncs).await;
     acceptor.abort();
     drop(control);
     let deadline = *rt.closing_at.get_or_init(|| Instant::now() + CLOSE_DRAIN);
@@ -328,7 +386,13 @@ async fn open_control(link: &dyn Link, outbound: bool) -> Result<Control, String
     }
 }
 
-type Handshake = (ClaimHandle, Option<(u64, u64)>);
+#[derive(Clone, Copy)]
+struct Greeting {
+    our_claim: Option<(u64, u64)>,
+    peer_claim: Option<(u64, u64)>,
+}
+
+type Handshake = (ClaimHandle, Greeting);
 
 async fn handshake(
     control: &mut Control,
@@ -339,13 +403,19 @@ async fn handshake(
     admit_deadline: Instant,
 ) -> Result<Handshake, SessionEnd> {
     let mut failed = SessionEnd::default();
+    let resync_pending = deps.store.has_resync_pending(remote).await.unwrap_or(false);
+    let our_claim = if resync_pending {
+        None
+    } else {
+        deps.store.replicas_have(remote).await.unwrap_or(None)
+    };
     let hello = Hello {
         protocol: PROTOCOL_VERSION,
         app_version: deps.config.app_version.clone(),
         device_name: deps.config.device_name.clone(),
         capabilities: deps.config.capabilities,
         instance: deps.config.instance,
-        replicas_have: deps.store.replicas_have(remote).await.unwrap_or(None),
+        replicas_have: our_claim,
     };
     control
         .send(TAG_HELLO, &hello)
@@ -406,10 +476,17 @@ async fn handshake(
         .await
     {
         Claim::Keeper(handle) => {
+            if resync_pending && let Err(e) = deps.store.clear_resync_pending(remote).await {
+                tracing::warn!("could not clear the resync mark for {remote}: {e}");
+            }
             if peer_hello.capabilities & CAP_GIT != 0 {
                 tracing::debug!("peer {remote} advertises the git capability");
             }
-            Ok((handle, peer_hello.replicas_have))
+            let greeting = Greeting {
+                our_claim,
+                peer_claim: peer_hello.replicas_have,
+            };
+            Ok((handle, greeting))
         }
         Claim::Loser(close) => {
             failed.sent = send_close(control, close).await;
@@ -434,27 +511,19 @@ async fn pre_steady(
     control: &mut Control,
     remote: &DeviceId,
     deps: &SessionDeps,
-    peer_claim: Option<(u64, u64)>,
-) -> Result<(ExchangeState, Vec<FolderState>), SessionEnd> {
+    rt: &SessionRuntime,
+    greeting: Greeting,
+) -> Result<(Vec<FolderState>, Vec<FolderState>), SessionEnd> {
     let mut end = SessionEnd::default();
-    if let Err(e) = send_records(control, deps, remote, peer_claim).await {
+    if let Err(e) = send_records(control, deps, remote, greeting.peer_claim).await {
         note_peer_close(control, &mut end).await;
         if end.received.is_none() {
             end.problem = Some(e);
         }
         return Err(end);
     }
-    let our_entries = deps.folders.advertise(remote).await;
-    let state = ExchangeState {
-        peer_folders: HashMap::new(),
-        ours: our_entries
-            .iter()
-            .map(|entry| (entry.folder_id, entry.clone()))
-            .collect(),
-        senders: HashMap::new(),
-        ever_shared: HashSet::new(),
-    };
-    if let Err(e) = send_folder_frames(control, our_entries).await {
+    let advertised = deps.folders.advertise(remote).await;
+    if let Err(e) = send_folder_frames(control, advertised.clone()).await {
         note_peer_close(control, &mut end).await;
         if end.received.is_none() {
             end.problem = Some(e);
@@ -462,6 +531,8 @@ async fn pre_steady(
         return Err(end);
     }
     let mut incoming: Vec<FolderState> = Vec::new();
+    let mut resend_keys: Vec<DeviceId> = Vec::new();
+    let mut full_resend = greeting.our_claim.is_none();
     loop {
         let msg = match control.recv().await {
             Ok(msg) => msg,
@@ -475,9 +546,24 @@ async fn pre_steady(
             }
         };
         match msg {
-            ControlMsg::Replicas(frame) => ingest_records(deps, remote, &frame).await,
+            ControlMsg::Replicas(frame) => {
+                full_resend |= greeting
+                    .our_claim
+                    .is_some_and(|(records_id, _)| records_id != frame.records_id);
+                if let Some(keys) = ingest_records(deps, rt, remote, &frame).await {
+                    for key in keys {
+                        if !resend_keys.contains(&key) {
+                            resend_keys.push(key);
+                        }
+                    }
+                }
+            }
             ControlMsg::Folders(frame) if !frame.partial => {
                 incoming.extend(frame.folders);
+                if incoming.len() > MAX_PEER_FOLDERS {
+                    end.sent = send_close(control, Close::ProtocolError).await;
+                    return Err(end);
+                }
                 if !frame.more {
                     break;
                 }
@@ -495,7 +581,10 @@ async fn pre_steady(
             }
         }
     }
-    Ok((state, incoming))
+    if full_resend && let Err(e) = deps.store.complete_resend_from(remote, &resend_keys).await {
+        tracing::warn!("could not settle the resend from {remote}: {e}");
+    }
+    Ok((advertised, incoming))
 }
 
 async fn exchange(
@@ -503,16 +592,17 @@ async fn exchange(
     remote: &DeviceId,
     deps: &SessionDeps,
     claim: ClaimHandle,
-    peer_claim: Option<(u64, u64)>,
+    greeting: Greeting,
     rt: &SessionRuntime,
+    resyncs: Option<broadcast::Receiver<DeviceId>>,
 ) -> SessionEnd {
     let pre = tokio::select! {
-        result = pre_steady(control, remote, deps, peer_claim) => Ok(result),
+        result = pre_steady(control, remote, deps, rt, greeting) => Ok(result),
         close = rt.close_signal.wait() => Err(close),
         close = deps.close_signal.wait() => Err(close),
         eject = claim.ejected() => Err(eject),
     };
-    let (mut state, incoming) = match pre {
+    let (advertised, incoming) = match pre {
         Ok(Ok(ready)) => ready,
         Ok(Err(end)) => return end,
         Err(close) => {
@@ -534,27 +624,34 @@ async fn exchange(
             ..SessionEnd::default()
         };
     };
-    if let Some(close) = apply_folder_entries(
-        deps,
-        &writer,
-        rt,
-        remote,
-        &mut state,
-        Folders {
-            folders: incoming,
-            more: false,
-            partial: false,
-        },
-    )
-    .await
-    {
-        let end = SessionEnd {
-            sent: close_after_cancel(&writer, &mut state, rt, close).await,
+    let state = Exchange::new(ExchangeArgs {
+        remote: *remote,
+        store: deps.store.clone(),
+        trust: deps.trust.clone(),
+        folders: deps.folders.clone(),
+        writer: writer.clone(),
+        advertised,
+        senders_live: rt.sender_live.clone(),
+    });
+    let mut peer = PeerSide {
+        exchange: state,
+        ever_shared: HashSet::new(),
+    };
+    if let Some(close) = apply_folder_entries(deps, &mut peer, incoming, rt, &claim).await {
+        return SessionEnd {
+            sent: close_after_cancel(&writer, &peer, rt, close).await,
             ..SessionEnd::default()
         };
-        return end;
     }
-    steady_loop(writer, control.take_rx(), deps, rt, claim, state).await
+    let publisher = tokio::spawn(peer.exchange.clone().run());
+    let end = steady_loop(writer, control.take_rx(), deps, rt, claim, peer, resyncs).await;
+    publisher.abort();
+    end
+}
+
+struct PeerSide {
+    exchange: Arc<Exchange>,
+    ever_shared: HashSet<FolderId>,
 }
 
 async fn steady_loop(
@@ -563,13 +660,14 @@ async fn steady_loop(
     deps: &SessionDeps,
     rt: &SessionRuntime,
     claim: ClaimHandle,
-    mut state: ExchangeState,
+    mut peer: PeerSide,
+    mut resyncs: Option<broadcast::Receiver<DeviceId>>,
 ) -> SessionEnd {
     let mut end = SessionEnd::default();
     let remote = rt.remote;
     let Some(rx) = rx else {
         end.problem = Some("control receive side already taken".to_string());
-        state.cancel_senders();
+        peer.exchange.cancel_senders();
         return end;
     };
     let (frame_tx, mut frame_rx) = mpsc::channel::<Result<ControlMsg, CodecError>>(1);
@@ -613,51 +711,61 @@ async fn steady_loop(
                     }
                 };
                 match msg {
-                    ControlMsg::Replicas(frame) => ingest_records(deps, &remote, &frame).await,
+                    ControlMsg::Replicas(frame) => {
+                        match race_actor_op(rt, deps, &claim, ingest_records(deps, rt, &remote, &frame))
+                            .await
+                        {
+                            Ok(_) => {}
+                            Err(close) => {
+                                end.sent = close_after_cancel(&writer, &peer, rt, close).await;
+                                break;
+                            }
+                        }
+                    }
                     ControlMsg::Folders(frame) => {
                         if let Some(close) =
-                            apply_folder_entries(deps, &writer, rt, &remote, &mut state, frame)
-                                .await
+                            apply_folder_entries(deps, &mut peer, frame.folders, rt, &claim).await
                         {
-                            end.sent =
-                                close_after_cancel(&writer, &mut state, rt, close)
-                                    .await;
+                            end.sent = close_after_cancel(&writer, &peer, rt, close).await;
                             break;
                         }
                     }
                     ControlMsg::Index(batch) | ControlMsg::IndexUpdate(batch) => {
-                        let declared_now = state
-                            .peer_folders
-                            .get(&batch.folder_id)
-                            .is_some_and(|entry| entry.shared);
-                        if deps.folders.shared(&remote, batch.folder_id) && declared_now {
-                            let hostile = tokio::select! {
-                                hostile = deps.folders.forward_batch(&remote, batch) => hostile,
+                        if deps.folders.shared(&remote, batch.folder_id)
+                            && peer.exchange.peer_shares(batch.folder_id)
+                        {
+                            let applied = tokio::select! {
+                                applied = deps.folders.forward_batch(&remote, batch) => applied,
                                 close = rt.close_signal.wait() => {
-                                    end.sent = close_after_cancel(&writer, &mut state, rt, close).await;
+                                    end.sent = close_after_cancel(&writer, &peer, rt, close).await;
                                     break;
                                 }
                                 close = deps.close_signal.wait() => {
-                                    end.sent = close_after_cancel(&writer, &mut state, rt, close).await;
+                                    end.sent = close_after_cancel(&writer, &peer, rt, close).await;
                                     break;
                                 }
                                 eject = claim.ejected() => {
-                                    end.sent = close_after_cancel(&writer, &mut state, rt, eject).await;
+                                    end.sent = close_after_cancel(&writer, &peer, rt, eject).await;
                                     break;
                                 }
                             };
                             let mut over = false;
-                            for _ in 0..hostile {
+                            for _ in 0..applied.violations {
                                 over |= rt.violations.record("hostile index rows").await;
                             }
                             if over {
-                                end.sent = close_after_cancel(&writer, &mut state, rt, Close::ProtocolError).await;
+                                end.sent = close_after_cancel(&writer, &peer, rt, Close::ProtocolError).await;
                                 break;
                             }
-                        } else if state.ever_shared.contains(&batch.folder_id) {
+                            if applied.resync {
+                                tracing::info!("missing replica records from {remote}; resyncing");
+                                end.sent = close_after_cancel(&writer, &peer, rt, Close::Resync).await;
+                                break;
+                            }
+                        } else if peer.ever_shared.contains(&batch.folder_id) {
                             tracing::debug!("dropped a batch left in flight for folder {}", batch.folder_id);
                         } else if rt.violations.record("batch for an unshared folder").await {
-                            end.sent = close_after_cancel(&writer, &mut state, rt, Close::ProtocolError).await;
+                            end.sent = close_after_cancel(&writer, &peer, rt, Close::ProtocolError).await;
                             break;
                         }
                     }
@@ -671,33 +779,57 @@ async fn steady_loop(
                     }
                 }
             }
+            resync = next_resync(resyncs.as_mut(), &remote) => {
+                if resync {
+                    end.sent = close_after_cancel(&writer, &peer, rt, Close::Resync).await;
+                    break;
+                }
+                resyncs = None;
+            }
             close = rt.close_signal.wait() => {
-                end.sent = close_after_cancel(&writer, &mut state, rt, close).await;
+                end.sent = close_after_cancel(&writer, &peer, rt, close).await;
                 break;
             }
             close = deps.close_signal.wait() => {
-                end.sent = close_after_cancel(&writer, &mut state, rt, close).await;
+                end.sent = close_after_cancel(&writer, &peer, rt, close).await;
                 break;
             }
             eject = claim.ejected() => {
-                end.sent = close_after_cancel(&writer, &mut state, rt, eject).await;
+                end.sent = close_after_cancel(&writer, &peer, rt, eject).await;
                 break;
             }
         }
     }
-    state.cancel_senders();
+    peer.exchange.cancel_senders();
     reader.abort();
     end
 }
 
+async fn next_resync(
+    resyncs: Option<&mut broadcast::Receiver<DeviceId>>,
+    remote: &DeviceId,
+) -> bool {
+    let Some(resyncs) = resyncs else {
+        return std::future::pending().await;
+    };
+    loop {
+        match resyncs.recv().await {
+            Ok(device) if device == *remote => return true,
+            Ok(_) => {}
+            Err(broadcast::error::RecvError::Lagged(_)) => return true,
+            Err(broadcast::error::RecvError::Closed) => return false,
+        }
+    }
+}
+
 async fn close_after_cancel(
     writer: &FrameWriter,
-    state: &mut ExchangeState,
+    peer: &PeerSide,
     rt: &SessionRuntime,
     close: Close,
 ) -> Option<Close> {
     rt.close_signal.signal(close);
-    state.cancel_senders();
+    peer.exchange.cancel_senders();
     let deadline = *rt.closing_at.get_or_init(|| Instant::now() + CLOSE_DRAIN);
     let _ = timeout_at(deadline, async {
         while rt.sender_live.load(Ordering::SeqCst) > 0 {
@@ -711,210 +843,69 @@ async fn close_after_cancel(
     }
 }
 
+async fn race_actor_op<T>(
+    rt: &SessionRuntime,
+    deps: &SessionDeps,
+    claim: &ClaimHandle,
+    op: impl std::future::Future<Output = T>,
+) -> Result<T, Close> {
+    tokio::select! {
+        value = op => Ok(value),
+        close = rt.close_signal.wait() => Err(close),
+        close = deps.close_signal.wait() => Err(close),
+        eject = claim.ejected() => Err(eject),
+    }
+}
+
 async fn apply_folder_entries(
     deps: &SessionDeps,
-    writer: &FrameWriter,
+    peer: &mut PeerSide,
+    entries: Vec<FolderState>,
     rt: &SessionRuntime,
-    remote: &DeviceId,
-    state: &mut ExchangeState,
-    frame: Folders,
+    claim: &ClaimHandle,
 ) -> Option<Close> {
-    for entry in frame.folders {
-        let peer_active = entry.shared && !entry.paused;
-        if entry.shared && deps.folders.shared(remote, entry.folder_id) {
-            state.ever_shared.insert(entry.folder_id);
-        }
-        if peer_active && deps.folders.shared(remote, entry.folder_id) {
-            let _ = deps
+    let remote = peer.exchange.remote;
+    for entry in entries {
+        let folder = entry.folder_id;
+        let mut resync = false;
+        if entry.shared && deps.folders.shared(&remote, folder) {
+            peer.ever_shared.insert(folder);
+            let before = deps.trust.revision();
+            if let Err(e) = deps
                 .trust
-                .store_vouches(entry.folder_id, remote, &entry.vouches)
-                .await;
+                .store_vouches(folder, &remote, &entry.vouches)
+                .await
+            {
+                tracing::warn!("could not store vouches from {remote}: {e}");
+            }
+            if deps.trust.revision() != before {
+                let folders = deps.folders.clone();
+                let task =
+                    tokio::spawn(async move { folders.vouches_changed(&remote, folder).await });
+                match race_actor_op(rt, deps, claim, task).await {
+                    Ok(Ok(changed)) => resync = changed,
+                    Ok(Err(_)) => {}
+                    Err(close) => return Some(close),
+                }
+            }
         }
-        let restart = entry.restart;
-        let first_seen = !state.peer_folders.contains_key(&entry.folder_id);
-        state.peer_folders.insert(entry.folder_id, entry.clone());
-        if state.peer_folders.len() > MAX_PEER_FOLDERS || state.ever_shared.len() > MAX_PEER_FOLDERS
+        if peer.exchange.peer_entry(entry)
+            && deps.folders.shared(&remote, folder)
+            && let Err(close) =
+                race_actor_op(rt, deps, claim, deps.folders.peer_ready(&remote, folder)).await
+        {
+            return Some(close);
+        }
+        if peer.exchange.peer_folder_count() > MAX_PEER_FOLDERS
+            || peer.ever_shared.len() > MAX_PEER_FOLDERS
         {
             return Some(Close::ProtocolError);
         }
-        let displaced = restart || !peer_active;
-        if displaced && let Some(slot) = state.senders.remove(&entry.folder_id) {
-            slot.send_replace(true);
-        }
-        if !peer_active {
-            continue;
-        }
-        if !restart && !first_seen {
-            continue;
-        }
-        let Some(our) = state.ours.get(&entry.folder_id) else {
-            continue;
-        };
-        if our.shared && !our.paused && deps.folders.shared(remote, entry.folder_id) {
-            let (cancel_tx, cancel_rx) = watch::channel(false);
-            rt.sender_live.fetch_add(1, Ordering::SeqCst);
-            let guard = SenderGuard {
-                live: rt.sender_live.clone(),
-            };
-            let sender_deps = SenderDeps {
-                store: deps.store.clone(),
-                folders: deps.folders.clone(),
-                send_lock: rt.send_lock.clone(),
-            };
-            tokio::spawn(run_sender(
-                sender_deps,
-                writer.clone(),
-                cancel_rx,
-                guard,
-                *remote,
-                our.index_id,
-                entry.clone(),
-            ));
-            state.senders.insert(entry.folder_id, cancel_tx);
+        if resync {
+            return Some(Close::Resync);
         }
     }
     None
-}
-
-struct SenderGuard {
-    live: Arc<AtomicUsize>,
-}
-
-impl Drop for SenderGuard {
-    fn drop(&mut self) {
-        self.live.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-struct SenderDeps {
-    store: Arc<Store>,
-    folders: Arc<dyn FolderExchange>,
-    send_lock: Arc<TokioMutex<()>>,
-}
-
-async fn run_sender(
-    deps: SenderDeps,
-    writer: FrameWriter,
-    mut cancel: watch::Receiver<bool>,
-    _guard: SenderGuard,
-    remote: DeviceId,
-    advertised_index_id: u64,
-    peer_entry: FolderState,
-) {
-    let folder = peer_entry.folder_id;
-    let our_index_id = deps
-        .store
-        .folder_index_id(folder)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(advertised_index_id);
-    let mut incremental = peer_entry
-        .progress
-        .is_some_and(|(index_id, _)| index_id == our_index_id);
-    if let Some((peer_index_id, peer_max_seq)) = peer_entry.progress
-        && peer_index_id == our_index_id
-    {
-        let stale = match deps.store.index_sent(folder, &remote).await {
-            Ok(Some((sent_index_id, sent_max_seq))) if sent_index_id == our_index_id => {
-                peer_max_seq > sent_max_seq
-            }
-            _ => peer_max_seq > 0,
-        };
-        if stale {
-            if let Err(e) = deps.store.rotate_index_id(folder).await {
-                tracing::warn!("failed to rotate index_id for folder {folder}: {e}");
-                return;
-            }
-            incremental = false;
-        }
-    }
-    let mut batches = deps
-        .folders
-        .outbound(&remote, &peer_entry, incremental)
-        .await;
-    loop {
-        if *cancel.borrow_and_update() {
-            return;
-        }
-        let batch = tokio::select! {
-            batch = batches.recv() => match batch {
-                Some(batch) => batch,
-                None => return,
-            },
-            changed = cancel.changed() => {
-                if changed.is_err() || *cancel.borrow_and_update() {
-                    return;
-                }
-                continue;
-            }
-        };
-        let mut batch = batch;
-        batch.epoch = peer_entry.epoch;
-        let tag = if incremental {
-            TAG_INDEX_UPDATE
-        } else {
-            TAG_INDEX
-        };
-        if let Err(e) =
-            send_records_then_batch(&writer, &mut cancel, &deps, &remote, folder, tag, batch).await
-        {
-            tracing::warn!("sending index for folder {folder} failed: {e}");
-            return;
-        }
-    }
-}
-
-async fn send_records_then_batch(
-    writer: &FrameWriter,
-    cancel: &mut watch::Receiver<bool>,
-    deps: &SenderDeps,
-    remote: &DeviceId,
-    folder: FolderId,
-    tag: u8,
-    batch: IndexBatch,
-) -> Result<(), String> {
-    let _records_first = deps.send_lock.lock().await;
-    let current_id = deps.store.records_id();
-    let above = match deps.store.records_sent(remote).await.unwrap_or(None) {
-        Some((records_id, rseq)) if records_id == current_id => rseq,
-        _ => 0,
-    };
-    let records = deps
-        .store
-        .records_for_send(above)
-        .await
-        .map_err(|e| format!("could not read replica records: {e}"))?;
-    for chunk in records.chunks(MAX_RECORDS_PER_FRAME) {
-        if *cancel.borrow_and_update() {
-            return Ok(());
-        }
-        let last_rseq = chunk.last().map(|(_, rseq)| *rseq).unwrap_or(0);
-        let frame = Replicas {
-            records_id: current_id,
-            records: chunk.iter().map(|(record, _)| *record).collect(),
-            last_rseq,
-        };
-        deps.store
-            .mark_records_sent(remote, current_id, last_rseq)
-            .await
-            .map_err(|e| format!("failed to record records_sent for {remote}: {e}"))?;
-        writer
-            .send(TAG_REPLICAS, &frame)
-            .await
-            .map_err(|e| format!("record frame: {e}"))?;
-    }
-    if *cancel.borrow_and_update() {
-        return Ok(());
-    }
-    deps.store
-        .mark_index_sent(folder, remote, batch.index_id, batch.last_seq)
-        .await
-        .map_err(|e| format!("failed to record index_sent for folder {folder}: {e}"))?;
-    writer
-        .send(tag, &batch)
-        .await
-        .map_err(|e| format!("batch frame: {e}"))
 }
 
 async fn send_records(
@@ -1001,7 +992,12 @@ async fn send_folder_frames(
     Ok(())
 }
 
-async fn ingest_records(deps: &SessionDeps, remote: &DeviceId, frame: &Replicas) {
+async fn ingest_records(
+    deps: &SessionDeps,
+    rt: &SessionRuntime,
+    remote: &DeviceId,
+    frame: &Replicas,
+) -> Option<Vec<DeviceId>> {
     let mut verified = Vec::with_capacity(frame.records.len());
     for record in &frame.records {
         match VerifiedRecord::verify(*record) {
@@ -1009,16 +1005,31 @@ async fn ingest_records(deps: &SessionDeps, remote: &DeviceId, frame: &Replicas)
             Err(e) => tracing::warn!("dropping replica record from {remote}: {e}"),
         }
     }
-    match deps
+    let ingested = match deps
         .store
         .ingest_records(remote, frame.records_id, frame.last_rseq, &verified)
         .await
     {
-        Ok(collisions) => {
-            for id in collisions {
-                tracing::warn!("replica record collision from {remote}: id {id:x}");
-            }
+        Ok(ingested) => ingested,
+        Err(e) => {
+            tracing::warn!("could not store replica records from {remote}: {e}");
+            return None;
         }
-        Err(e) => tracing::warn!("could not store replica records from {remote}: {e}"),
+    };
+    for id in &ingested.collisions {
+        tracing::warn!("replica record collision from {remote}: id {id:x}");
     }
+    if !ingested.replicas.is_empty()
+        && let Err(e) = deps
+            .store
+            .enforce_untrusted_caps(&deps.trust.accepted_keys(), crate::identity::now_unix_ms())
+            .await
+    {
+        tracing::warn!("untrusted record cap enforcement failed: {e}");
+    }
+    if !ingested.replicas.is_empty() {
+        rt.records_pending.extend(&ingested.replicas);
+        rt.records_pending.notify.notify_one();
+    }
+    (!ingested.keys.is_empty()).then_some(ingested.keys)
 }
