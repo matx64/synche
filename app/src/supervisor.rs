@@ -278,6 +278,11 @@ async fn spawn_folder_actor(
 ) -> Result<FolderHandle, String> {
     let home = deps.home().await;
     let root = home.join(name);
+    let shares = deps
+        .store
+        .shares_for(folder_id)
+        .await
+        .map_err(|e| e.to_string())?;
     let handle = crate::folder::spawn(SpawnArgs {
         spec: FolderSpec {
             folder_id,
@@ -298,11 +303,6 @@ async fn spawn_folder_actor(
         },
         mailbox: deps.mailbox,
     });
-    let shares = deps
-        .store
-        .shares_for(folder_id)
-        .await
-        .map_err(|e| e.to_string())?;
     for peer in shares {
         handle.ctx.set_shared(peer, true);
     }
@@ -502,6 +502,7 @@ fn session_deps(
         files: files.clone(),
         sessions: sessions.clone(),
         close_signal: close_signal.clone(),
+        admitted: None,
         config: SessionConfig {
             device_name: deps.device_name.clone(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -516,20 +517,16 @@ async fn run_session(
     link: Arc<dyn crate::net::link::Link>,
     remote: DeviceId,
     outbound: bool,
-    session: SessionDeps,
+    mut session: SessionDeps,
     dialer: DialerHandle,
-    sessions: Arc<SessionSet>,
     park: Option<(Option<SocketAddr>, DialerHandle)>,
 ) {
     if let Some((addr, dialer)) = park {
-        let park_sessions = sessions.clone();
+        let (admitted_tx, mut admitted_rx) = tokio::sync::mpsc::channel(1);
+        session.admitted = Some(admitted_tx);
         tokio::spawn(async move {
-            for _ in 0..40 {
-                if park_sessions.is_live(&remote) {
-                    dialer.inbound(remote, addr);
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(250)).await;
+            if admitted_rx.recv().await.is_some() {
+                dialer.inbound(remote, addr);
             }
         });
     }
@@ -834,28 +831,23 @@ fn revoked_task(deps: SupDeps, shutdown: CloseSignal) {
     });
 }
 
-fn holdoff_task(store: Arc<Store>, holdoff: Arc<AtomicBool>, shutdown: CloseSignal) {
-    let wait = store.authoring_hold_off();
-    if wait <= 0 {
-        return;
-    }
-    holdoff.store(true, Ordering::SeqCst);
-    tracing::warn!("the last shutdown was unclean; authoring is held off for another {wait}ms");
+fn health_task(store: Arc<Store>, holdoff: Arc<AtomicBool>, shutdown: CloseSignal) {
+    let holdoff_ms = store.authoring_hold_off().max(0) as u64;
+    let healthy_wait = if holdoff_ms > 0 {
+        holdoff.store(true, Ordering::SeqCst);
+        tracing::warn!(
+            "the last shutdown was unclean; authoring is held off for another {holdoff_ms}ms"
+        );
+        holdoff_ms + HEALTHY_RUN_MS
+    } else {
+        HEALTHY_RUN_MS
+    };
     tokio::spawn(async move {
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(wait as u64)) => {}
+            _ = tokio::time::sleep(Duration::from_millis(healthy_wait)) => {}
             _ = shutdown.wait() => return,
         }
         holdoff.store(false, Ordering::SeqCst);
-    });
-}
-
-fn healthy_task(store: Arc<Store>, shutdown: CloseSignal) {
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(HEALTHY_RUN_MS)) => {}
-            _ = shutdown.wait() => return,
-        }
         if let Err(e) = store.mark_healthy().await {
             tracing::warn!("could not mark the run healthy: {e}");
         }
@@ -934,7 +926,6 @@ fn spawn_session(
         outbound,
         session,
         handles.dialer.clone(),
-        handles.sessions.clone(),
         park,
     ));
 }
@@ -1117,8 +1108,7 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
         mailbox: 128,
         crashed: crashed.clone(),
     };
-    holdoff_task(store.clone(), deps.holdoff.clone(), close_signal.clone());
-    healthy_task(store.clone(), close_signal.clone());
+    health_task(store.clone(), deps.holdoff.clone(), close_signal.clone());
     wanted_task(deps.clone(), wanted_tx, close_signal.clone());
     revoked_task(deps.clone(), close_signal.clone());
     let (events_tx, _events_rx) = http::sse::channel();
@@ -1153,7 +1143,9 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
     let bound = listener.local_addr()?;
     let mut http_task = tokio::spawn(http::server::serve(listener, state));
     if !bound.ip().is_loopback() {
-        tracing::warn!("HTTP server bound to non-loopback {bound}: the API has no authentication");
+        tracing::warn!(
+            "HTTP server bound to non-loopback {bound}: reads are open to this network; the token still guards mutations"
+        );
     }
     let url_host = if bound.ip().is_unspecified() {
         "localhost".to_string()
@@ -1221,14 +1213,14 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
         }
     };
     close_signal.signal(Close::Shutdown);
-    endpoint.close().await;
-    dialer_task.abort();
     let _ = tokio::time::timeout(SHUTDOWN_SESSION_TIMEOUT, async {
         while !sessions.live_keys().is_empty() {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     })
     .await;
+    endpoint.close().await;
+    dialer_task.abort();
     fleet.shutdown(&registry).await;
     let _ = tokio::time::timeout(Duration::from_secs(5), async {
         while puller.pending() {

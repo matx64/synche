@@ -954,6 +954,7 @@ async fn test_wire_session() {
             sessions: node.sessions.clone(),
             close_signal: node.close_signal.clone(),
             config: node.config(),
+            admitted: None,
         };
         let _session = tokio::spawn(crate::net::session::run(
             Arc::new(sim.acceptor),

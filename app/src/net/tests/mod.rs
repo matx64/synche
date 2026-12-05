@@ -496,6 +496,7 @@ pub(crate) fn session_deps(
         sessions: node.sessions.clone(),
         close_signal: node.close_signal.clone(),
         config: node.config(),
+        admitted: None,
     }
 }
 
