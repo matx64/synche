@@ -1,5 +1,7 @@
 mod detect;
 mod probe;
+#[cfg(unix)]
+pub mod service;
 
 #[cfg(test)]
 mod tests;

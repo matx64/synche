@@ -1,6 +1,7 @@
-use super::codec::{self, CodecError, TAG_REQUEST, TAG_RESPONSE};
+use super::codec::{self, CodecError, TAG_GIT_OPEN, TAG_GIT_REPLY, TAG_REQUEST, TAG_RESPONSE};
+use super::git_port::GitPeer;
 use super::link::{BoxRecv, BoxSend, Link};
-use super::messages::{Close, Request, Response};
+use super::messages::{CAP_GIT, Close, GitOpen, GitReply, Request, Response};
 use super::session::{CloseSignal, FolderExchange, Violations};
 use crate::model::{DeviceId, FolderId};
 use crate::util::hash::ContentHash;
@@ -30,7 +31,9 @@ pub struct DepsForStreams {
     pub close_signal: CloseSignal,
     pub permits: Arc<Semaphore>,
     pub ping_permits: Arc<Semaphore>,
-    pub admitted: tokio::sync::watch::Receiver<bool>,
+    pub git_permits: Arc<Semaphore>,
+    pub git: Option<Arc<dyn GitPeer>>,
+    pub admitted: tokio::sync::watch::Receiver<Option<u64>>,
 }
 
 #[async_trait]
@@ -56,7 +59,8 @@ pub(super) async fn dispatch_stream(
     if rx.read_exact(&mut type_byte).await.is_err() {
         return;
     }
-    if type_byte[0] != STREAM_PING && !*deps.admitted.borrow_and_update() {
+    let capabilities = *deps.admitted.borrow_and_update();
+    if type_byte[0] != STREAM_PING && capabilities.is_none() {
         let mut tx = tx;
         tx.reset_stream();
         return;
@@ -77,14 +81,19 @@ pub(super) async fn dispatch_stream(
             }
             let _ = tx.write_all(&payload).await;
         }
-        STREAM_GIT => {
-            let mut tx = tx;
-            tx.reset_stream();
-            tracing::warn!("peer opened a git stream without the git capability");
-            if violations.record("git stream without the capability").await {
-                deps.close_signal.signal(Close::ProtocolError);
+        STREAM_GIT => match deps.git.clone() {
+            Some(git) if capabilities.is_some_and(|bits| bits & CAP_GIT != 0) => {
+                serve_git(&deps, &*git, peer, violations, tx, rx).await;
             }
-        }
+            _ => {
+                let mut tx = tx;
+                tx.reset_stream();
+                tracing::warn!("peer opened a git stream without the git capability");
+                if violations.record("git stream without the capability").await {
+                    deps.close_signal.signal(Close::ProtocolError);
+                }
+            }
+        },
         other => {
             let mut tx = tx;
             tx.reset_stream();
@@ -94,6 +103,68 @@ pub(super) async fn dispatch_stream(
             }
         }
     }
+}
+
+async fn serve_git(
+    deps: &DepsForStreams,
+    git: &dyn GitPeer,
+    peer: DeviceId,
+    violations: Violations,
+    mut tx: BoxSend,
+    mut rx: BoxRecv,
+) {
+    let Ok(_permit) = deps.git_permits.try_acquire() else {
+        let _ = reply_git(&mut tx, GitReply::Busy).await;
+        let _ = tx.shutdown().await;
+        return;
+    };
+    let frame = tokio::select! {
+        frame = timeout(PING_TIMEOUT, codec::read_frame(&mut rx)) => frame,
+        _ = deps.close_signal.wait() => return,
+    };
+    let Ok(Ok((TAG_GIT_OPEN, payload))) = frame else {
+        tracing::warn!("no GitOpen frame on a git stream");
+        tx.reset_stream();
+        return;
+    };
+    let request = match GitOpen::decode(&payload) {
+        Ok(request) => request,
+        Err(e) => {
+            tracing::warn!("malformed GitOpen on a git stream: {e}");
+            tx.reset_stream();
+            if violations.record("malformed GitOpen").await {
+                deps.close_signal.signal(Close::ProtocolError);
+            }
+            return;
+        }
+    };
+    if !deps.folders.shared(&peer, request.folder_id) {
+        let _ = reply_git(&mut tx, GitReply::Unshared).await;
+        let _ = tx.shutdown().await;
+        if violations
+            .record("git request for an unshared folder")
+            .await
+        {
+            deps.close_signal.signal(Close::ProtocolError);
+        }
+        return;
+    }
+    match git.serve(&request).await {
+        Ok(pipe) => {
+            if reply_git(&mut tx, GitReply::Accepted).await.is_ok() {
+                pipe.run(tx, rx, deps.close_signal.clone()).await;
+            }
+        }
+        Err(reply) => {
+            let _ = reply_git(&mut tx, reply).await;
+            let _ = tx.shutdown().await;
+        }
+    }
+}
+
+async fn reply_git(tx: &mut BoxSend, reply: GitReply) -> Result<(), CodecError> {
+    let payload = codec::encode(TAG_GIT_REPLY, &reply)?;
+    codec::write_frame(tx, TAG_GIT_REPLY, &payload).await
 }
 
 async fn serve_transfer(

@@ -4,8 +4,14 @@ use super::{
 };
 use crate::identity::fresh_instance;
 use crate::model::{DeviceId, FileInfo};
-use crate::net::codec::{TAG_CLOSE, TAG_FOLDERS, TAG_HELLO, TAG_INDEX};
-use crate::net::messages::{Close, IndexBatch};
+use crate::net::codec::{
+    CodecError, TAG_CLOSE, TAG_FOLDERS, TAG_GIT_OPEN, TAG_GIT_REPLY, TAG_HELLO, TAG_INDEX,
+    TAG_REPO_STATE, encode,
+};
+use crate::net::messages::{
+    Close, ControlMsg, GitOpen, GitReply, GitService, Head, IndexBatch, ObjectFormat, RepoState,
+    WorktreeInfo,
+};
 use crate::net::sim::{SimLink, pair};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
@@ -208,5 +214,137 @@ async fn test_wire_codec() {
         healthy_peer.send_unchecked_frame(TAG_CLOSE, &payload).await;
         let end = expect_end(healthy).await;
         assert_eq!(end.received, Some(Close::Normal));
+    }
+
+    git_messages();
+}
+
+fn git_messages() {
+    let long_path = "a/".repeat(2048) + "a";
+    let long_component = "a".repeat(256);
+    let state = RepoState {
+        folder_id: PEER_FOLDER,
+        repo: "nested/repo".to_string(),
+        object_format: ObjectFormat::Sha256,
+        head: Head::Branch("main".to_string(), "a1".repeat(32)),
+        worktrees: Vec::new(),
+        refs: [7; 32],
+    };
+    let worktree = |path: &str| WorktreeInfo {
+        path: path.to_string(),
+        head: Head::Unborn("main".to_string()),
+    };
+    let rows = [
+        ("a state decodes", state.clone(), None),
+        (
+            "the folder root decodes",
+            RepoState {
+                repo: String::new(),
+                head: Head::Detached("0f".repeat(32)),
+                ..state.clone()
+            },
+            None,
+        ),
+        (
+            "repo path above the cap",
+            RepoState {
+                repo: long_path.clone(),
+                ..state.clone()
+            },
+            Some("repo path"),
+        ),
+        (
+            "repo component above the cap",
+            RepoState {
+                repo: long_component.clone(),
+                ..state.clone()
+            },
+            Some("repo path"),
+        ),
+        (
+            "oid of the other object format",
+            RepoState {
+                object_format: ObjectFormat::Sha1,
+                ..state.clone()
+            },
+            Some("head oid"),
+        ),
+        (
+            "oid that is not lowercase hex",
+            RepoState {
+                head: Head::Detached("A1".repeat(32)),
+                ..state.clone()
+            },
+            Some("head oid"),
+        ),
+        (
+            "branch name above the cap",
+            RepoState {
+                head: Head::Unborn("b".repeat(4097)),
+                ..state.clone()
+            },
+            Some("head name"),
+        ),
+        (
+            "too many worktrees",
+            RepoState {
+                worktrees: vec![worktree("w"); 257],
+                ..state.clone()
+            },
+            Some("worktrees"),
+        ),
+        (
+            "worktree path above the cap",
+            RepoState {
+                worktrees: vec![worktree(&long_component)],
+                ..state.clone()
+            },
+            Some("repo path"),
+        ),
+    ];
+    for (row, sent, refused) in rows {
+        let payload = encode(TAG_REPO_STATE, &sent).expect(row);
+        match (ControlMsg::decode(TAG_REPO_STATE, &payload), refused) {
+            (Ok(ControlMsg::RepoState(got)), None) => assert_eq!(got, sent, "{row}"),
+            (Err(CodecError::FieldCap(field)), Some(want)) => assert_eq!(field, want, "{row}"),
+            (got, _) => panic!("{row}: {got:?}"),
+        }
+    }
+
+    let rows = [
+        ("an open decodes", "nested/repo", true),
+        ("open path above the cap", long_path.as_str(), false),
+        (
+            "open component above the cap",
+            long_component.as_str(),
+            false,
+        ),
+    ];
+    for (row, repo, accepted) in rows {
+        let sent = GitOpen {
+            folder_id: PEER_FOLDER,
+            repo: repo.to_string(),
+            service: GitService::UploadPack,
+        };
+        let payload = encode(TAG_GIT_OPEN, &sent).expect(row);
+        match GitOpen::decode(&payload) {
+            Ok(got) => assert!(accepted && got == sent, "{row}"),
+            Err(CodecError::FieldCap("repo path")) => assert!(!accepted, "{row}"),
+            Err(e) => panic!("{row}: {e}"),
+        }
+    }
+
+    let replies = [
+        GitReply::Accepted,
+        GitReply::NotARepo,
+        GitReply::Unshared,
+        GitReply::Busy,
+    ];
+    for (byte, reply) in (0u8..).zip(replies) {
+        assert_eq!(
+            encode(TAG_GIT_REPLY, &reply).expect("reply"),
+            [byte],
+            "{reply:?} keeps its wire value"
+        );
     }
 }

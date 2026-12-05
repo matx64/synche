@@ -5,6 +5,7 @@ use crate::folder::{
 use crate::git::GitCapability;
 use crate::identity::TrustStore;
 use crate::model::DeviceId;
+use crate::net::git_port::GitPeer;
 use crate::net::registry::SessionSet;
 use crate::store::Store;
 use crate::util::paths::RelativePath;
@@ -55,6 +56,7 @@ pub struct SupDeps {
     pub puller: Arc<PullWorker>,
     pub holdoff: Arc<AtomicBool>,
     pub git: GitCapability,
+    pub git_peer: Option<Arc<dyn GitPeer>>,
     pub clock: Arc<dyn WallClock>,
     pub start_watcher: bool,
     pub mailbox: usize,

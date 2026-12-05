@@ -1,19 +1,26 @@
 use super::{
     HELD_HASH, PEER_FOLDER, RawPeer, RunningSession, STREAM_SERVE_BYTES, StubFiles, StubFolders,
-    TestNode, UNKNOWN_HASH, UNSHARED_FOLDER, WAIT, batch_for, expect_end, file_info, hello_for,
-    next_tags, pair_on_node, peer_folder_entry, prepared_session, sender_session, serve_hash,
-    session_pair, spawn_acceptor, spawn_dialer, test_node,
+    StubGit, TestNode, UNKNOWN_HASH, UNSHARED_FOLDER, WAIT, batch_for, expect_end, file_info,
+    hello_for, next_tags, pair_on_node, peer_folder_entry, prepared_session, sender_session,
+    serve_hash, session_deps, session_pair, spawn_acceptor, spawn_dialer, test_node,
 };
 use crate::identity::{DeviceKey, fresh_instance, now_unix_ms};
 use crate::model::{DeviceId, FolderId, ReplicaRecord};
-use crate::net::codec::{TAG_CLOSE, TAG_FOLDERS, TAG_INDEX, TAG_INDEX_UPDATE, TAG_REPLICAS};
+use crate::net::codec::{
+    TAG_CLOSE, TAG_FOLDERS, TAG_INDEX, TAG_INDEX_UPDATE, TAG_REPLICAS, TAG_REPO_STATE,
+};
+use crate::net::git_port::GitPeer;
 use crate::net::link::Link;
-use crate::net::messages::{Close, FolderState, Folders, IndexBatch, Replicas};
+use crate::net::messages::{
+    CAP_GIT, Close, FolderState, Folders, Head, Hello, IndexBatch, ObjectFormat, Replicas,
+    RepoState,
+};
 use crate::net::session::{Applied, PullError, STREAM_FILE, STREAM_GIT, STREAM_PING, pull};
 use crate::net::sim::{Sabotage, SimLink, pair};
 use crate::store::VerifiedRecord;
 use ed25519_dalek::SigningKey;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -77,6 +84,100 @@ impl crate::net::session::FolderExchange for BurstFolders {
 }
 
 /// Table T1: session admission and enforcement, one row per peer behavior.
+enum GitProbe {
+    Stream,
+    State(FolderId),
+}
+
+async fn git_capability(remote: DeviceId) {
+    let rows = [
+        ("git stream, the peer lacks git", true, 0, GitProbe::Stream),
+        ("git stream, we lack git", false, CAP_GIT, GitProbe::Stream),
+        (
+            "repo state, the peer lacks git",
+            true,
+            0,
+            GitProbe::State(PEER_FOLDER),
+        ),
+        (
+            "repo state, we lack git",
+            false,
+            CAP_GIT,
+            GitProbe::State(PEER_FOLDER),
+        ),
+        (
+            "repo state for an unshared folder",
+            true,
+            CAP_GIT,
+            GitProbe::State(UNSHARED_FOLDER),
+        ),
+    ];
+    for (row, ours, theirs, probe) in rows {
+        let node = test_node().await;
+        node.trust.pair(remote, "raw-peer").await.expect("pair");
+        let folders = StubFolders::new();
+        folders.share_with(remote, PEER_FOLDER).await;
+        let git = Arc::new(StubGit::default());
+        let mut deps = session_deps(&node, folders, StubFiles::new());
+        deps.git = ours.then(|| git.clone() as Arc<dyn GitPeer>);
+        let sim = pair();
+        let session = RunningSession {
+            handle: tokio::spawn(crate::net::session::run(
+                Arc::new(sim.acceptor),
+                remote,
+                false,
+                deps,
+            )),
+        };
+        let mut peer = RawPeer::open(&sim.dialer).await;
+        let mut hello = hello_for("raw-peer", fresh_instance().expect("instance id"));
+        hello.capabilities = theirs;
+        peer.send_hello(&hello).await;
+        let (_, payload) = peer.recv_frame().await.expect("hello");
+        let answered: Hello = postcard::from_bytes(&payload).expect("hello");
+        assert_eq!(answered.capabilities == CAP_GIT, ours, "{row}: advertised");
+        peer.send_folders(&Folders {
+            folders: Vec::new(),
+            more: false,
+            partial: false,
+        })
+        .await;
+        let mut streams = Vec::new();
+        for _ in 0..3 {
+            match probe {
+                GitProbe::Stream => {
+                    let mut stream = loop {
+                        if node.sessions.is_live(&remote) {
+                            break sim.dialer.open_bi().await.expect("git stream");
+                        }
+                        tokio::task::yield_now().await;
+                    };
+                    stream.0.write_all(&[STREAM_GIT]).await.expect("type byte");
+                    streams.push(stream);
+                }
+                GitProbe::State(folder_id) => {
+                    let state = RepoState {
+                        folder_id,
+                        repo: String::new(),
+                        object_format: ObjectFormat::Sha1,
+                        head: Head::Unborn("main".to_string()),
+                        worktrees: Vec::new(),
+                        refs: [0; 32],
+                    };
+                    let payload = postcard::to_allocvec(&state).expect("state");
+                    peer.send_unchecked_frame(TAG_REPO_STATE, &payload).await;
+                }
+            }
+        }
+        assert_eq!(
+            expect_end(session).await.sent,
+            Some(Close::ProtocolError),
+            "{row}"
+        );
+        assert_eq!(git.received.load(Ordering::SeqCst), 0, "{row}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_wire_session() {
     let remote = DeviceId::from_bytes([0x55; 32]);
@@ -163,6 +264,7 @@ async fn test_wire_session() {
         );
         drop((peer, node));
     }
+    git_capability(remote).await;
     {
         let (node, mut peer, session, _link, folders, _files) = session_pair(remote).await;
         let unshared = batch_for(UNSHARED_FOLDER, vec![file_info("a.txt", &[(1, 1)])]);
@@ -1018,6 +1120,7 @@ async fn test_wire_session() {
             close_signal: node.close_signal.clone(),
             config: node.config(),
             admitted: None,
+            git: None,
         };
         let _session = tokio::spawn(crate::net::session::run(
             Arc::new(sim.acceptor),

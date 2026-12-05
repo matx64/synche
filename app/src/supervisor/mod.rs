@@ -26,6 +26,7 @@ use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 
 mod fleet;
+mod git;
 mod links;
 mod observer;
 mod tasks;
@@ -153,6 +154,7 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
         registry: registry.clone(),
     });
     let close_signal = CloseSignal::default();
+    let transport = git::GitTransport::start(&dirs, git, &registry, &store, &trust);
     let lan_name = config.lan_discovery.then_some(device_name.clone());
     let endpoint = Arc::new(
         NetEndpoint::bind_with(
@@ -218,6 +220,7 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
         puller: puller.clone(),
         holdoff: Arc::new(AtomicBool::new(store.authoring_hold_off() > 0)),
         git,
+        git_peer: transport.peer(),
         clock: clock.clone(),
         start_watcher: true,
         mailbox: 128,
@@ -335,6 +338,7 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
     .await;
     endpoint.close().await;
     dialer_task.abort();
+    transport.shutdown().await;
     fleet.shutdown(&registry).await;
     let _ = tokio::time::timeout(Duration::from_secs(5), async {
         while puller.pending() {

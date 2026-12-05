@@ -1,6 +1,9 @@
 use super::codec::{FRAME_HEADER_LEN, TAG_CLOSE, TAG_FOLDERS, TAG_HELLO};
+use super::git_port::{Attachment, GitPeer, GitPipe};
 use super::link::{BoxRecv, BoxSend, Link};
-use super::messages::{Close, FolderState, Folders, Hello, IndexBatch, PROTOCOL_VERSION};
+use super::messages::{
+    Close, FolderState, Folders, GitOpen, GitReply, Hello, IndexBatch, PROTOCOL_VERSION, RepoState,
+};
 use super::session::{
     Applied, CloseSignal, FileServer, FolderExchange, OUTBOUND_CHANNEL, STREAM_PING, SessionConfig,
     SessionDeps, SessionEnd, SessionSet,
@@ -495,6 +498,36 @@ pub(crate) fn peer_folder_entry(
     }
 }
 
+#[derive(Default)]
+pub(crate) struct StubGit {
+    pub received: std::sync::atomic::AtomicUsize,
+    changes: tokio::sync::watch::Sender<u64>,
+}
+
+#[async_trait::async_trait]
+impl GitPeer for StubGit {
+    async fn serve(&self, _: &GitOpen) -> Result<Box<dyn GitPipe>, GitReply> {
+        Err(GitReply::NotARepo)
+    }
+
+    async fn states(&self, _: &DeviceId) -> Vec<RepoState> {
+        Vec::new()
+    }
+
+    fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.changes.subscribe()
+    }
+
+    fn attach(&self, _: &DeviceId, _: &str, _: Arc<dyn Link>) -> Attachment {
+        Box::new(())
+    }
+
+    fn received(&self, _: &DeviceId, _: RepoState) {
+        self.received
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 pub(crate) struct RunningSession {
     pub handle: tokio::task::JoinHandle<SessionEnd>,
 }
@@ -520,6 +553,7 @@ pub(crate) fn session_deps(
         close_signal: node.close_signal.clone(),
         config: node.config(),
         admitted: None,
+        git: None,
     }
 }
 

@@ -1,0 +1,637 @@
+use super::command::{GitError, WorkTree};
+use super::fetch::{self, SyncError};
+use super::{GitDeps, GitService, helper, remotes};
+use crate::folder::pull_worker::PullWorker;
+use crate::folder::serve::{FolderFileServer, LocalFolderExchange, Offers};
+use crate::folder::{FolderHandle, FolderOptions, FolderRegistry, FolderSpec, SpawnArgs};
+use crate::git::GitCapability;
+use crate::identity::{DeviceKey, NoWhois, TrustStore, fresh_instance, now_unix_ms};
+use crate::model::{DeviceId, FolderId};
+use crate::net::codec::{self, TAG_GIT_OPEN, TAG_GIT_REPLY};
+use crate::net::messages::{
+    GitOpen, GitReply, GitService as Service, Head, ObjectFormat, RepoState,
+};
+use crate::net::registry::SessionSet;
+use crate::net::session::{SessionConfig, SessionDeps};
+use crate::net::session_types::CloseSignal;
+use crate::net::sim::pair;
+use crate::net::transfer::STREAM_GIT;
+use crate::store::{Store, StoreLimits};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
+
+const HELPER_ENV: &str = "SYNCHE_TEST_GIT_HELPER";
+const SHARED: FolderId = 0xA1;
+const PRIVATE: FolderId = 0xB2;
+const WAIT: Duration = Duration::from_secs(30);
+
+struct Device {
+    id: DeviceId,
+    root: PathBuf,
+    store: Arc<Store>,
+    trust: Arc<TrustStore>,
+    sessions: Arc<SessionSet>,
+    registry: Arc<FolderRegistry>,
+    puller: Arc<PullWorker>,
+    exchange: Arc<LocalFolderExchange>,
+    files: Arc<FolderFileServer>,
+    git: Arc<GitService>,
+    folders: Vec<FolderHandle>,
+}
+
+impl Device {
+    async fn start(base: &Path, helper: &Path) -> Device {
+        let data = base.join("data");
+        let config = base.join("config");
+        let root = base.join("folder");
+        for dir in [&data, &config, &root] {
+            std::fs::create_dir_all(dir).expect("device dirs");
+        }
+        std::fs::write(
+            config.join("config.toml"),
+            format!("home_path = \"{}\"\n", base.display()),
+        )
+        .expect("config");
+        let key = DeviceKey::load_or_create(&data).await.expect("key");
+        let store = Arc::new(
+            Store::open(
+                &data,
+                key.id(),
+                Arc::new(key.clone()),
+                now_unix_ms(),
+                StoreLimits::default(),
+            )
+            .await
+            .expect("store"),
+        );
+        let loaded = crate::config::load(&config).await.expect("config load");
+        let trust = TrustStore::new(
+            loaded.doc,
+            config,
+            key.id(),
+            store.clone(),
+            Arc::new(NoWhois),
+        );
+        let sessions = SessionSet::new(key.id());
+        let registry = FolderRegistry::new();
+        let puller = PullWorker::new(store.clone(), registry.clone(), sessions.clone());
+        let exchange = Arc::new(LocalFolderExchange {
+            registry: registry.clone(),
+            store: store.clone(),
+            trust: trust.clone(),
+            offers: Arc::new(Offers::default()),
+            clock: Arc::new(crate::folder::SystemClock),
+        });
+        let files = Arc::new(FolderFileServer {
+            store: store.clone(),
+            registry: registry.clone(),
+        });
+        let git = GitService::start(GitDeps {
+            registry: registry.clone(),
+            store: store.clone(),
+            trust: trust.clone(),
+            capability: ready(),
+            bin_dir: data.join("bin"),
+            socket: data.join("run/git.sock"),
+            helper: helper.to_path_buf(),
+        })
+        .expect("git service");
+        Device {
+            id: key.id(),
+            root,
+            store,
+            trust,
+            sessions,
+            registry,
+            puller,
+            exchange,
+            files,
+            git,
+            folders: Vec::new(),
+        }
+    }
+
+    fn add_folder(
+        &mut self,
+        folder_id: FolderId,
+        root: PathBuf,
+        ignore: &str,
+        peer: Option<DeviceId>,
+    ) {
+        let handle = crate::folder::spawn(SpawnArgs {
+            spec: FolderSpec {
+                folder_id,
+                name: format!("{folder_id:x}"),
+                ignore_patterns: vec![ignore.to_string()],
+            },
+            root,
+            store: self.store.clone(),
+            device: self.id,
+            trust: self.trust.clone(),
+            registry: self.registry.clone(),
+            options: FolderOptions {
+                puller: Some(self.puller.clone()),
+                git: ready(),
+                ..FolderOptions::default()
+            },
+            mailbox: 128,
+        });
+        if let Some(peer) = peer {
+            handle.ctx.set_shared(peer, true);
+        }
+        self.folders.push(handle);
+    }
+
+    fn session_deps(&self) -> SessionDeps {
+        SessionDeps {
+            trust: self.trust.clone(),
+            store: self.store.clone(),
+            folders: self.exchange.clone(),
+            files: self.files.clone(),
+            sessions: self.sessions.clone(),
+            close_signal: CloseSignal::default(),
+            config: SessionConfig::new(fresh_instance().expect("instance")),
+            admitted: None,
+            git: Some(self.git.clone()),
+        }
+    }
+
+    fn warning(&self) -> String {
+        self.folders[0].ctx.warning().unwrap_or_default()
+    }
+
+    fn repo_paths(&self) -> Vec<String> {
+        self.folders[0]
+            .ctx
+            .repos()
+            .into_iter()
+            .map(|repo| {
+                repo.path
+                    .map(|path| path.as_str().to_string())
+                    .unwrap_or_default()
+            })
+            .collect()
+    }
+
+    async fn ask(&self, peer: DeviceId, folder_id: FolderId, repo: &str) -> GitReply {
+        let request = GitOpen {
+            folder_id,
+            repo: repo.to_string(),
+            service: Service::UploadPack,
+        };
+        let payload = codec::encode(TAG_GIT_OPEN, &request).expect("encode");
+        loop {
+            let link = self.sessions.link(&peer).expect("live session");
+            let (mut tx, mut rx) = link.open_bi().await.expect("stream");
+            tx.write_all(&[STREAM_GIT]).await.expect("type");
+            codec::write_frame(&mut tx, TAG_GIT_OPEN, &payload)
+                .await
+                .expect("open");
+            let (tag, reply) = tokio::time::timeout(WAIT, codec::read_frame(&mut rx))
+                .await
+                .expect("reply in time")
+                .expect("reply");
+            assert_eq!(tag, TAG_GIT_REPLY);
+            match postcard::from_bytes(&reply).expect("decode") {
+                GitReply::Busy => tokio::time::sleep(Duration::from_millis(50)).await,
+                reply => return reply,
+            }
+        }
+    }
+}
+
+fn ready() -> GitCapability {
+    GitCapability::from_version_output("git version 2.48.0")
+}
+
+fn command(dir: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid");
+    command
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let output = command(dir, args).output().expect("git runs");
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn oid(dir: &Path, name: &str) -> Option<String> {
+    if !dir.join(".git").exists() {
+        return None;
+    }
+    let output = command(dir, &["rev-parse", "--quiet", "--verify", name])
+        .output()
+        .expect("git runs");
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn commit(repo: &Path, content: &str) -> String {
+    std::fs::create_dir_all(repo).expect("repo dir");
+    if !repo.join(".git").exists() {
+        git(repo, &["init", "--quiet", "--initial-branch=main"]);
+    }
+    std::fs::write(repo.join("notes.txt"), content).expect("file");
+    git(repo, &["add", "notes.txt"]);
+    git(repo, &["commit", "--quiet", "-m", content]);
+    git(repo, &["rev-parse", "HEAD"])
+}
+
+fn heads(repo: &Path) -> String {
+    git(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/heads",
+        ],
+    )
+}
+
+async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !done() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn act_as_helper(url: &str) -> ! {
+    let socket = PathBuf::from(std::env::var_os(helper::SOCKET_ENV).expect("socket"));
+    let input = std::fs::File::open("/dev/fd/3").expect("helper input");
+    let output = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/fd/4")
+        .expect("helper output");
+    let code = match helper::run(url, &socket, input, output) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("synche: {error}");
+            128
+        }
+    };
+    std::process::exit(code)
+}
+
+fn helper_script(dir: &Path) -> PathBuf {
+    let path = dir.join("helper.sh");
+    let binary = std::env::current_exe().expect("test binary");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\n{HELPER_ENV}=\"$2\" exec '{}' --exact git::service::tests::t12_git_transport --nocapture --quiet 3<&0 4>&1 1>&2 </dev/null\n",
+            binary.display()
+        ),
+    )
+    .expect("helper script");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("executable");
+    path
+}
+
+async fn held_index_lock(dir: &Path) {
+    let repo = dir.join("locked");
+    std::fs::create_dir_all(repo.join(".git")).expect("git dir");
+    let lock = repo.join(".git/index.lock");
+    std::fs::write(&lock, "").expect("lock");
+    let started = tokio::time::Instant::now();
+    let outcome = WorkTree(repo)
+        .write(|| tokio::process::Command::new("false"))
+        .await;
+    assert!(matches!(outcome, Err(GitError::Locked)), "held index.lock");
+    assert_eq!(
+        started.elapsed(),
+        Duration::from_millis(1750),
+        "retry schedule"
+    );
+    assert!(lock.exists(), "the lock is never removed");
+}
+
+async fn remote_names(dir: &Path) {
+    let long = "x".repeat(100);
+    let wide = "é".repeat(40);
+    let rows = [
+        (
+            "spaces",
+            "Bob's MacBook Pro",
+            "Bob's-MacBook-Pro".to_string(),
+        ),
+        ("slashes", "a/b", "a-b".to_string()),
+        ("dots at the ends", "..hidden..", "hidden".to_string()),
+        ("lock suffix", "box.lock.", "box".to_string()),
+        ("reflog syntax", "a@{1}", "a-1}".to_string()),
+        ("bare at sign", "@", "device".to_string()),
+        (
+            "globs and controls",
+            "a\tb*c?[d]^e~f:g\\h",
+            "a-b-c--d]-e-f-g-h".to_string(),
+        ),
+        ("leading dash", "-rf", "rf".to_string()),
+        ("empty", "", "device".to_string()),
+        ("long", long.as_str(), "x".repeat(64)),
+        ("long multibyte", wide.as_str(), "é".repeat(32)),
+    ];
+    for (row, device_name, want) in rows {
+        let name = remotes::sanitize(device_name);
+        assert_eq!(name, want, "{row}");
+        git(
+            dir,
+            &["check-ref-format", &format!("refs/remotes/{name}/main")],
+        );
+    }
+
+    let data = dir.join("names");
+    std::fs::create_dir_all(&data).expect("data");
+    let key = DeviceKey::generate().expect("key");
+    let open = async || {
+        Store::open(
+            &data,
+            key.id(),
+            Arc::new(key.clone()),
+            now_unix_ms(),
+            StoreLimits::default(),
+        )
+        .await
+        .expect("store")
+    };
+    let store = open().await;
+    let device = |byte: u8| DeviceId::from_bytes([byte; 32]);
+    let rows = [
+        ("first of a name", 1, "laptop", "laptop"),
+        ("collision ignores case", 2, "Laptop", "Laptop-2"),
+        ("second collision", 3, "laptop", "laptop-3"),
+        ("origin is reserved", 4, "origin", "origin-2"),
+        ("a renamed device keeps its name", 1, "desktop", "laptop"),
+    ];
+    for (row, byte, device_name, want) in rows {
+        let name = remotes::remote_name(&store, &device(byte), device_name)
+            .await
+            .expect("name");
+        assert_eq!(name, want, "{row}");
+    }
+    store.shutdown_clean().await.expect("shutdown");
+    store.close().await;
+    let store = open().await;
+    let name = remotes::remote_name(&store, &device(2), "other")
+        .await
+        .expect("name");
+    assert_eq!(name, "Laptop-2", "the name survives a restart");
+    store.close().await;
+}
+
+async fn refused_bootstraps(a: DeviceId, b: &Device) {
+    let outside = b.root.with_file_name("outside");
+    std::fs::create_dir_all(&outside).expect("outside");
+    std::os::unix::fs::symlink(&outside, b.root.join("link")).expect("symlink");
+    std::fs::create_dir_all(b.root.join("tree")).expect("worktree");
+    std::fs::write(
+        b.root.join("tree/.git"),
+        "gitdir: /elsewhere/.git/worktrees/tree\n",
+    )
+    .expect("pointer");
+    for dir in ["bare/objects", "bare/refs"] {
+        std::fs::create_dir_all(b.root.join(dir)).expect("bare");
+    }
+    std::fs::write(b.root.join("bare/HEAD"), "ref: refs/heads/main\n").expect("bare head");
+    let rows = [
+        (
+            "parent traversal",
+            "../escape",
+            b.root.with_file_name("escape"),
+        ),
+        ("absolute path", "/escape", PathBuf::from("/escape")),
+        ("inside .git", ".git/inner", b.root.join(".git/inner")),
+        (
+            "inside .synche",
+            ".synche/inner",
+            b.root.join(".synche/inner"),
+        ),
+        ("through a symlink", "link/inner", outside.join("inner")),
+        ("ignored", "skipped", b.root.join("skipped")),
+        (
+            "under a worktree boundary",
+            "tree/inner",
+            b.root.join("tree/inner"),
+        ),
+        ("bare repository", "bare", b.root.join("bare")),
+    ];
+    let ctx = b.folders[0].ctx.clone();
+    for (row, repo, directory) in rows {
+        let state = RepoState {
+            folder_id: SHARED,
+            repo: repo.to_string(),
+            object_format: ObjectFormat::Sha1,
+            head: Head::Unborn("main".to_string()),
+            worktrees: Vec::new(),
+            refs: [0; 32],
+        };
+        let outcome = fetch::prepare(&ctx, &b.registry, &state, ready()).await;
+        assert!(
+            matches!(outcome, Err(SyncError::Skipped(_))),
+            "{row} from {a}"
+        );
+        assert!(!directory.join(".git").exists(), "{row} initialised");
+    }
+}
+
+async fn transport(dir: &Path) {
+    let script = helper_script(dir);
+    let mut a = Device::start(&dir.join("a"), &script).await;
+    let mut b = Device::start(&dir.join("b"), &script).await;
+    a.trust.pair(b.id, "beta").await.expect("pair");
+    b.trust.pair(a.id, "alpha box").await.expect("pair");
+
+    let first = commit(&a.root, "one");
+    git(&a.root, &["branch", "side"]);
+    git(
+        &a.root,
+        &["worktree", "add", "--quiet", "-b", "linked", "wt"],
+    );
+    commit(&a.root.join("hidden"), "hidden");
+    let outside = a.root.with_file_name("outside");
+    commit(&outside, "outside");
+    let private = a.root.with_file_name("private");
+    commit(&private, "private");
+    std::fs::create_dir_all(a.root.join("later")).expect("later");
+    std::fs::write(a.root.join("later/plain.txt"), "plain").expect("file");
+    let (a_id, b_id) = (a.id, b.id);
+    a.add_folder(SHARED, a.root.clone(), "hidden/", Some(b_id));
+    a.add_folder(PRIVATE, private, "", None);
+    b.add_folder(SHARED, b.root.clone(), "skipped/", Some(a_id));
+    let link = pair();
+    let _dialer = tokio::spawn(crate::net::session::run(
+        Arc::new(link.dialer),
+        b.id,
+        true,
+        a.session_deps(),
+    ));
+    let _acceptor = tokio::spawn(crate::net::session::run(
+        Arc::new(link.acceptor),
+        a.id,
+        false,
+        b.session_deps(),
+    ));
+
+    let repo = b.root.clone();
+    let tracked = |branch: &str| oid(&repo, &format!("refs/remotes/alpha-box/{branch}"));
+    eventually("the repository is created and fetched", || {
+        tracked("main").as_ref() == Some(&first) && tracked("side").as_ref() == Some(&first)
+    })
+    .await;
+    assert_eq!(heads(&repo), "", "a fetch creates no local branch");
+    assert_eq!(oid(&repo, "HEAD"), None, "a fetch does not move HEAD");
+    assert_eq!(git(&repo, &["remote"]), "", "no remote is configured");
+    let exclude = std::fs::read_to_string(repo.join(".git/info/exclude")).expect("exclude");
+    assert!(exclude.lines().any(|line| line == "/.synche/"));
+
+    git(&repo, &["update-ref", "refs/heads/main", &first]);
+    git(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
+    let second = commit(&a.root, "two");
+    eventually("a new commit arrives", || {
+        tracked("main").as_ref() == Some(&second)
+    })
+    .await;
+    assert_eq!(heads(&repo), format!("refs/heads/main {first}"));
+    assert_eq!(git(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+    assert_eq!(
+        oid(&a.root, "refs/heads/main"),
+        Some(second.clone()),
+        "nothing is pushed"
+    );
+
+    git(&a.root, &["update-ref", "refs/heads/side", &second]);
+    eventually("a branch that is not checked out arrives", || {
+        tracked("side").as_ref() == Some(&second)
+    })
+    .await;
+    git(&a.root, &["branch", "--quiet", "-D", "side"]);
+    eventually("a deleted branch is pruned", || tracked("side").is_none()).await;
+
+    let lock = repo.join(".git/index.lock");
+    std::fs::write(&lock, "").expect("lock");
+    let third = commit(&a.root, "three");
+    eventually("the lock is surfaced", || {
+        b.warning() == "waiting for git lock in ."
+    })
+    .await;
+    assert!(lock.exists(), "the lock is never removed");
+    assert_eq!(tracked("main"), Some(second));
+    std::fs::remove_file(&lock).expect("unlock");
+    eventually("the fetch follows the unlock", || {
+        tracked("main").as_ref() == Some(&third) && b.warning().is_empty()
+    })
+    .await;
+
+    git(&repo, &["remote", "add", "alpha-box", "/nowhere"]);
+    git(
+        &repo,
+        &["update-ref", "refs/remotes/alpha-box/mine", &first],
+    );
+    let fourth = commit(&a.root, "four");
+    eventually("a configured remote is left alone", || {
+        b.warning().contains("already configured")
+    })
+    .await;
+    assert_eq!(tracked("mine"), Some(first));
+    assert_eq!(tracked("main"), Some(third));
+    git(&repo, &["remote", "remove", "alpha-box"]);
+    eventually("the fetch resumes", || {
+        tracked("main").as_ref() == Some(&fourth)
+    })
+    .await;
+
+    eventually("the plain directory arrives", || {
+        b.root.join("later/plain.txt").exists()
+    })
+    .await;
+    let later = commit(&a.root.join("later"), "later");
+    eventually("a .git created in a synced directory is noticed", || {
+        oid(&b.root.join("later"), "refs/remotes/alpha-box/main").as_ref() == Some(&later)
+    })
+    .await;
+
+    let absolute = outside.to_str().expect("utf-8").to_string();
+    let rows = [
+        ("scanned repository", SHARED, "", GitReply::Accepted),
+        ("nested repository", SHARED, "later", GitReply::Accepted),
+        ("unshared folder", PRIVATE, "", GitReply::Unshared),
+        ("unknown path", SHARED, "nothing", GitReply::NotARepo),
+        (
+            "repository the scan never recorded",
+            SHARED,
+            "hidden",
+            GitReply::NotARepo,
+        ),
+        ("parent traversal", SHARED, "../outside", GitReply::NotARepo),
+        (
+            "absolute path",
+            SHARED,
+            absolute.as_str(),
+            GitReply::NotARepo,
+        ),
+        ("git directory", SHARED, ".git", GitReply::NotARepo),
+        ("linked worktree", SHARED, "wt", GitReply::NotARepo),
+    ];
+    for (row, folder_id, path, want) in rows {
+        assert_eq!(b.ask(a.id, folder_id, path).await, want, "{row}");
+    }
+    std::fs::remove_dir_all(a.root.join("later/.git")).expect("remove .git");
+    eventually("a removed .git is noticed", || {
+        !a.repo_paths().contains(&"later".to_string())
+    })
+    .await;
+    assert_eq!(b.ask(a.id, SHARED, "later").await, GitReply::NotARepo);
+
+    refused_bootstraps(a.id, &b).await;
+
+    for device in [a, b] {
+        device.git.shutdown().await;
+        for folder in device.folders {
+            folder.shutdown().await;
+        }
+        device.store.close().await;
+    }
+}
+
+#[test]
+fn t12_git_transport() {
+    if let Ok(url) = std::env::var(HELPER_ENV) {
+        act_as_helper(&url);
+    }
+    let dir = TempDir::new().expect("temp dir");
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .expect("paused runtime")
+        .block_on(held_index_lock(dir.path()));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    runtime.block_on(async {
+        remote_names(dir.path()).await;
+        transport(dir.path()).await;
+    });
+}
