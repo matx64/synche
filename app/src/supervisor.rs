@@ -833,21 +833,25 @@ fn revoked_task(deps: SupDeps, shutdown: CloseSignal) {
 
 fn health_task(store: Arc<Store>, holdoff: Arc<AtomicBool>, shutdown: CloseSignal) {
     let holdoff_ms = store.authoring_hold_off().max(0) as u64;
-    let healthy_wait = if holdoff_ms > 0 {
-        holdoff.store(true, Ordering::SeqCst);
-        tracing::warn!(
-            "the last shutdown was unclean; authoring is held off for another {holdoff_ms}ms"
-        );
-        holdoff_ms + HEALTHY_RUN_MS
-    } else {
-        HEALTHY_RUN_MS
-    };
     tokio::spawn(async move {
+        let holdoff_wait = if holdoff_ms > 0 {
+            holdoff.store(true, Ordering::SeqCst);
+            tracing::warn!(
+                "the last shutdown was unclean; authoring is held off for another {holdoff_ms}ms"
+            );
+            Duration::from_millis(holdoff_ms)
+        } else {
+            Duration::ZERO
+        };
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(healthy_wait)) => {}
+            _ = tokio::time::sleep(holdoff_wait) => {}
             _ = shutdown.wait() => return,
         }
         holdoff.store(false, Ordering::SeqCst);
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(HEALTHY_RUN_MS)) => {}
+            _ = shutdown.wait() => return,
+        }
         if let Err(e) = store.mark_healthy().await {
             tracing::warn!("could not mark the run healthy: {e}");
         }

@@ -646,6 +646,7 @@ async fn exchange(
         exchange: state,
         ever_shared: HashSet::new(),
     };
+    let folder_changes = deps.folders.changes();
     if let Some(close) = apply_folder_entries(deps, &mut peer, incoming, rt, &claim).await {
         return SessionEnd {
             sent: close_after_cancel(&writer, &peer, rt, close).await,
@@ -653,7 +654,19 @@ async fn exchange(
         };
     }
     let publisher = tokio::spawn(peer.exchange.clone().run());
-    let end = steady_loop(writer, control.take_rx(), deps, rt, claim, peer, resyncs).await;
+    let end = steady_loop(
+        writer,
+        control.take_rx(),
+        deps,
+        rt,
+        claim,
+        peer,
+        SteadyWatches {
+            resyncs,
+            folder_changes,
+        },
+    )
+    .await;
     publisher.abort();
     end
 }
@@ -663,6 +676,11 @@ struct PeerSide {
     ever_shared: HashSet<FolderId>,
 }
 
+struct SteadyWatches {
+    resyncs: Option<broadcast::Receiver<DeviceId>>,
+    folder_changes: Option<watch::Receiver<u64>>,
+}
+
 async fn steady_loop(
     writer: FrameWriter,
     rx: Option<BoxRecv>,
@@ -670,7 +688,7 @@ async fn steady_loop(
     rt: &SessionRuntime,
     claim: ClaimHandle,
     mut peer: PeerSide,
-    mut resyncs: Option<broadcast::Receiver<DeviceId>>,
+    mut watches: SteadyWatches,
 ) -> SessionEnd {
     let mut end = SessionEnd::default();
     let remote = rt.remote;
@@ -679,7 +697,6 @@ async fn steady_loop(
         peer.exchange.cancel_senders();
         return end;
     };
-    let mut folder_changes = deps.folders.changes();
     let (frame_tx, mut frame_rx) = mpsc::channel::<Result<ControlMsg, CodecError>>(1);
     let reader = tokio::spawn(async move {
         let mut rx = rx;
@@ -789,15 +806,15 @@ async fn steady_loop(
                     }
                 }
             }
-            resync = next_resync(resyncs.as_mut(), &remote) => {
+            resync = next_resync(watches.resyncs.as_mut(), &remote) => {
                 if resync {
                     end.sent = close_after_cancel(&writer, &peer, rt, Close::Resync).await;
                     break;
                 }
-                resyncs = None;
+                watches.resyncs = None;
             }
             change = async {
-                match folder_changes.as_mut() {
+                match watches.folder_changes.as_mut() {
                     Some(changes) => changes.changed().await,
                     None => std::future::pending().await,
                 }
