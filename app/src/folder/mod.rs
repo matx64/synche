@@ -11,6 +11,7 @@ pub mod resets;
 pub mod scan;
 pub mod serve;
 pub mod sys;
+pub mod walk;
 pub mod watch;
 
 pub use serve::{FolderFileServer, LocalFolderExchange, Offer, Offers};

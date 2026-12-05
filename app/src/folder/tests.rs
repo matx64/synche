@@ -4,8 +4,8 @@ use super::commit::{self, Displaced};
 use super::ignore::{ChainCache, IgnoreRules};
 use super::marker::{self, OfferCheck, StartDecision};
 use super::needs::{self, TrackedNeed};
-use super::scan::{Scope, WalkInput, run_walk};
 use super::serve;
+use super::walk::{Scope, WalkInput, run_walk};
 use super::{
     ApiCommand, FolderCtx, FolderMsg, FolderOptions, FolderRegistry, FolderSpec, ResolveAction,
     SpawnArgs,
