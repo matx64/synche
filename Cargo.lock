@@ -3797,7 +3797,6 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "unicode-normalization",
- "walkdir",
 ]
 
 [[package]]
