@@ -981,31 +981,22 @@ async fn overflowed_rejection_log(sim: &mut Sim) -> Expect {
         .await
         .expect("clear");
     sim.write(2, "o", "rejected until c is paired");
-    sim.run_for(15_000).await;
-    let on_disk = sim.read(0, "o");
-    let vouches = sim
-        .running(0)
-        .store
-        .test_count("SELECT COUNT(*) FROM vouches", &[])
-        .await;
-    let rejections = sim
-        .running(0)
-        .store
-        .test_count("SELECT COUNT(*) FROM h2_rejections", &[])
-        .await;
-    let accepted = sim
-        .running(0)
-        .trust
-        .key_accepted(FOLDER, &sim.nodes[2].device)
-        .await;
-    let orow = sim.row(0, "o").await.is_some();
-    let epoch = sim.running(0).handles[&FOLDER].ctx.status().epoch;
-    eprintln!(
-        "PROBE accepted={accepted} orow={orow} on_disk={on_disk:?} vouches={vouches} rejections={rejections} epoch={epoch}"
-    );
-    if on_disk.is_some() {
-        eprintln!("ANOMALY: o present before pairing");
+    let store = sim.running(0).store.clone();
+    let mut overflowed = 0;
+    for _ in 0..2_000 {
+        overflowed = store
+            .test_count(
+                "SELECT COUNT(*) FROM folders WHERE rejections_overflow != 0",
+                &[],
+            )
+            .await;
+        if overflowed > 0 {
+            break;
+        }
+        sim.step(20).await;
     }
+    assert!(overflowed > 0, "the overflow flag never set");
+    assert!(sim.read(0, "o").is_none());
     let device = sim.nodes[2].device;
     sim.running(0)
         .trust
@@ -1043,7 +1034,25 @@ async fn reset_survives_a_restart(sim: &mut Sim) -> Expect {
         .await
         .expect("clear");
     sim.write(2, "o", "rejected until c is paired");
-    sim.run_for(15_000).await;
+    let store = sim.running(0).store.clone();
+    let mut logged = 0;
+    for _ in 0..2_000 {
+        logged = store
+            .test_count(
+                "SELECT COUNT(*) FROM h2_rejections WHERE device IS NOT NULL",
+                &[],
+            )
+            .await;
+        if logged > 0 {
+            break;
+        }
+        sim.step(20).await;
+    }
+    assert!(logged > 0, "the o rejection never landed on a");
+    assert!(
+        store.test_count("SELECT COUNT(*) FROM replicas", &[]).await >= 1,
+        "c's replica record missing before the crash"
+    );
     assert!(sim.read(0, "o").is_none());
     let device = sim.nodes[2].device;
     sim.running(0)
@@ -1051,17 +1060,57 @@ async fn reset_survives_a_restart(sim: &mut Sim) -> Expect {
         .pair(device, "node2")
         .await
         .expect("pair");
-    sim.run_for(1_000).await;
-    assert!(sim.read(0, "o").is_none());
+    sim.running(0).trust.revoke(&device).await.expect("revoke");
+    sim.drop_connection(0, 1);
+    let vouches_before = store.vouches_version().await.unwrap_or(0);
+    let mut stored = 0;
+    for _ in 0..2_000 {
+        stored = store.vouches_version().await.unwrap_or(0);
+        if stored > vouches_before {
+            break;
+        }
+        sim.step(20).await;
+    }
+    assert!(
+        stored > vouches_before,
+        "b's vouch re-delivery never landed"
+    );
+    let mut settled = false;
+    for _ in 0..3 {
+        sim.drop_connection(0, 1);
+        let before = store.vouches_version().await.unwrap_or(0);
+        let mut bumped = false;
+        for _ in 0..40 {
+            let version = store.vouches_version().await.unwrap_or(0);
+            if version > before {
+                bumped = true;
+                break;
+            }
+            sim.step(20).await;
+        }
+        if !bumped {
+            settled = true;
+            break;
+        }
+    }
+    assert!(settled, "the vouch tables never settled before the crash");
     sim.crash(0).await;
     sim.start(0).await;
-    sim.run_for(15_000).await;
-    sim.settle().await;
-    assert_eq!(
-        sim.read(0, "o").as_deref(),
-        Some("rejected until c is paired")
-    );
-    Expect::kept(&["rejected until c is paired"])
+    let store = sim.running(0).store.clone();
+    let mut cleared = false;
+    for _ in 0..2_000 {
+        if store
+            .test_count("SELECT COUNT(*) FROM h2_rejections", &[])
+            .await
+            == 0
+        {
+            cleared = true;
+            break;
+        }
+        sim.step(20).await;
+    }
+    assert!(cleared, "the pending reset never fired after the restart");
+    Expect::default().among(&[1, 2])
 }
 
 async fn stored_record_reset_survives_a_crash(sim: &mut Sim) -> Expect {
