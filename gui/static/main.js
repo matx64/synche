@@ -2,6 +2,8 @@ import {
   addDirToList,
   removeDirFromList,
   refreshConflicts,
+  refreshDevices,
+  refreshFolders,
   syncEmptyStates,
 } from './components.js';
 import { clearInlineError, requestApi } from './api_feedback.js';
@@ -18,6 +20,7 @@ const el_remove_dir_error = document.getElementById("remove-dir-error");
 const el_home_path_error = document.getElementById("home-path-error");
 
 syncEmptyStates();
+refreshDevices();
 
 el_dir_form.addEventListener("submit", async (e) => {
   e.preventDefault();
@@ -27,21 +30,24 @@ el_dir_form.addEventListener("submit", async (e) => {
   const submitBtn = el_dir_form.querySelector('button[type="submit"]');
   submitBtn.disabled = true;
 
-  const result = await requestApi(`/api/add-sync-dir?name=${encodeURIComponent(dir_name)}`, {
+  const result = await requestApi(`/api/folders`, {
     method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name: dir_name }),
   }, {
     expectedStatus: 201,
     inlineError: el_add_dir_error,
     statusMessages: {
-      409: "A directory with that name is already synced.",
-      500: "Could not add the sync directory.",
+      400: "Choose a single folder name that does not start with a dot.",
+      500: "Could not create the folder.",
     },
   });
 
   submitBtn.disabled = false;
 
   if (result.ok) {
-    addDirToList(dir_name, el_dir_list);
+    const created = await result.response.json();
+    addDirToList({ id: created.id, name: dir_name }, el_dir_list);
     el_dir_form.closest("dialog").close();
     el_dir_form.reset();
   }
@@ -50,16 +56,17 @@ el_dir_form.addEventListener("submit", async (e) => {
 el_dir_list.addEventListener("click", async (e) => {
   const removeBtn = e.target.closest(".remove-dir-btn");
   if (removeBtn) {
-    const dir_id = removeBtn.closest("details")?.id ?? null;
-    const prefix = "dir-";
+    const dir_el = removeBtn.closest("details");
+    const dir_id = dir_el?.id?.replace(/^dir-/, "") ?? null;
+    const dir_name = dir_el?.dataset?.name ?? dir_id;
 
-    if (dir_id && dir_id.startsWith(prefix)) {
-      await delete_dir(dir_id.slice(prefix.length));
+    if (dir_id) {
+      await delete_dir(dir_id, dir_name);
     }
   }
 });
 
-async function delete_dir(dir_name) {
+async function delete_dir(dir_id, dir_name) {
   el_remove_dir_name.textContent = dir_name;
   clearInlineError(el_remove_dir_error);
   el_remove_dialog.showModal();
@@ -67,22 +74,23 @@ async function delete_dir(dir_name) {
   el_confirm_remove_btn.onclick = async () => {
     el_confirm_remove_btn.disabled = true;
     const result = await requestApi(
-      `/api/remove-sync-dir?name=${encodeURIComponent(dir_name)}`,
+      `/api/folders/${encodeURIComponent(dir_id)}`,
       {
-        method: "POST",
+        method: "DELETE",
       },
       {
-        expectedStatus: 200,
+        expectedStatus: 204,
         inlineError: el_remove_dir_error,
         statusMessages: {
-          500: "Could not stop syncing this directory.",
+          404: "This folder is already gone.",
+          500: "Could not stop syncing this folder.",
         },
       },
     );
     el_confirm_remove_btn.disabled = false;
 
     if (result.ok) {
-      removeDirFromList(dir_name);
+      removeDirFromList(dir_id);
       el_remove_dialog.close();
     }
   };
@@ -97,9 +105,11 @@ el_home_path_form.addEventListener("submit", async (e) => {
   submitBtn.disabled = true;
 
   const result = await requestApi(
-    `/api/set-home-path?path=${encodeURIComponent(home_path)}`,
+    `/api/settings`,
     {
-      method: "POST",
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ home_path }),
     },
     {
       expectedStatus: 200,
@@ -115,6 +125,7 @@ el_home_path_form.addEventListener("submit", async (e) => {
 
   if (result.ok) {
     el_home_path_form.closest("dialog").close();
+    await refreshFolders();
   }
 });
 
@@ -124,17 +135,22 @@ el_conflict_list?.addEventListener("click", async (e) => {
   const btn = mineBtn || theirsBtn;
   if (!btn) return;
 
-  const path = btn.dataset.conflict;
-  if (!path) return;
+  const copy_path = btn.dataset.conflict;
+  const folder_id = btn.dataset.folder;
+  if (!copy_path || !folder_id) return;
 
   const action = mineBtn ? "keep-mine" : "keep-theirs";
   btn.disabled = true;
 
   const result = await requestApi(
-    `/api/resolve-conflict?path=${encodeURIComponent(path)}&action=${action}`,
-    { method: "POST" },
+    `/api/conflicts/resolve`,
     {
-      expectedStatus: 200,
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ folder_id, copy_path, action }),
+    },
+    {
+      expectedStatus: 204,
       statusMessages: {
         400: "This conflict cannot be resolved.",
         404: "This conflict has already been resolved.",
@@ -150,5 +166,5 @@ el_conflict_list?.addEventListener("click", async (e) => {
   btn.disabled = false;
 });
 
-// Populate the Conflicts section on first paint; SSE keeps it live after.
+refreshFolders();
 refreshConflicts();

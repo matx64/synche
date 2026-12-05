@@ -14,9 +14,10 @@ function escapeHtml(s) {
   );
 }
 
-export function dirListItem(name) {
-  const safe = escapeHtml(name);
-  return `<details class="list-item dir-item" id="dir-${safe}">
+export function dirListItem({ id, name }) {
+  const safeId = escapeHtml(id);
+  const safeName = escapeHtml(name);
+  return `<details class="list-item dir-item" id="dir-${safeId}" data-name="${safeName}">
             <summary>
               <strong>
                 <span class="item-icon item-icon-folder">
@@ -27,7 +28,7 @@ export function dirListItem(name) {
                     <path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>
                   </svg>
                 </span>
-                <span>${safe}</span>
+                <span>${safeName}</span>
               </strong>
             </summary>
 
@@ -67,16 +68,29 @@ function compactId(value) {
   return `${value.slice(0, 8)}...${value.slice(-4)}`;
 }
 
-export function peerListItem({ id, addr, hostname, last_seen, sync_dirs }) {
-  const tsLabel = last_seen
-    ? new Date(last_seen * 1000).toLocaleString()
-    : "unknown";
-  const dirsList =
-    sync_dirs && sync_dirs.length
-      ? `<ul>${sync_dirs.map((d) => `<li>${escapeHtml(d)}</li>`).join("")}</ul>`
-      : "None";
+function deviceStatus(connected) {
+  return connected
+    ? `<span class="status-pill status-pill-online">
+                  <svg class="lucide lucide-cloud-check-icon lucide-cloud-check connected" fill="none" height="15"
+                       stroke="currentColor" stroke-linecap="round"
+                       stroke-linejoin="round" stroke-width="2" viewBox="0 0 24 24" width="15"
+                       xmlns="http://www.w3.org/2000/svg">
+                    <path d="m17 15-5.5 5.5L9 18"/>
+                    <path d="M5 17.743A7 7 0 1 1 15.71 10h1.79a4.5 4.5 0 0 1 1.5 8.742"/>
+                  </svg>
+                  Connected
+                </span>`
+    : `<span class="status-pill status-pill-offline">
+                  <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-cloud-alert-icon lucide-cloud-alert disconnected"><path d="M12 12v4"/><path d="M12 20h.01"/><path d="M17 18h.5a1 1 0 0 0 0-9h-1.79A7 7 0 1 0 7 17.708"/></svg>
+                  Disconnected
+                </span>`;
+}
 
-  return `<details class="list-item peer-item" id="peer-${id}">
+export function peerListItem({ id, name, short, connected, error }) {
+  const status = error
+    ? `<span class="status-pill status-pill-offline">${escapeHtml(error)}</span>`
+    : deviceStatus(connected);
+  return `<details class="list-item peer-item" id="peer-${escapeHtml(id)}">
             <summary>
               <strong>
                 <span class="item-icon item-icon-device">
@@ -87,34 +101,13 @@ export function peerListItem({ id, addr, hostname, last_seen, sync_dirs }) {
                     <line x1="2" x2="22" y1="20" y2="20"/>
                   </svg>
                 </span>
-                <span>${escapeHtml(hostname)}</span>
-              </strong><small class="peer-status">
-                <span class="status-pill status-pill-online">
-                  <svg class="lucide lucide-cloud-check-icon lucide-cloud-check connected" fill="none" height="15"
-                       stroke="currentColor" stroke-linecap="round"
-                       stroke-linejoin="round" stroke-width="2" viewBox="0 0 24 24" width="15"
-                       xmlns="http://www.w3.org/2000/svg">
-                    <path d="m17 15-5.5 5.5L9 18"/>
-                    <path d="M5 17.743A7 7 0 1 1 15.71 10h1.79a4.5 4.5 0 0 1 1.5 8.742"/>
-                  </svg>
-                  Connected
-                </span>
-              </small>
+                <span>${escapeHtml(name)}</span>
+              </strong><small class="peer-status">${status}</small>
             </summary>
             <dl class="details-list">
-              <div><dt>IP</dt><dd>${escapeHtml(addr)}</dd></div>
-              <div><dt>ID</dt><dd class="identifier-value"><span class="id-chip" title="${escapeHtml(id)}"><span aria-hidden="true">${escapeHtml(compactId(id))}</span><span class="sr-only">${escapeHtml(id)}</span></span></dd></div>
-              <div><dt>Last Seen</dt><dd>${escapeHtml(tsLabel)}</dd></div>
-              <div><dt>Sync Directories</dt><dd>${dirsList}</dd></div>
+              <div><dt>ID</dt><dd class="identifier-value"><span class="id-chip" title="${escapeHtml(id)}"><span aria-hidden="true">${escapeHtml(short || compactId(id))}</span><span class="sr-only">${escapeHtml(id)}</span></span></dd></div>
             </dl>
           </details>`;
-}
-
-export function peerDisconnectedStatus() {
-  return `<span class="status-pill status-pill-offline">
-                    <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="lucide lucide-cloud-alert-icon lucide-cloud-alert disconnected"><path d="M12 12v4"/><path d="M12 20h.01"/><path d="M17 18h.5a1 1 0 0 0 0-9h-1.79A7 7 0 1 0 7 17.708"/></svg>
-                    Disconnected
-                  </span>`;
 }
 
 function insertListItem(listElement, html) {
@@ -153,125 +146,81 @@ export function syncEmptyStates() {
   updateDirEmptyState();
 }
 
-export function addDirToList(dirName, listElement) {
-  document.getElementById(`dir-${dirName}`)?.remove();
-  insertListItem(listElement, dirListItem(dirName));
+export function addDirToList(dir, listElement) {
+  removeDirFromList(dir.id);
+  insertListItem(listElement, dirListItem(dir));
   updateDirEmptyState(listElement);
 }
 
-export function removeDirFromList(dirName) {
-  document.getElementById(`dir-${dirName}`)?.remove();
+export function removeDirFromList(dirId) {
+  document.getElementById(`dir-${dirId}`)?.remove();
   updateDirEmptyState();
 }
 
-export function addPeerToList(peer, listElement) {
-  document.getElementById(`peer-${peer.id}`)?.remove();
-  insertListItem(listElement, peerListItem(peer));
-  updatePeerEmptyState(listElement);
-}
+export async function refreshFolders() {
+  const result = await requestApi("/api/folders", {}, {
+    statusMessages: {
+      500: "Could not load folders.",
+    },
+  });
+  if (!result.ok) return false;
 
-export function setPeerAsDisconnected(peer) {
-  const el = document.getElementById(`peer-${peer.id}`);
-  const status = el?.querySelector(".peer-status");
-  if (status) {
-    status.innerHTML = peerDisconnectedStatus();
+  const list = document.getElementById("dir-list");
+  if (!list) return false;
+  try {
+    const data = await result.response.json();
+    list
+      .querySelectorAll('details[id^="dir-"]')
+      .forEach((el) => el.remove());
+    for (const dir of data.folders || []) {
+      insertListItem(list, dirListItem(dir));
+    }
+    updateDirEmptyState(list);
+    return true;
+  } catch (err) {
+    console.error("Failed to load folders:", err);
+    showApiError("Could not read Synche response.");
+    return false;
   }
 }
 
-const ACTIVITY_HISTORY_LIMIT = 5;
+export async function refreshDevices() {
+  const result = await requestApi("/api/devices", {}, {
+    statusMessages: {
+      500: "Could not load devices.",
+    },
+  });
+  if (!result.ok) return false;
 
-function getActivityStrip(dir) {
-  const el = document.getElementById(`dir-${dir}`);
-  if (!el) return null;
-  let strip = el.querySelector(".dir-activity");
-  if (!strip) {
-    strip = document.createElement("div");
-    strip.className = "dir-activity";
-    strip.hidden = true;
-    el.insertBefore(strip, el.querySelector(".dir-actions") ?? null);
+  const list = document.getElementById("peer-list");
+  if (!list) return false;
+  try {
+    const data = await result.response.json();
+    list
+      .querySelectorAll('details[id^="peer-"]')
+      .forEach((el) => el.remove());
+    for (const device of data.devices || []) {
+      insertListItem(list, peerListItem(device));
+    }
+    for (const pending of data.pending || []) {
+      insertListItem(
+        list,
+        peerListItem({
+          id: pending.id,
+          name: `${pending.name} (wants to pair)`,
+          short: pending.short,
+          connected: false,
+          error: null,
+        }),
+      );
+    }
+    updatePeerEmptyState(list);
+    return true;
+  } catch (err) {
+    console.error("Failed to load devices:", err);
+    showApiError("Could not read Synche response.");
+    return false;
   }
-  return strip;
-}
-
-function ensureActiveSlot(strip) {
-  let slot = strip.querySelector(".dir-activity-current");
-  if (!slot) {
-    slot = document.createElement("div");
-    slot.className = "dir-activity-current";
-    strip.prepend(slot);
-  }
-  return slot;
-}
-
-function ensureHistory(strip) {
-  let hist = strip.querySelector(".dir-activity-history");
-  if (!hist) {
-    hist = document.createElement("ul");
-    hist.className = "dir-activity-history";
-    strip.append(hist);
-  }
-  return hist;
-}
-
-function peerLabel(peerId) {
-  const peerEl = document.getElementById(`peer-${peerId}`);
-  const hostnameSpan = peerEl?.querySelector("summary strong span");
-  const text = hostnameSpan?.textContent?.trim();
-  return text && text.length > 0 ? text : peerId;
-}
-
-function activeKey(path, peer) {
-  return `${peer}::${path}`;
-}
-
-function pushHistory(strip, html) {
-  const hist = ensureHistory(strip);
-  const item = document.createElement("li");
-  item.innerHTML = html;
-  hist.prepend(item);
-  while (hist.children.length > ACTIVITY_HISTORY_LIMIT) {
-    hist.removeChild(hist.lastChild);
-  }
-}
-
-export function setSyncStarted({ dir, relative_path, peer }) {
-  const strip = getActivityStrip(dir);
-  if (!strip) return;
-  strip.hidden = false;
-  const slot = ensureActiveSlot(strip);
-  slot.dataset.key = activeKey(relative_path, peer);
-  slot.innerHTML =
-    `<span class="sync-active">Syncing <code>${escapeHtml(relative_path)}</code> ` +
-    `from <strong>${escapeHtml(peerLabel(peer))}</strong>&hellip;</span>`;
-}
-
-export function setSyncCompleted({ dir, relative_path, peer }) {
-  const strip = getActivityStrip(dir);
-  if (!strip) return;
-  strip.hidden = false;
-  const slot = strip.querySelector(".dir-activity-current");
-  if (slot && slot.dataset.key === activeKey(relative_path, peer)) {
-    slot.remove();
-  }
-  pushHistory(
-    strip,
-    `<span class="sync-done">synced <code>${escapeHtml(relative_path)}</code></span>`,
-  );
-}
-
-export function setSyncFailed({ dir, relative_path, peer, reason }) {
-  const strip = getActivityStrip(dir);
-  if (!strip) return;
-  strip.hidden = false;
-  const slot = strip.querySelector(".dir-activity-current");
-  if (slot && slot.dataset.key === activeKey(relative_path, peer)) {
-    slot.remove();
-  }
-  pushHistory(
-    strip,
-    `<span class="sync-failed">failed <code>${escapeHtml(relative_path)}</code>` +
-      ` &mdash; ${escapeHtml(reason)}</span>`,
-  );
 }
 
 function basename(path) {
@@ -280,24 +229,24 @@ function basename(path) {
   return i >= 0 ? p.slice(i + 1) : p;
 }
 
-function conflictItem({ conflict_path, original_path, abs_path }) {
-  const safePath = escapeHtml(conflict_path);
+function conflictItem({ folder_id, folder, copy_path, origin_path }) {
+  const safePath = escapeHtml(copy_path);
   return `<div class="list-item conflict-item">
             <div class="conflict-info">
-              <strong>${escapeHtml(basename(original_path))}</strong>
-              <span class="conflict-copy">copy: <code>${escapeHtml(basename(conflict_path))}</code></span>
-              <span class="conflict-path">${escapeHtml(abs_path)}</span>
+              <strong>${escapeHtml(basename(origin_path))}</strong>
+              <span class="conflict-copy">copy: <code>${escapeHtml(basename(copy_path))}</code></span>
+              <span class="conflict-path">${escapeHtml(folder)}</span>
             </div>
             <div class="conflict-actions">
-              <button class="btn btn-ghost keep-mine-btn" data-conflict="${safePath}" type="button">Keep current</button>
-              <button class="btn btn-primary use-theirs-btn" data-conflict="${safePath}" type="button">Use this copy</button>
+              <button class="btn btn-ghost keep-mine-btn" data-folder="${escapeHtml(folder_id)}" data-conflict="${safePath}" type="button">Keep current</button>
+              <button class="btn btn-primary use-theirs-btn" data-folder="${escapeHtml(folder_id)}" data-conflict="${safePath}" type="button">Use this copy</button>
             </div>
           </div>`;
 }
 
-function conflictGroup({ dir, items }) {
+function conflictGroup(items) {
   const body = (items || []).map(conflictItem).join("");
-  return `<div class="conflict-group"><h3>${escapeHtml(dir)}</h3>${body}</div>`;
+  return body;
 }
 
 export function renderConflicts(data) {
@@ -305,14 +254,14 @@ export function renderConflicts(data) {
   const list = document.getElementById("conflict-list");
   if (!container || !list) return;
 
-  const groups = (data && data.conflicts) || [];
-  if (groups.length === 0) {
+  const conflicts = (data && data.conflicts) || [];
+  if (conflicts.length === 0) {
     list.innerHTML = "";
     container.hidden = true;
     return;
   }
 
-  list.innerHTML = groups.map(conflictGroup).join("");
+  list.innerHTML = conflictGroup(conflicts);
   container.hidden = false;
 }
 
