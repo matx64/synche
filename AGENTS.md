@@ -41,17 +41,18 @@ Core v1 design: `docs/design/0001-core-v1.md` is the source of truth for behavio
 ```
 app/src/
   main.rs, cli.rs      binary: arg parsing, logging, supervisor start, open/reset-identity
-  supervisor.rs        the wiring: store, trust, endpoint, sessions, dialer, LAN, Tailscale,
-                       folder fleet, HTTP server, SSE observer, signals, clean shutdown
+  supervisor/          the wiring (mod: startup/shutdown order), fleet (folder actors), links
+                       (accept/dial), observer (SSE), tasks (revocation, health, signals)
   config/              toml_edit load/save (comments preserved), 0.0.x upgrade
   identity/            device key (ed25519, 0600), API token, TrustStore, pairing, vouches,
                        TailscaleWhois port
-  net/                 iroh endpoint (ALPN synche/1), postcard codec, sessions, transfer,
-                       SessionSet registry, exchange
+  net/                 iroh endpoint (ALPN synche/1), postcard codec, sessions (session/steady:
+                       the post-handshake loop), transfer, SessionSet registry, exchange
   discovery/           address book, dialer, LAN (iroh-mdns-address-lookup), Tailscale LocalAPI
-  folder/              one actor per folder: scan/apply/author/pull/commit/marker/ignore/watch/
-                       serve/resets + pull_worker
-  store/               sqlx SQLite, schema v1, verified records, sent-progress, tombstones
+  folder/              one actor per folder: scan/walk/apply/apply_remote/author/pull/commit/
+                       marker/ignore/watch/serve/resets + pull_worker
+  store/               sqlx SQLite, schema v1: records (verified replica records), peers, folders,
+                       folder_tx (transactions), folder_ops (rows, sent-progress, tombstones)
   model/               FileInfo, Version, ReplicaRecord, compare/merge, hostile-peer rules
   util/                paths (RelativePath, conflict names, z-base-32 ids), hash (BLAKE3),
                        dirs (SyncheDirs), logging, sync (std lock accessors)
