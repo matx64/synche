@@ -35,7 +35,7 @@ const INHERITED: [&str; 10] = [
 #[derive(Debug, Error)]
 pub(super) enum GitError {
     #[error("waiting for git lock")]
-    Locked,
+    Locked { ran: bool },
     #[error("git timed out")]
     TimedOut,
     #[error("git failed: {0}")]
@@ -121,15 +121,17 @@ impl WorkTree {
     ) -> Result<Finished, GitError> {
         let index_lock = self.git_dir().join(INDEX_LOCK);
         let mut delays = LOCK_RETRY_DELAYS.iter();
+        let mut ran = false;
         loop {
             if std::fs::symlink_metadata(&index_lock).is_err() {
                 let finished = collect(build()).await?;
+                ran = true;
                 if !finished.lost_a_lock() {
                     return finished.success();
                 }
             }
             let Some(delay) = delays.next() else {
-                return Err(GitError::Locked);
+                return Err(GitError::Locked { ran });
             };
             sleep(*delay).await;
         }

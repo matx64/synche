@@ -407,7 +407,10 @@ async fn held_index_lock(dir: &Path) {
     let outcome = WorkTree(repo, GitEnv::from([]))
         .write_unbounded(|| tokio::process::Command::new("false"))
         .await;
-    assert!(matches!(outcome, Err(GitError::Locked)), "held index.lock");
+    assert!(
+        matches!(outcome, Err(GitError::Locked { ran: false })),
+        "held index.lock"
+    );
     assert_eq!(
         started.elapsed(),
         Duration::from_millis(1750),

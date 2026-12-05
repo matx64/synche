@@ -191,7 +191,7 @@ impl GitService {
                 }
                 let blocked = matches!(
                     error,
-                    SyncError::Git(GitError::Locked) | SyncError::RemoteTaken(_)
+                    SyncError::Git(GitError::Locked { ran: false }) | SyncError::RemoteTaken(_)
                 );
                 Next::Wait(
                     self.backoff.delay(heard.failures, blocked),
@@ -294,7 +294,9 @@ impl GitService {
                 tracing::debug!("not fetching {place:?}: {reason}");
                 return;
             }
-            Err(error @ SyncError::Git(GitError::Locked)) => Some(format!("{error} in {place}")),
+            Err(error @ SyncError::Git(GitError::Locked { .. })) => {
+                Some(format!("{error} in {place}"))
+            }
             Err(error @ SyncError::RemoteTaken(_)) => Some(format!("{error} in {place}")),
             Err(error) => {
                 tracing::warn!("fetch into {place:?} failed: {error}");
