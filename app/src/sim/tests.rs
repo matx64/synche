@@ -217,6 +217,26 @@ async fn directory_replaced_by_symlink(sim: &mut Sim) -> Expect {
     Expect::kept(&[]).gone(&["d/one"])
 }
 
+async fn child_promoted_over_its_directory(sim: &mut Sim) -> Expect {
+    let big = content(b'p', 300_000);
+    seeded(sim, 2, &[("d/big", &big)]).await;
+    sim.sabotage(
+        0,
+        1,
+        Some(Sabotage {
+            kill_after_bytes: Some(65_536),
+            ..Sabotage::default()
+        }),
+    );
+    sim.rename(0, "d/big", "tmp");
+    sim.remove(0, "d");
+    sim.rename(0, "tmp", "d");
+    sim.settle().await;
+    assert_eq!(sim.read(0, "d").as_deref(), Some(big.as_str()));
+    assert_eq!(sim.read(1, "d").as_deref(), Some(big.as_str()));
+    Expect::kept(&[&big]).gone(&["d/big", "tmp"])
+}
+
 async fn rename_without_transfer(sim: &mut Sim) -> Expect {
     let big = content(b'r', 300_000);
     seeded(sim, 2, &[("big", &big)]).await;
@@ -619,6 +639,7 @@ async fn t9_two_node_convergence() {
         file_replaced_by_directory,
         directory_replaced_by_file,
         directory_replaced_by_symlink,
+        child_promoted_over_its_directory,
         directory_replaced_by_file_against_child_create,
         rename_without_transfer,
         interrupted_transfer,

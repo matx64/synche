@@ -5,7 +5,6 @@ use crate::folder::serve::{FolderFileServer, LocalFolderExchange, open_servable}
 use crate::folder::{
     ApiCommand, FolderHandle, FolderMsg, FolderOptions, FolderRegistry, FolderSpec,
     FolderStateKind, FolderStatus, SpawnArgs, WallClock,
-    commit::parked_path,
     needs::{STATE_COPY, STATE_PULL},
 };
 use crate::identity::{DeviceKey, NoWhois, TrustStore, fresh_instance, now_unix_ms};
@@ -702,7 +701,7 @@ impl Sim {
         let Some(running) = self.nodes[node].running.as_ref() else {
             return false;
         };
-        let Some(handle) = running.handles.get(&FOLDER) else {
+        let Some(handle) = running.handles.get(&folder) else {
             return false;
         };
         if self.store_serves(running, handle, folder, &hash).await {
@@ -715,7 +714,7 @@ impl Sim {
             let Some(other_running) = other.running.as_ref() else {
                 continue;
             };
-            let Some(other_handle) = other_running.handles.get(&FOLDER) else {
+            let Some(other_handle) = other_running.handles.get(&folder) else {
                 continue;
             };
             if !handle.ctx.shared(&other.device)
@@ -744,10 +743,7 @@ impl Sim {
         let Ok(candidates) = running.store.live_files_with_hash(folder, hash, 16).await else {
             return false;
         };
-        if open_servable(&handle.ctx.root, hash, &candidates).is_some() {
-            return true;
-        }
-        parked_path(&handle.ctx.root.join(".synche/tmp/parked"), hash).exists()
+        open_servable(&handle.ctx.root, hash, &candidates).is_some()
     }
 
     async fn wait_pending_commands(&mut self) {
