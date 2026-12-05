@@ -689,6 +689,7 @@ const T6_ROWS: &[&str] = &[
     "merged copy rewrite keeps the origin behind it",
     "restore recheck treats a missing file as absent",
     "a full version vector is an item error, never a wider row",
+    "a batch trusts the stored records without verifying them again",
 ];
 
 #[tokio::test]
@@ -2810,6 +2811,29 @@ async fn run_t6_row(name: &str) {
                 assert!(
                     std::fs::read_link(env.abs("ln")).is_ok(),
                     "the local symlink stays"
+                );
+            })
+            .await
+        }
+        "a batch trusts the stored records without verifying them again" => {
+            Box::pin(async move {
+                let mut env = new_env("t6", true, vec![]).await;
+                let rows = env
+                    .store
+                    .test_exec("UPDATE replicas SET sig = zeroblob(64)", &[])
+                    .await;
+                assert_eq!(rows, 2, "the seeded peer record and our own");
+                let remote = env.file(
+                    "dir",
+                    Kind::Dir,
+                    fld(0, None, false),
+                    env.peer_version(1),
+                    env.peer,
+                );
+                env.apply_batch(vec![remote]).await;
+                assert!(
+                    env.abs("dir").is_dir(),
+                    "signatures are checked at ingest, never per applied row"
                 );
             })
             .await

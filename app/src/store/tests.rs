@@ -277,6 +277,13 @@ async fn store_contract() {
         .unwrap();
         pool.close().await;
 
+        let mut unsigned = ReplicaRecord::sign(&key(5), [22u8; 16]);
+        unsigned.sig[0] ^= 0x01;
+        assert!(
+            VerifiedRecord::verify(unsigned).is_err(),
+            "a store only takes records whose signature checks out"
+        );
+
         let valid = signed(5, [21u8; 16]);
         let collisions = store.insert_records(&[forged, valid]).await.unwrap();
         assert_eq!(

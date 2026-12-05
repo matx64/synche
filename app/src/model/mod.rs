@@ -114,6 +114,10 @@ impl ReplicaRecord {
     }
 }
 
+pub trait Attested {
+    fn attested(&self) -> &ReplicaRecord;
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct Records {
     map: BTreeMap<ReplicaId, ReplicaRecord>,
@@ -122,15 +126,29 @@ pub struct Records {
 impl Records {
     pub fn admit(&mut self, record: ReplicaRecord) -> Result<ReplicaId, RecordError> {
         let id = record.replica_id();
-        if let Some(existing) = self.map.get(&id) {
-            if existing.device != record.device || existing.nonce != record.nonce {
-                return Err(RecordError::Collision(id));
-            }
+        if self.holds(id, &record)? {
             return Ok(id);
         }
         record.verify()?;
         self.map.insert(id, record);
         Ok(id)
+    }
+
+    pub fn admit_attested(&mut self, attested: &impl Attested) -> Result<ReplicaId, RecordError> {
+        let record = *attested.attested();
+        let id = record.replica_id();
+        if !self.holds(id, &record)? {
+            self.map.insert(id, record);
+        }
+        Ok(id)
+    }
+
+    fn holds(&self, id: ReplicaId, record: &ReplicaRecord) -> Result<bool, RecordError> {
+        match self.map.get(&id) {
+            None => Ok(false),
+            Some(held) if held.device == record.device && held.nonce == record.nonce => Ok(true),
+            Some(_) => Err(RecordError::Collision(id)),
+        }
     }
 
     pub fn get(&self, id: ReplicaId) -> Option<&ReplicaRecord> {

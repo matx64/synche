@@ -346,6 +346,16 @@ impl Store {
         }
     }
 
+    pub async fn stored_record(
+        &self,
+        replica_id: ReplicaId,
+    ) -> Result<Option<VerifiedRecord>, StoreError> {
+        Ok(self.record(replica_id).await?.map(|record| VerifiedRecord {
+            replica_id: record.replica_id(),
+            record,
+        }))
+    }
+
     pub async fn record_count(&self, device: &DeviceId) -> Result<u64, StoreError> {
         record_count(&self.pool, device).await
     }

@@ -8,8 +8,7 @@ use crate::folder::commit::{
 use crate::folder::needs::{self, NeedMap, TrackedNeed};
 use crate::folder::sys::StatInfo;
 use crate::model::{
-    Cmp, FileInfo, Kind, MAX_AXES, PeerReject, Records, ReplicaId, ReplicaRecord, Version,
-    WARN_AXES, merge_equal,
+    Cmp, FileInfo, Kind, MAX_AXES, PeerReject, Records, ReplicaId, Version, WARN_AXES, merge_equal,
 };
 use crate::store::{FileWrite, StoreError};
 use crate::util::hash::{ContentHash, FileSignature};
@@ -56,7 +55,8 @@ impl IndexRow {
 
 pub(crate) struct BatchState {
     pub rows: HashMap<RelativePath, Option<IndexRow>>,
-    pub records: HashMap<ReplicaId, Option<ReplicaRecord>>,
+    pub records: Records,
+    pub unrecorded: HashSet<ReplicaId>,
     pub key_ok: HashMap<crate::model::DeviceId, bool>,
     pub ignore_cache: ChainCache,
     pub row_writes: Vec<IndexRow>,
@@ -77,7 +77,8 @@ impl BatchState {
     pub(crate) fn new() -> Self {
         Self {
             rows: HashMap::new(),
-            records: HashMap::new(),
+            records: Records::default(),
+            unrecorded: HashSet::new(),
             key_ok: HashMap::new(),
             ignore_cache: ChainCache::new(),
             row_writes: Vec::new(),
@@ -667,29 +668,21 @@ impl FolderActor {
         let issued = self.store.issued_max().await;
         let folder = self.folder_id();
         for (axis, _) in row.version.iter() {
-            if let std::collections::hash_map::Entry::Vacant(e) = bs.records.entry(axis) {
-                let record = self.store.record(axis).await.ok().flatten();
-                e.insert(record);
+            if bs.records.get(axis).is_none() && !bs.unrecorded.contains(&axis) {
+                let stored = self.store.stored_record(axis).await.ok().flatten();
+                if stored.is_none_or(|record| bs.records.admit_attested(&record) != Ok(axis)) {
+                    bs.unrecorded.insert(axis);
+                }
+            }
+            if let Some(key) = bs.records.get(axis).map(|record| record.device)
+                && let std::collections::hash_map::Entry::Vacant(e) = bs.key_ok.entry(key)
+            {
+                e.insert(self.trust.key_accepted(folder, &key).await);
             }
         }
-        let mut records = Records::default();
-        for record in bs.records.values().flatten() {
-            let _ = records.admit(*record);
-        }
-        for (axis, _) in row.version.iter() {
-            let Some(record) = bs.records.get(&axis).cloned().flatten() else {
-                return Err(PeerReject::MissingRecord(axis));
-            };
-            let key = record.device;
-            if let std::collections::hash_map::Entry::Vacant(e) = bs.key_ok.entry(key) {
-                let accepted = self.trust.key_accepted(folder, &key).await;
-                e.insert(accepted);
-            }
-            if !bs.key_ok[&key] {
-                return Err(PeerReject::UntrustedKey(axis));
-            }
-        }
-        row.check_peer(current, issued, &records, |_key| true)
+        row.check_peer(current, issued, &bs.records, |key| {
+            bs.key_ok.get(key) == Some(&true)
+        })
     }
 
     async fn record_device(&self, replica: ReplicaId) -> Option<crate::model::DeviceId> {

@@ -11,8 +11,8 @@ pub use folder_tx::FolderTx;
 pub use records::resync_backoff_ms;
 
 use crate::model::{
-    DeviceId, FileInfo, FolderId, MAX_ISSUABLE_COUNTER, REPLICA_CAP, RecordError, ReplicaId,
-    ReplicaRecord, UNTRUSTED_KEY_CAP, UNTRUSTED_RECORD_CAP,
+    Attested, DeviceId, FileInfo, FolderId, MAX_ISSUABLE_COUNTER, REPLICA_CAP, RecordError,
+    ReplicaId, ReplicaRecord, UNTRUSTED_KEY_CAP, UNTRUSTED_RECORD_CAP,
 };
 use crate::util::hash::FileSignature;
 use queries::{
@@ -117,6 +117,12 @@ impl VerifiedRecord {
     }
 
     pub fn record(&self) -> &ReplicaRecord {
+        &self.record
+    }
+}
+
+impl Attested for VerifiedRecord {
+    fn attested(&self) -> &ReplicaRecord {
         &self.record
     }
 }
