@@ -3865,19 +3865,14 @@ async fn run_t7_row(name: &str) {
             );
         }
         "a failed marker write leaves the store generation" => {
-            use std::os::unix::fs::PermissionsExt;
             let mut env = new_env("t7", true, vec![]).await;
             env.settle().await;
-            let marker_dir = env.abs(".synche");
-            let lock = |mode| {
-                std::fs::set_permissions(&marker_dir, std::fs::Permissions::from_mode(mode))
-                    .expect("marker dir mode");
-            };
+            let blocker = env.abs(".synche/folder.toml.tmp");
             let before = env.row().await.generation;
             env.actor.last_generation_bump_ms = 0;
-            lock(0o555);
+            std::fs::create_dir(&blocker).expect("block the marker write");
             env.actor.run_scan(None).await;
-            lock(0o755);
+            std::fs::remove_dir(&blocker).expect("unblock");
             assert_eq!(
                 env.row().await.generation,
                 before,
@@ -3892,9 +3887,9 @@ async fn run_t7_row(name: &str) {
                 env.peer_version(1),
                 env.peer,
             );
-            lock(0o555);
+            std::fs::create_dir(&blocker).expect("block the marker write");
             env.apply_batch(vec![remote]).await;
-            lock(0o755);
+            std::fs::remove_dir(&blocker).expect("unblock");
             assert!(
                 env.stored_file("fresh").await.is_some(),
                 "the batch commits"
