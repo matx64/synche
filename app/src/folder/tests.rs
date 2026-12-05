@@ -2855,6 +2855,7 @@ const T7_ROWS: &[&str] = &[
     "persisted user pause survives a restart",
     "readopt resumes the folder",
     "watch limit error is noted",
+    "a dev change keeps the old root dev until the restore walk completes",
 ];
 
 #[tokio::test]
@@ -3758,6 +3759,45 @@ async fn run_t7_row(name: &str) {
                 "only the chunk committed before the marker vanished may tombstone"
             );
             assert!(matches!(env.actor.state, super::FolderStateKind::Paused(_)));
+        }
+        "a dev change keeps the old root dev until the restore walk completes" => {
+            let mut env = new_env("t7", true, vec![]).await;
+            let _ = env
+                .seed_file(
+                    "gone.txt",
+                    b"GONE",
+                    env.peer_version(1),
+                    env.peer,
+                    1_000,
+                    false,
+                )
+                .await;
+            std::fs::remove_file(env.abs("gone.txt")).expect("missing from backup");
+            std::fs::write(env.abs("new1.txt"), b"N1").expect("new1");
+            std::fs::write(env.abs("new2.txt"), b"N2").expect("new2");
+            env.set_flags(false, Some(999_999), Some(1), None).await;
+            env.actor.options.chunk_rows = 1;
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let marker_dir = env.abs(".synche");
+            env.actor.hook = Some(Arc::new(move |point| {
+                if point == "scan_chunk"
+                    && calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+                {
+                    std::fs::remove_dir_all(&marker_dir).expect("unmount mid-scan");
+                }
+            }));
+            env.actor.run_scan(None).await;
+            assert!(matches!(env.actor.state, super::FolderStateKind::Paused(_)));
+            assert!(
+                env.stored_file("new1.txt").await.is_some(),
+                "the walk stops between chunks"
+            );
+            let row = env.row().await;
+            assert!(row.restore_pending, "the interrupted restore stays pending");
+            assert_eq!(
+                row.root_dev, 999_999,
+                "root_dev is written only with the final restore chunk"
+            );
         }
         "restore chunks never tombstone absent rows" => {
             let mut env = new_env("t7", true, vec![]).await;

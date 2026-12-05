@@ -128,7 +128,12 @@ impl FolderActor {
             Err(e) => return Err(e.to_string()),
         };
         if tx
-            .set_folder_flags(restore_pending, Some(root_dev), Some(generation), index_id)
+            .set_folder_flags(
+                restore_pending,
+                (!restore_pending).then_some(root_dev),
+                Some(generation),
+                index_id,
+            )
             .await
             .is_err()
             || tx.commit().await.is_err()
