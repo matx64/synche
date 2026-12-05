@@ -25,7 +25,7 @@ pub fn router(state: Arc<HttpState>) -> Router {
 pub fn template_engine() -> Environment<'static> {
     let mut engine = Environment::new();
     engine
-        .add_template("index", include_str!("../../../gui/index.html"))
+        .add_template("index.html", include_str!("../../../gui/index.html"))
         .expect("the embedded GUI template parses");
     engine
 }
@@ -41,7 +41,9 @@ async fn index(State(state): State<Arc<HttpState>>) -> Html<String> {
         })
         .collect();
     let settings = state.trust.settings().await;
-    let tmpl = engine.get_template("index").expect("index template exists");
+    let tmpl = engine
+        .get_template("index.html")
+        .expect("index template exists");
     let rendered = tmpl
         .render(context! {
             dirs => Serde(&dirs),

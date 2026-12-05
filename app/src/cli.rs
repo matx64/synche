@@ -58,21 +58,21 @@ impl Cli {
 pub async fn run_open(args: &Cli, paste: bool) -> Result<(), String> {
     let dirs = resolve_dirs(args)?;
     let resolved = resolve_http_addr(args, &dirs).await?;
-    let addr = SocketAddr::from(([127, 0, 0, 1], resolved.port));
+    let addr = SocketAddr::new(resolved.ip, resolved.port);
     let token_path = dirs.data_dir().join(API_TOKEN_FILE);
     let token = tokio::fs::read(&token_path)
         .await
         .map_err(|_| "Synche has not run yet; start it once to create the API token".to_string())?;
     let token_hex: String = token.iter().map(|byte| format!("{byte:02x}")).collect();
+    let ticket = issue_ticket(addr, &token_hex).await?;
     if paste {
         if !std::io::stdout().is_terminal() {
             return Err("--paste only works in a terminal".to_string());
         }
         println!("Sign-in URL: http://{addr}/auth");
-        println!("Ticket: {token_hex}");
+        println!("Ticket: {ticket}");
         return Ok(());
     }
-    let ticket = issue_ticket(addr, &token_hex).await?;
     let file = write_open_file(&dirs, addr, &ticket).await?;
     println!("Opening {}", file.display());
     if let Err(e) = open_in_browser(&file) {
@@ -91,15 +91,32 @@ async fn resolve_http_addr(args: &Cli, dirs: &SyncheDirs) -> Result<Resolved, St
         .http_port
         .or(load.doc.config().http_port)
         .unwrap_or(DEFAULT_HTTP_PORT);
-    Ok(Resolved { port })
+    let ip = args
+        .http_bind
+        .or(load.doc.config().http_bind)
+        .unwrap_or(std::net::IpAddr::from([127, 0, 0, 1]));
+    let ip = if ip.is_unspecified() {
+        std::net::IpAddr::from([127, 0, 0, 1])
+    } else {
+        ip
+    };
+    Ok(Resolved { ip, port })
 }
 
 struct Resolved {
+    ip: IpAddr,
     port: u16,
 }
 
 async fn issue_ticket(addr: SocketAddr, token_hex: &str) -> Result<String, String> {
-    let body = http_post(addr, "/api/ticket", Some(("x-synche-token", token_hex)), "").await?;
+    let body = http_post(
+        addr,
+        "/api/ticket",
+        Some(("x-synche-token", token_hex)),
+        "application/json",
+        "",
+    )
+    .await?;
     let value: serde_json::Value = serde_json::from_str(&body)
         .map_err(|_| "the API answered with invalid JSON".to_string())?;
     value
@@ -117,6 +134,7 @@ async fn wait_redeemed(addr: SocketAddr, token_hex: &str, ticket: &str) {
             addr,
             "/api/ticket/status",
             Some(("x-synche-token", token_hex)),
+            "application/json",
             &payload,
         )
         .await
@@ -133,6 +151,7 @@ async fn http_post(
     addr: SocketAddr,
     path: &str,
     extra_header: Option<(&str, &str)>,
+    content_type: &str,
     body: &str,
 ) -> Result<String, String> {
     use http_body_util::BodyExt;
@@ -152,7 +171,7 @@ async fn http_post(
         .method(hyper::Method::POST)
         .uri(format!("http://{addr}{path}"))
         .header(header::HOST, format!("{addr}"))
-        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        .header(header::CONTENT_TYPE, content_type);
     if let Some((name, value)) = extra_header {
         builder = builder.header(name, value);
     }

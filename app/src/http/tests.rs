@@ -10,6 +10,7 @@ use crate::identity::{DeviceKey, NoWhois, TrustStore, now_unix_ms};
 use crate::net::registry::SessionSet;
 use crate::store::{Store, StoreLimits};
 use crate::supervisor::{SupCommand, SupDeps};
+use crate::util::paths::RelativePath;
 use axum::{
     body::Body,
     http::{Request, StatusCode, header},
@@ -373,6 +374,36 @@ async fn test_token_tickets() {
         vec![("origin", "null".to_string())],
     );
     assert_eq!(send(router, again).await.status(), StatusCode::UNAUTHORIZED);
+    let forged = request_with(
+        Method2::Post,
+        "/api/devices",
+        "localhost:1",
+        json_body(&json!({})),
+        vec![
+            ("cookie", format!("synche_session={}", "ab".repeat(32))),
+            ("origin", "http://localhost:1".to_string()),
+        ],
+    );
+    assert_eq!(
+        send(router, forged).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let issued_value = cookie.split(';').next().expect("cookie pair").to_string();
+    let gated = request_with(
+        Method2::Post,
+        "/api/devices",
+        "localhost:1",
+        json_body(&json!({})),
+        vec![
+            ("cookie", issued_value),
+            ("origin", "http://localhost:1".to_string()),
+            ("content-type", "application/json".to_string()),
+        ],
+    );
+    assert_eq!(
+        send(router, gated).await.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
     let second = body_json(
         send(
             router,
@@ -399,6 +430,43 @@ async fn test_token_tickets() {
         vec![("origin", "http://evil.example:1".to_string())],
     );
     assert_eq!(send(router, foreign).await.status(), StatusCode::FORBIDDEN);
+    let foreign_origin = request_with(
+        Method2::Post,
+        "/auth",
+        "localhost:1",
+        Body::from(format!("ticket={ticket2}")),
+        vec![("origin", "http://evil.example:1".to_string())],
+    );
+    assert_eq!(
+        send(router, foreign_origin).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    for _ in 0..3 {
+        let more = send(
+            router,
+            request_with(
+                Method2::Post,
+                "/api/ticket",
+                "localhost:1",
+                Body::empty(),
+                token_header(),
+            ),
+        )
+        .await;
+        assert_eq!(more.status(), StatusCode::OK);
+    }
+    let capped = send(
+        router,
+        request_with(
+            Method2::Post,
+            "/api/ticket",
+            "localhost:1",
+            Body::empty(),
+            token_header(),
+        ),
+    )
+    .await;
+    assert_eq!(capped.status(), StatusCode::TOO_MANY_REQUESTS);
     let still_live = body_json(
         send(
             router,
@@ -548,8 +616,54 @@ async fn test_api_contract() {
     )
     .await;
     assert_eq!(unshare.status(), StatusCode::NO_CONTENT);
+    let shares_left = env
+        .state
+        .store
+        .shares_for(folder_id)
+        .await
+        .expect("shares after unshare");
+    assert!(!shares_left.contains(&other_id));
+    let ctx = env.state.registry.get(folder_id).expect("docs ctx");
+    assert!(!ctx.shared(&other_id));
+    let offerer = DeviceKey::generate();
+    let offerer_id = offerer.id();
+    let offered_id = 0x9u128 << 124 | 0x2u128;
+    env.state.offers.record(crate::folder::serve::Offer {
+        folder_id: offered_id,
+        name_hint: "shared docs".to_string(),
+        from: offerer_id,
+        at_ms: env.clock.now_ms(),
+    });
+    let accept = send(
+        router,
+        json_request(
+            Method2::Post,
+            &format!("/api/folders/{offered_id:x}/accept"),
+            &json!({"name": "from-peer"}),
+            token_header(),
+        ),
+    )
+    .await;
+    assert_eq!(accept.status(), StatusCode::NO_CONTENT);
+    assert!(
+        env.state
+            .store
+            .shares_for(offered_id)
+            .await
+            .expect("accept shares")
+            .contains(&offerer_id)
+    );
+    let offered_ctx = env.state.registry.get(offered_id).expect("accepted ctx");
+    assert!(offered_ctx.shared(&offerer_id));
+    assert!(env.state.offers.list().is_empty());
     let listed = body_json(send(router, get("/api/folders", "localhost:1")).await).await;
-    assert_eq!(listed["folders"][0]["id"], json!(format!("{folder_id:x}")));
+    assert!(
+        listed["folders"]
+            .as_array()
+            .expect("folders")
+            .iter()
+            .any(|folder| folder["id"] == json!(format!("{folder_id:x}")))
+    );
     let resolve_missing = send(
         router,
         json_request(
@@ -565,6 +679,69 @@ async fn test_api_contract() {
     )
     .await;
     assert_eq!(resolve_missing.status(), StatusCode::NOT_FOUND);
+    let docs_root = env._dir.path().join("home/docs");
+    let copy = RelativePath::try_new("notes.txt")
+        .expect("origin path")
+        .conflict_file_name(env.clock.now_ms(), &env.state.device, &[9u8; 32], None)
+        .expect("conflict name");
+    std::fs::write(docs_root.join(copy.as_str()), b"conflicting bytes\n").expect("copy write");
+    let hashed =
+        crate::util::hash::compute_hash_blocking(&docs_root.join(copy.as_str())).expect("hash");
+    let sig = hashed.sig.expect("file signature");
+    env.state
+        .store
+        .put_file(
+            folder_id,
+            &crate::model::FileInfo {
+                path: copy.clone(),
+                kind: crate::model::Kind::File,
+                size: sig.size,
+                mtime_ns: sig.mtime_ns,
+                executable: false,
+                hash: Some(hashed.hash),
+                symlink_target: None,
+                deleted: false,
+                version: crate::model::Version::from_pairs(Vec::new()),
+                modified_by: env.state.device,
+                seq: 0,
+            },
+            Some(sig),
+            env.clock.now_ms(),
+        )
+        .await
+        .expect("copy row");
+    let resolve = send(
+        router,
+        json_request(
+            Method2::Post,
+            "/api/conflicts/resolve",
+            &json!({
+                "folder_id": format!("{folder_id:x}"),
+                "copy_path": copy.as_str(),
+                "action": "keep-mine"
+            }),
+            token_header(),
+        ),
+    )
+    .await;
+    assert_eq!(resolve.status(), StatusCode::NO_CONTENT);
+    let mut resolved = false;
+    for _ in 0..50 {
+        let row = env
+            .state
+            .store
+            .get_file(folder_id, &copy)
+            .await
+            .expect("copy lookup");
+        if row.is_none_or(|row| row.file.deleted) {
+            resolved = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(resolved, "the actor resolved the conflict");
+    assert!(!docs_root.join(copy.as_str()).exists());
+
     let new_home = env._dir.path().join("home2");
     std::fs::create_dir_all(&new_home).expect("new home");
     let settings = send(
@@ -589,7 +766,30 @@ async fn test_api_contract() {
             .await
             .expect("folders after reload")
             .len(),
-        1
+        2
+    );
+    let noop = send(
+        router,
+        json_request(
+            Method2::Put,
+            "/api/settings",
+            &json!({"lan_discovery": true}),
+            token_header(),
+        ),
+    )
+    .await;
+    assert_eq!(noop.status(), StatusCode::OK);
+    let kept =
+        std::fs::read_to_string(env._dir.path().join("config/config.toml")).expect("config read");
+    assert!(kept.contains(&new_home.display().to_string()));
+    assert_eq!(
+        env.state
+            .store
+            .all_folders()
+            .await
+            .expect("folders after no-op")
+            .len(),
+        2
     );
     let deleted = send(
         router,
@@ -673,6 +873,48 @@ async fn test_api_contract() {
             SseEvent::SettingsChanged { keys: vec![] },
             "SettingsChanged",
             &["keys"],
+        ),
+        (
+            SseEvent::DeviceDisconnected {
+                device: "abc".to_string(),
+            },
+            "DeviceDisconnected",
+            &["device"],
+        ),
+        (
+            SseEvent::DeviceError {
+                device: "abc".to_string(),
+                error: "e".to_string(),
+            },
+            "DeviceError",
+            &["device", "error"],
+        ),
+        (
+            SseEvent::PairingResolved {
+                device: "abc".to_string(),
+            },
+            "PairingResolved",
+            &["device"],
+        ),
+        (
+            SseEvent::FolderActivity {
+                folder: "1".to_string(),
+                pulls: 1,
+                paths: vec!["a".to_string()],
+                bytes_done: 1,
+                bytes_total: 2,
+            },
+            "FolderActivity",
+            &["folder", "pulls", "paths", "bytes_done", "bytes_total"],
+        ),
+        (
+            SseEvent::ConflictResolved {
+                folder: "1".to_string(),
+                copy_path: "c".to_string(),
+                origin_path: "o".to_string(),
+            },
+            "ConflictResolved",
+            &["folder", "copy_path", "origin_path"],
         ),
     ];
     for (event, name, fields) in rows {

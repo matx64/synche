@@ -12,6 +12,7 @@ pub const TICKET_TTL_MS: i64 = 60_000;
 pub const MAX_LIVE_TICKETS: usize = 4;
 pub const TICKET_BYTES: usize = 16;
 pub const COOKIE_NAME: &str = "synche_session";
+pub const MAX_LIVE_SESSIONS: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Redeem {
@@ -27,6 +28,7 @@ struct Ticket {
 pub struct Auth {
     token: [u8; TOKEN_LEN],
     tickets: StdMutex<Vec<Ticket>>,
+    sessions: StdMutex<Vec<String>>,
 }
 
 impl Auth {
@@ -34,6 +36,7 @@ impl Auth {
         Arc::new(Self {
             token,
             tickets: StdMutex::new(Vec::new()),
+            sessions: StdMutex::new(Vec::new()),
         })
     }
 
@@ -63,6 +66,9 @@ impl Auth {
         let Some(bytes) = hex_decode(presented) else {
             return Redeem::Unknown;
         };
+        if bytes.len() != TICKET_BYTES {
+            return Redeem::Unknown;
+        }
         let mut tickets = self.tickets.lock().expect("ticket lock");
         tickets.retain(|ticket| now_ms - ticket.at_ms < TICKET_TTL_MS);
         let mut found = None;
@@ -84,6 +90,9 @@ impl Auth {
         let Some(bytes) = hex_decode(presented) else {
             return false;
         };
+        if bytes.len() != TICKET_BYTES {
+            return false;
+        }
         let tickets = self.tickets.lock().expect("ticket lock");
         tickets.iter().any(|ticket| {
             constant_time_eq(&bytes, &ticket.value) && now_ms - ticket.at_ms < TICKET_TTL_MS
@@ -93,26 +102,40 @@ impl Auth {
     pub fn new_cookie(&self) -> String {
         let mut value = [0u8; 32];
         getrandom::fill(&mut value).expect("OS entropy is unavailable");
-        format!(
-            "{COOKIE_NAME}={}; HttpOnly; SameSite=Strict; Path=/",
-            hex_encode(&value)
-        )
+        let text = hex_encode(&value);
+        {
+            let mut sessions = self.sessions.lock().expect("session lock");
+            if sessions.len() >= MAX_LIVE_SESSIONS {
+                sessions.remove(0);
+            }
+            sessions.push(text.clone());
+        }
+        format!("{COOKIE_NAME}={text}; HttpOnly; SameSite=Strict; Path=/")
+    }
+
+    pub fn cookie_valid(&self, headers: &HeaderMap) -> bool {
+        let Some(value) = cookie_value(headers) else {
+            return false;
+        };
+        let sessions = self.sessions.lock().expect("session lock");
+        sessions.iter().any(|known| {
+            known.len() == value.len() && constant_time_eq(known.as_bytes(), value.as_bytes())
+        })
     }
 }
 
-pub fn cookie_present(headers: &HeaderMap) -> bool {
+fn cookie_value(headers: &HeaderMap) -> Option<&str> {
     headers
-        .get(header::COOKIE)
-        .and_then(|value| value.to_str().ok())
-        .map(|value| {
-            value.split(';').any(|part| {
-                let part = part.trim();
-                part.strip_prefix(COOKIE_NAME)
-                    .and_then(|rest| rest.strip_prefix('='))
-                    .is_some_and(|value| !value.is_empty())
-            })
+        .get(header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .map(str::trim)
+        .find_map(|part| {
+            part.strip_prefix(COOKIE_NAME)
+                .and_then(|rest| rest.strip_prefix('='))
+                .filter(|value| !value.is_empty())
         })
-        .unwrap_or(false)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

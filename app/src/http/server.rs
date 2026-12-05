@@ -69,7 +69,7 @@ async fn enforce_request_guard(guard: Arc<RequestGuard>, request: Request, next:
         .unwrap_or(false);
     let origin_ok = is_safe_method(request.method())
         || token_ok
-        || is_auth_redeem(&request)
+        || (is_auth_redeem(&request) && guard.auth_origin_allowed(&request))
         || is_token_exchange(&request)
         || request
             .headers()
@@ -112,6 +112,20 @@ struct RequestGuard {
 }
 
 impl RequestGuard {
+    fn auth_origin_allowed(&self, request: &Request) -> bool {
+        let origin = request
+            .headers()
+            .get(header::ORIGIN)
+            .or_else(|| request.headers().get(header::REFERER));
+        let Some(origin) = origin.and_then(|value| value.to_str().ok()) else {
+            return true;
+        };
+        if origin.eq_ignore_ascii_case("null") {
+            return true;
+        }
+        self.origin_allowed(origin)
+    }
+
     fn new(bind: IpAddr, port: u16, auth: Arc<auth::Auth>) -> Self {
         let mut hostnames = vec![
             "localhost".to_owned(),

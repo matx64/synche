@@ -67,7 +67,7 @@ async fn token_gate(
 }
 
 fn token_allowed(state: &HttpState, headers: &HeaderMap) -> bool {
-    if auth::cookie_present(headers) {
+    if state.auth.cookie_valid(headers) {
         return true;
     }
     if let Some(token) = headers
@@ -82,7 +82,6 @@ fn token_allowed(state: &HttpState, headers: &HeaderMap) -> bool {
 pub fn routes(state: Arc<HttpState>) -> Router {
     let ungated = Router::new()
         .route("/api/ticket", post(auth::issue_ticket))
-        .route("/api/ticket/status", post(auth::ticket_status))
         .route("/auth", get(auth::paste_form).post(auth::redeem))
         .route("/api/info", get(info))
         .route("/api/events", get(events))
@@ -106,6 +105,7 @@ pub fn routes(state: Arc<HttpState>) -> Router {
         .route("/api/folders/{id}/adopt", post(adopt_folder))
         .route("/api/folders/{id}/vouches/clear", post(clear_vouches))
         .route("/api/conflicts/resolve", post(resolve_conflict))
+        .route("/api/ticket/status", post(auth::ticket_status))
         .route("/api/settings", put(update_settings))
         .layer(middleware::from_fn(
             move |request: axum::extract::Request, next: Next| {
@@ -433,7 +433,10 @@ async fn delete_folder(State(state): State<Arc<HttpState>>, Path(id): Path<Strin
         return supervisor_down();
     }
     match answer.await {
-        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(())) => {
+            state.offers.remove(folder);
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(Err(message)) if message == "folder not found" => not_found(&message),
         Ok(Err(message)) => bad_request(&message),
         Err(_) => error(
@@ -521,7 +524,10 @@ async fn accept_offer(
         return supervisor_down();
     }
     match answer.await {
-        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Ok(())) => {
+            state.offers.remove(folder);
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(Err(message)) if message == "confirm_merge" => error(
             StatusCode::CONFLICT,
             "confirm_merge",
@@ -787,6 +793,7 @@ async fn update_settings(
         state.trust.set_auto_approve(auto);
     }
     if let Some(home_path) = &body.home_path {
+        let old_home = state.trust.settings().await.home_path;
         let (done, answer) = tokio::sync::oneshot::channel();
         if state
             .control
@@ -799,16 +806,17 @@ async fn update_settings(
         {
             return supervisor_down();
         }
-        match answer.await {
-            Ok(Ok(())) => {}
-            Ok(Err(message)) => return bad_request(&message),
-            Err(_) => {
-                return error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "supervisor",
-                    "the supervisor dropped the command",
-                );
-            }
+        let outcome = answer.await;
+        if !matches!(outcome, Ok(Ok(()))) {
+            let _ = state
+                .trust
+                .modify_config(|doc| doc.set_home_path(&old_home))
+                .await;
+            let message = match outcome {
+                Ok(Err(message)) => message,
+                _ => "the supervisor dropped the command".to_string(),
+            };
+            return bad_request(&message);
         }
     }
     let restart_required = body.relays.is_some() || body.lan_discovery.is_some();
