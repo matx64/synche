@@ -93,6 +93,7 @@ Folder shares live in the store (`shares` table) and in each folder ctx (`set_sh
 - Conflict copy names: `util::paths::conflict_file_name` / `is_conflict_file` / `conflict_origin`.
 - Content hash + signature retry: `util::hash`.
 - Version compare/merge and the hostile-peer rules: `model`.
+- Version axis cap: `model::MAX_AXES` / `WARN_AXES`. `Version::author` and `pointwise_max` return `VersionFull` rather than build a wider vector; a received over-cap row is a per-row H4 rejection in `folder::apply`, never a codec field cap.
 - Marker decisions: `folder::marker::decide` / `check_offer_target` / `adopt_after_confirmation`.
 - Trust admission and auto-approve gates: `identity::TrustStore`.
 - Guard/token/ticket logic: `http::server` + `http::auth`.
