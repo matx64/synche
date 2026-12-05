@@ -71,6 +71,7 @@ pub(crate) struct BatchState {
     pub peer: Option<crate::model::DeviceId>,
     pub resync: bool,
     pub reset_progress: bool,
+    pub batch_hashes: HashSet<ContentHash>,
 }
 
 impl BatchState {
@@ -91,6 +92,7 @@ impl BatchState {
             peer: None,
             resync: false,
             reset_progress: false,
+            batch_hashes: HashSet::new(),
         }
     }
 
@@ -154,7 +156,15 @@ impl FolderActor {
             puller.forget(self.folder_id(), peer);
         }
         let mut batch = batch;
-        for row in std::mem::take(&mut batch.files) {
+        let mut rows = std::mem::take(&mut batch.files);
+        let replaced = super::scan::replaced_dirs(&rows);
+        rows.sort_by_key(|row| super::scan::replacement_rank(&row.path, row.deleted, &replaced));
+        bs.batch_hashes = rows
+            .iter()
+            .filter(|row| !row.deleted && row.kind == Kind::File)
+            .filter_map(|row| row.hash)
+            .collect();
+        for row in rows {
             if let Err(error) = self.apply_one(row, &mut bs).await {
                 tracing::warn!("apply dropped a row: {error}");
             }
@@ -1004,9 +1014,10 @@ impl FolderActor {
         let rel = rel.clone();
         let staged = staged.to_path_buf();
         let needs_map = self.pending_needs(bs);
+        let batch_hashes = bs.batch_hashes.clone();
         super::commit::run_blocking(move || {
             commit_file(&root, &rel, &staged, sig, local_hash, &|hash| {
-                needs::needs_wanting_hash(&needs_map, hash)
+                needs::needs_wanting_hash(&needs_map, hash) || batch_hashes.contains(hash)
             })
         })
         .await
@@ -1023,9 +1034,10 @@ impl FolderActor {
         let root = self.ctx.root.clone();
         let rel = rel.clone();
         let needs_map = self.pending_needs(bs);
+        let batch_hashes = bs.batch_hashes.clone();
         super::commit::run_blocking(move || {
             commit_delete(&root, &rel, sig, hash, &|hash| {
-                needs::needs_wanting_hash(&needs_map, hash)
+                needs::needs_wanting_hash(&needs_map, hash) || batch_hashes.contains(hash)
             })
         })
         .await

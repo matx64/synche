@@ -132,6 +132,15 @@ impl Exchange {
         first
     }
 
+    pub(super) fn theirs_entries(&self) -> Vec<(FolderId, FolderState)> {
+        self.theirs
+            .lock()
+            .expect("peer folder lock")
+            .iter()
+            .map(|(folder, theirs)| (*folder, theirs.entry.clone()))
+            .collect()
+    }
+
     pub(super) fn peer_shares(&self, folder: FolderId) -> bool {
         self.theirs
             .lock()

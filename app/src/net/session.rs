@@ -59,6 +59,7 @@ pub struct SessionDeps {
     pub sessions: Arc<SessionSet>,
     pub close_signal: CloseSignal,
     pub config: SessionConfig,
+    pub admitted: Option<tokio::sync::mpsc::Sender<()>>,
 }
 
 pub struct SessionRuntime {
@@ -159,6 +160,11 @@ pub trait FolderExchange: Send + Sync {
         let _ = (peer, folder);
         false
     }
+
+    fn offer(&self, peer: &DeviceId, entry: &FolderState) {
+        let _ = (peer, entry);
+    }
+
     fn resync_requests(&self) -> Option<broadcast::Receiver<DeviceId>> {
         None
     }
@@ -476,6 +482,9 @@ async fn handshake(
         .await
     {
         Claim::Keeper(handle) => {
+            if let Some(admitted) = &deps.admitted {
+                let _ = admitted.send(()).await;
+            }
             if resync_pending && let Err(e) = deps.store.clear_resync_pending(remote).await {
                 tracing::warn!("could not clear the resync mark for {remote}: {e}");
             }
@@ -637,6 +646,7 @@ async fn exchange(
         exchange: state,
         ever_shared: HashSet::new(),
     };
+    let folder_changes = deps.folders.changes();
     if let Some(close) = apply_folder_entries(deps, &mut peer, incoming, rt, &claim).await {
         return SessionEnd {
             sent: close_after_cancel(&writer, &peer, rt, close).await,
@@ -644,7 +654,19 @@ async fn exchange(
         };
     }
     let publisher = tokio::spawn(peer.exchange.clone().run());
-    let end = steady_loop(writer, control.take_rx(), deps, rt, claim, peer, resyncs).await;
+    let end = steady_loop(
+        writer,
+        control.take_rx(),
+        deps,
+        rt,
+        claim,
+        peer,
+        SteadyWatches {
+            resyncs,
+            folder_changes,
+        },
+    )
+    .await;
     publisher.abort();
     end
 }
@@ -654,6 +676,11 @@ struct PeerSide {
     ever_shared: HashSet<FolderId>,
 }
 
+struct SteadyWatches {
+    resyncs: Option<broadcast::Receiver<DeviceId>>,
+    folder_changes: Option<watch::Receiver<u64>>,
+}
+
 async fn steady_loop(
     writer: FrameWriter,
     rx: Option<BoxRecv>,
@@ -661,7 +688,7 @@ async fn steady_loop(
     rt: &SessionRuntime,
     claim: ClaimHandle,
     mut peer: PeerSide,
-    mut resyncs: Option<broadcast::Receiver<DeviceId>>,
+    mut watches: SteadyWatches,
 ) -> SessionEnd {
     let mut end = SessionEnd::default();
     let remote = rt.remote;
@@ -779,12 +806,26 @@ async fn steady_loop(
                     }
                 }
             }
-            resync = next_resync(resyncs.as_mut(), &remote) => {
+            resync = next_resync(watches.resyncs.as_mut(), &remote) => {
                 if resync {
                     end.sent = close_after_cancel(&writer, &peer, rt, Close::Resync).await;
                     break;
                 }
-                resyncs = None;
+                watches.resyncs = None;
+            }
+            change = async {
+                match watches.folder_changes.as_mut() {
+                    Some(changes) => changes.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if change.is_ok()
+                    && let Some(close) =
+                        store_pending_vouches(deps, &mut peer, rt, &claim).await
+                {
+                    end.sent = close_after_cancel(&writer, &peer, rt, close).await;
+                    break;
+                }
             }
             close = rt.close_signal.wait() => {
                 end.sent = close_after_cancel(&writer, &peer, rt, close).await;
@@ -857,6 +898,55 @@ async fn race_actor_op<T>(
     }
 }
 
+async fn store_pending_vouches(
+    deps: &SessionDeps,
+    peer: &mut PeerSide,
+    rt: &SessionRuntime,
+    claim: &ClaimHandle,
+) -> Option<Close> {
+    let remote = peer.exchange.remote;
+    for (folder, entry) in peer.exchange.theirs_entries() {
+        if peer.ever_shared.contains(&folder)
+            || !entry.shared
+            || !deps.folders.shared(&remote, folder)
+        {
+            continue;
+        }
+        match store_vouches(deps, peer, rt, claim, folder, entry.vouches.clone()).await {
+            Ok(true) => return Some(Close::Resync),
+            Ok(false) => {}
+            Err(close) => return Some(close),
+        }
+    }
+    None
+}
+
+async fn store_vouches(
+    deps: &SessionDeps,
+    peer: &mut PeerSide,
+    rt: &SessionRuntime,
+    claim: &ClaimHandle,
+    folder: crate::model::FolderId,
+    vouches: Vec<crate::identity::Vouch>,
+) -> Result<bool, Close> {
+    let remote = peer.exchange.remote;
+    peer.ever_shared.insert(folder);
+    let before = deps.trust.revision();
+    if let Err(e) = deps.trust.store_vouches(folder, &remote, &vouches).await {
+        tracing::warn!("could not store vouches from {remote}: {e}");
+    }
+    if deps.trust.revision() != before {
+        let folders = deps.folders.clone();
+        let task = tokio::spawn(async move { folders.vouches_changed(&remote, folder).await });
+        match race_actor_op(rt, deps, claim, task).await {
+            Ok(Ok(changed)) => return Ok(changed),
+            Ok(Err(_)) => {}
+            Err(close) => return Err(close),
+        }
+    }
+    Ok(false)
+}
+
 async fn apply_folder_entries(
     deps: &SessionDeps,
     peer: &mut PeerSide,
@@ -869,25 +959,12 @@ async fn apply_folder_entries(
         let folder = entry.folder_id;
         let mut resync = false;
         if entry.shared && deps.folders.shared(&remote, folder) {
-            peer.ever_shared.insert(folder);
-            let before = deps.trust.revision();
-            if let Err(e) = deps
-                .trust
-                .store_vouches(folder, &remote, &entry.vouches)
-                .await
-            {
-                tracing::warn!("could not store vouches from {remote}: {e}");
+            match store_vouches(deps, peer, rt, claim, folder, entry.vouches.clone()).await {
+                Ok(changed) => resync = changed,
+                Err(close) => return Some(close),
             }
-            if deps.trust.revision() != before {
-                let folders = deps.folders.clone();
-                let task =
-                    tokio::spawn(async move { folders.vouches_changed(&remote, folder).await });
-                match race_actor_op(rt, deps, claim, task).await {
-                    Ok(Ok(changed)) => resync = changed,
-                    Ok(Err(_)) => {}
-                    Err(close) => return Some(close),
-                }
-            }
+        } else if entry.shared {
+            deps.folders.offer(&remote, &entry);
         }
         if peer.exchange.peer_entry(entry)
             && deps.folders.shared(&remote, folder)

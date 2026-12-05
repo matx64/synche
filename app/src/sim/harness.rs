@@ -1,10 +1,11 @@
 use super::holds::{self, Hold};
 use super::net::{Endpoint, SimNet};
 use crate::folder::pull_worker::PullWorker;
-use crate::folder::serve::{FolderFileServer, LocalFolderExchange};
+use crate::folder::serve::{FolderFileServer, LocalFolderExchange, open_servable};
 use crate::folder::{
     ApiCommand, FolderHandle, FolderMsg, FolderOptions, FolderRegistry, FolderSpec,
-    FolderStateKind, Puller, SpawnArgs, WallClock,
+    FolderStateKind, SpawnArgs, WallClock,
+    needs::{STATE_COPY, STATE_PULL},
 };
 use crate::identity::{DeviceKey, NoWhois, TrustStore, fresh_instance, now_unix_ms};
 use crate::model::{DeviceId, FolderId, Kind, POISON_FLOOR};
@@ -13,7 +14,7 @@ use crate::net::registry::SessionSet;
 use crate::net::session_types::CloseSignal;
 use crate::net::sim::Sabotage;
 use crate::store::{FileRow, Store, StoreLimits};
-use crate::util::hash::compute_hash_blocking;
+use crate::util::hash::{ContentHash, compute_hash_blocking};
 use crate::util::paths::RelativePath;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
@@ -381,6 +382,7 @@ impl Sim {
         let registry = FolderRegistry::new();
         let puller = PullWorker::new(store.clone(), registry.clone(), sessions.clone());
         let close_signal = CloseSignal::default();
+        let offers = Arc::new(crate::folder::serve::Offers::default());
         let endpoint = Endpoint {
             name: format!("node{node}"),
             device: key.id(),
@@ -391,6 +393,8 @@ impl Sim {
                 registry: registry.clone(),
                 store: store.clone(),
                 trust: trust.clone(),
+                offers: offers.clone(),
+                clock: self.nodes[node].clock.clone(),
             }),
             files: Arc::new(FolderFileServer {
                 store: store.clone(),
@@ -601,6 +605,15 @@ impl Sim {
                     .expect("needs")
                 {
                     let _ = write!(seen, ";need {} {} {}", need.path, need.state, need.attempts);
+                    if matches!(need.state.as_str(), STATE_PULL | STATE_COPY)
+                        && let Some(hash) = need.target.hash
+                        && self.hash_servable(index, *folder, hash).await
+                    {
+                        waiting.push(format!(
+                            "node {index} still waits for {} ({})",
+                            need.path, need.state
+                        ));
+                    }
                 }
                 for other in &self.nodes {
                     let progress = running
@@ -674,7 +687,79 @@ impl Sim {
         None
     }
 
+    async fn flush_actors(&mut self) {
+        let mut replies = Vec::new();
+        for (node_index, node) in self.nodes.iter().enumerate() {
+            let Some(handle) = node.running.as_ref().and_then(|r| r.handles.get(&FOLDER)) else {
+                continue;
+            };
+            let (reply, wait) = tokio::sync::oneshot::channel();
+            if handle.msgs.send(FolderMsg::Quiesce(reply)).await.is_ok() {
+                replies.push((node_index, wait));
+            }
+        }
+        for (node_index, wait) in replies {
+            if wait.await.is_err() {
+                self.note(format!("node {node_index} dropped quiesce"));
+            }
+        }
+    }
+
+    async fn hash_servable(&self, node: usize, folder: FolderId, hash: ContentHash) -> bool {
+        let Some(running) = self.nodes[node].running.as_ref() else {
+            return false;
+        };
+        let Some(handle) = running.handles.get(&folder) else {
+            return false;
+        };
+        if self.store_serves(running, handle, folder, &hash).await {
+            return true;
+        }
+        for (index, other) in self.nodes.iter().enumerate() {
+            if index == node {
+                continue;
+            }
+            let Some(other_running) = other.running.as_ref() else {
+                continue;
+            };
+            let Some(other_handle) = other_running.handles.get(&folder) else {
+                continue;
+            };
+            if !handle.ctx.shared(&other.device)
+                || !other_handle.ctx.shared(&self.nodes[node].device)
+                || !running.sessions.is_live(&other.device)
+            {
+                continue;
+            }
+            if self
+                .store_serves(other_running, other_handle, folder, &hash)
+                .await
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn store_serves(
+        &self,
+        running: &Running,
+        handle: &FolderHandle,
+        folder: FolderId,
+        hash: &ContentHash,
+    ) -> bool {
+        let Ok(candidates) = running.store.live_files_with_hash(folder, hash, 16).await else {
+            return false;
+        };
+        open_servable(&handle.ctx.root, hash, &candidates).is_some()
+    }
+
+    async fn wait_pending_commands(&mut self) {
+        self.flush_actors().await;
+    }
+
     pub async fn settle(&mut self) {
+        self.wait_pending_commands().await;
         let mut stable = 0;
         let mut step = FIRST_STEP_MS;
         let mut last = String::new();
@@ -761,6 +846,23 @@ impl Sim {
         std::fs::remove_dir_all(self.path(node, rel)).expect("remove dir");
         std::fs::write(self.path(node, rel), content).expect("write");
         self.touched(node, &[rel]);
+    }
+
+    pub fn replace_with_symlink(&mut self, node: usize, rel: &str, target: &str) {
+        self.note(format!("replace {node} {rel} with a symlink to {target}"));
+        std::fs::remove_dir_all(self.path(node, rel)).expect("remove dir");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, self.path(node, rel)).expect("symlink");
+        self.touched(node, &[rel]);
+    }
+
+    pub fn read_link(&self, node: usize, rel: &str) -> Option<String> {
+        #[cfg(unix)]
+        return std::fs::read_link(self.path(node, rel))
+            .ok()
+            .map(|target| target.to_string_lossy().into_owned());
+        #[cfg(not(unix))]
+        return None;
     }
 
     pub fn read(&self, node: usize, rel: &str) -> Option<String> {

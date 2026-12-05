@@ -38,6 +38,7 @@ impl Endpoint {
                 instance: self.instance,
                 ..SessionConfig::default()
             },
+            admitted: None,
         }
     }
 }

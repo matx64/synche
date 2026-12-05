@@ -81,8 +81,10 @@ impl Puller for PullWorker {
             skips.retain(|(skipped, _, from)| *skipped != folder || *from != peer);
         }
     }
+}
 
-    fn pending(&self) -> bool {
+impl PullWorker {
+    pub fn pending(&self) -> bool {
         self.state.pending.load(Ordering::SeqCst) > 0
     }
 }

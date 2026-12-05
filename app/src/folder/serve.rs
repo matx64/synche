@@ -10,15 +10,57 @@ use crate::net::transfer::FileServer;
 use crate::store::Store;
 use crate::util::hash::{ContentHash, FileSignature};
 use crate::util::paths::RelativePath;
+use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{broadcast, mpsc, watch};
 
 pub const OUTBOUND_BATCH_ROWS: usize = 1000;
 const OUTBOUND_BATCH_BYTES: usize = 1024 * 1024;
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const OFFER_CAP: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Offer {
+    pub folder_id: FolderId,
+    pub name_hint: String,
+    pub from: DeviceId,
+    pub at_ms: i64,
+}
+
+#[derive(Default)]
+pub struct Offers {
+    inner: StdMutex<BTreeMap<FolderId, Offer>>,
+}
+
+impl Offers {
+    pub fn record(&self, offer: Offer) {
+        if let Ok(mut inner) = self.inner.lock() {
+            if inner.len() >= OFFER_CAP && !inner.contains_key(&offer.folder_id) {
+                let oldest = *inner.keys().next().expect("offer cap check found no entry");
+                inner.remove(&oldest);
+            }
+            inner.insert(offer.folder_id, offer);
+        }
+    }
+
+    pub fn remove(&self, folder_id: FolderId) -> Option<Offer> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|mut inner| inner.remove(&folder_id))
+    }
+
+    pub fn list(&self) -> Vec<Offer> {
+        self.inner
+            .lock()
+            .map(|inner| inner.values().cloned().collect())
+            .unwrap_or_default()
+    }
+}
 
 pub struct FolderFileServer {
     pub store: Arc<Store>,
@@ -147,6 +189,8 @@ pub struct LocalFolderExchange {
     pub registry: Arc<FolderRegistry>,
     pub store: Arc<Store>,
     pub trust: Arc<TrustStore>,
+    pub offers: Arc<Offers>,
+    pub clock: Arc<dyn crate::folder::WallClock>,
 }
 
 pub(crate) async fn missing_key_accepted(
@@ -302,6 +346,18 @@ impl FolderExchange for LocalFolderExchange {
 
     fn resync_requests(&self) -> Option<broadcast::Receiver<DeviceId>> {
         Some(self.registry.resync_requests())
+    }
+
+    fn offer(&self, peer: &DeviceId, entry: &FolderState) {
+        if self.registry.get(entry.folder_id).is_some() {
+            return;
+        }
+        self.offers.record(Offer {
+            folder_id: entry.folder_id,
+            name_hint: entry.name_hint.clone(),
+            from: *peer,
+            at_ms: self.clock.now_ms(),
+        });
     }
 
     async fn outbound(

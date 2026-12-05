@@ -12,10 +12,10 @@
     </picture>
 </p>
 
-**Synche** is an open-source, peer-to-peer file synchronization tool that runs entirely on your local network — like Dropbox or Syncthing, but with no cloud, servers, or accounts.
+**Synche** is an open-source, peer-to-peer file synchronization tool that runs on your own network — like Dropbox or Syncthing, but with no cloud, servers, or accounts. Devices connect directly over encrypted QUIC, on your LAN, over Tailscale, or through static addresses.
 
 > [!WARNING]
-> Synche 0.0.x is alpha software and may diverge or lose edits. Use it only with copies of your data — never as the only copy of anything you care about.
+> Synche is alpha software and may diverge or lose edits. Use it only with copies of your data — never as the only copy of anything you care about.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://github.com/matx64/synche/releases/download/v0.0.6-alpha/ss-dark.png" />
@@ -25,12 +25,13 @@
 
 ## Features
 
--   **Local & peer-to-peer** — no cloud or internet dependency; files transfer directly between devices.
--   **Auto-discovery** — peers on the same network find each other over mDNS.
--   **Real-time sync** — a file watcher detects changes and propagates them instantly over TCP.
--   **Web GUI** — manage sync directories and watch live per-directory activity from the browser.
--   **Git aware** — respects `.gitignore` and always excludes `.git/`, so syncing repos is safe.
--   **Conflict resolution** — detect concurrent edits and create conflict copies you resolve in the GUI.
+-   **Peer-to-peer, end-to-end authenticated** — devices connect directly over QUIC with keys pinned to device identities; no cloud, no accounts, no plaintext on the wire.
+-   **Discovery that fits your network** — peers find each other over LAN mDNS, through Tailscale, or via static addresses.
+-   **Real-time sync** — a file watcher propagates changes within seconds; interrupted transfers resume.
+-   **Crash-safe by design** — every write is staged and swapped into place; a crash never corrupts a file it already synced.
+-   **Trust you control** — explicit pairing, per-folder vouches for new devices, instant revocation that closes sessions and drops shares.
+-   **Web GUI** — pair devices, create folders, accept offers, share, and resolve conflicts from the browser (`synche open`).
+-   **Conflict safety** — concurrent edits never overwrite each other; conflicts become named copies you resolve in the GUI.
 
 ## Getting Started
 

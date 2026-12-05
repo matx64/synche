@@ -637,20 +637,14 @@ impl FolderActor {
         } else {
             Vec::new()
         };
-        let rank = |row: &IndexRow| {
-            if !row.file.deleted {
-                1
-            } else if has_missing_ancestor(&row.file.path, &walk.replaced_dirs) {
-                0
-            } else {
-                2
-            }
-        };
+        let replaced = replaced_dirs(rows.iter().map(|row| &row.file));
         rows.sort_by(|a, b| {
-            rank(a).cmp(&rank(b)).then_with(|| match a.file.deleted {
-                false => a.file.path.as_str().cmp(b.file.path.as_str()),
-                true => std::cmp::Ordering::Equal,
-            })
+            replacement_rank(&a.file.path, a.file.deleted, &replaced)
+                .cmp(&replacement_rank(&b.file.path, b.file.deleted, &replaced))
+                .then_with(|| match a.file.deleted {
+                    false => a.file.path.as_str().cmp(b.file.path.as_str()),
+                    true => std::cmp::Ordering::Equal,
+                })
         });
         if (!walk.refresh.is_empty() || !walk.to_flag.is_empty())
             && let Ok(mut tx) = self.store.begin_folder_tx(self.folder_id()).await
@@ -1074,6 +1068,29 @@ fn has_missing_ancestor(path: &RelativePath, missing_dirs: &HashSet<RelativePath
         }
     }
     false
+}
+
+pub(crate) fn replaced_dirs<'a>(
+    rows: impl IntoIterator<Item = &'a FileInfo>,
+) -> HashSet<RelativePath> {
+    rows.into_iter()
+        .filter(|row| !row.deleted && row.kind != Kind::Dir)
+        .map(|row| row.path.clone())
+        .collect()
+}
+
+pub(crate) fn replacement_rank(
+    path: &RelativePath,
+    deleted: bool,
+    replaced: &HashSet<RelativePath>,
+) -> usize {
+    if !deleted {
+        1
+    } else if has_missing_ancestor(path, replaced) {
+        0
+    } else {
+        2
+    }
 }
 
 fn draw_error_message(error: super::actor::DrawError) -> String {

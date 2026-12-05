@@ -148,13 +148,26 @@ pub(crate) struct StubFoldersState {
 
 pub(crate) struct StubFolders {
     pub state: TokioMutex<StubFoldersState>,
+    changes: tokio::sync::watch::Sender<u64>,
+    offered: std::sync::Mutex<Vec<(DeviceId, FolderId)>>,
 }
 
 impl StubFolders {
     pub fn new() -> Arc<Self> {
+        let (changes, _) = tokio::sync::watch::channel(0u64);
         Arc::new(Self {
             state: TokioMutex::new(StubFoldersState::default()),
+            changes,
+            offered: std::sync::Mutex::new(Vec::new()),
         })
+    }
+
+    pub async fn bump(&self) {
+        self.changes.send_modify(|revision| *revision += 1);
+    }
+
+    pub async fn offered(&self) -> Vec<(DeviceId, FolderId)> {
+        self.offered.lock().expect("offered lock").clone()
     }
 
     pub async fn share_with(&self, peer: DeviceId, folder: FolderId) {
@@ -197,6 +210,17 @@ impl FolderExchange for StubFolders {
             Ok(state) => state.shared.contains(&(*peer, folder)),
             Err(_) => false,
         }
+    }
+
+    fn offer(&self, peer: &DeviceId, entry: &FolderState) {
+        self.offered
+            .lock()
+            .expect("offered lock")
+            .push((*peer, entry.folder_id));
+    }
+
+    fn changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.changes.subscribe())
     }
 
     async fn outbound(
@@ -496,6 +520,7 @@ pub(crate) fn session_deps(
         sessions: node.sessions.clone(),
         close_signal: node.close_signal.clone(),
         config: node.config(),
+        admitted: None,
     }
 }
 

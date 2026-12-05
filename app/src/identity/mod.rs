@@ -13,8 +13,8 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 
 pub use trust::{
-    Admission, ConnPath, NoWhois, PairingRequests, PendingRequest, RecordOutcome, TailscaleNode,
-    TailscaleWhois, TrustError, TrustStore,
+    Admission, ConnPath, NoWhois, PairingRequests, PendingRequest, RecordOutcome, Settings,
+    TailscaleNode, TailscaleWhois, TrustError, TrustStore, classify_addr,
 };
 
 pub const DEVICE_KEY_FILE: &str = "device.key";

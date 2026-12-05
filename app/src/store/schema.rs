@@ -144,4 +144,10 @@ CREATE TABLE IF NOT EXISTS device_seen (
   last_addr     TEXT,
   tailscale_id  TEXT
 );
+
+CREATE TABLE IF NOT EXISTS shares (
+  folder_id BLOB NOT NULL,
+  device    BLOB NOT NULL,
+  PRIMARY KEY (folder_id, device)
+);
 ";

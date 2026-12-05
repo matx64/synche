@@ -225,6 +225,51 @@ async fn test_wire_session() {
         );
         drop(node);
     }
+    {
+        let (node, mut peer, session, _link, folders, _files) = session_pair(remote).await;
+        node.hold_folder(PEER_FOLDER, 1, 1).await;
+        peer.send_folders(&Folders {
+            folders: vec![FolderState {
+                vouches: vec![crate::identity::Vouch {
+                    device: DeviceId::from_bytes([0x44; 32]),
+                    revoked: false,
+                }],
+                ..peer_folder_entry(2, 2, None)
+            }],
+            more: false,
+            partial: false,
+        })
+        .await;
+        let mut offered = false;
+        for _ in 0..50 {
+            if folders
+                .offered()
+                .await
+                .iter()
+                .any(|(peer, folder)| *peer == remote && *folder == PEER_FOLDER)
+            {
+                offered = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(offered, "the unshared entry became an offer");
+        folders.share_with(remote, PEER_FOLDER).await;
+        folders.bump().await;
+        let mut stored = Vec::new();
+        for _ in 0..50 {
+            stored = node.store.vouches_for(PEER_FOLDER).await.expect("vouches");
+            if !stored.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            !stored.is_empty(),
+            "a share accepted after the greeting replays the peer's vouches"
+        );
+        drop((node, peer, session));
+    }
     for (violations, stall, expected) in
         [(3, false, Close::ProtocolError), (0, true, Close::Shutdown)]
     {
@@ -954,6 +999,7 @@ async fn test_wire_session() {
             sessions: node.sessions.clone(),
             close_signal: node.close_signal.clone(),
             config: node.config(),
+            admitted: None,
         };
         let _session = tokio::spawn(crate::net::session::run(
             Arc::new(sim.acceptor),
