@@ -13,6 +13,7 @@ app/src/
 ├── folder/            one actor per folder: scan, apply, author, pull, commit, marker,
 │                      ignore, watch, serve, resets, pull worker
 ├── store/             SQLite (sqlx): files, needs, progress, replica records, sent progress
+├── git/               repo detection and boundaries, git version probe
 ├── model/             FileInfo, Version vectors, replica records, hostile-peer rules
 ├── util/              paths (conflict names, z-base-32 ids), BLAKE3 hashing, dirs, logging
 ├── http/              axum server: Host/Origin guard, token gate, JSON API, SSE, GUI
@@ -31,6 +32,10 @@ app/src/
 6. Run until a signal or a fatal error; shut down in reverse order and mark the store clean.
 
 Folder actors own their folder's disk and store rows. Sessions, the HTTP layer, and file serving only read from them. Remote batches enter an actor through its mailbox; local changes enter through coalesced watcher hints; the pull worker fetches missing content from peers. Conflicts materialize as `<stem>_CONFLICT_<ms>_<device-short>_<rand>.<ext>` copies — the system never overwrites a losing edit.
+
+## Git repositories
+
+Nothing under a `.git` directory, and no `.git` file, is ever file-synced. A directory with a `.git` directory is an ordinary repo: its working tree syncs. A linked worktree or a submodule inside a folder (a `.git` file pointing into `worktrees/` or `modules/`) is a boundary that this device does not sync; rows that synced before are frozen, not deleted. Bare repositories are excluded with a folder warning. At startup Synche probes for git 2.48 or newer; without it nothing is written under `.git` and `/api/info` carries a warning. Git data transport is not implemented yet ([design §15](design/0001-core-v1.md#15-git-model-phase-3)).
 
 ## Trust model
 
