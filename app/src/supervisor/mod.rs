@@ -206,7 +206,7 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
     let deps = SupDeps {
         device: key.id(),
         device_name: device_name.clone(),
-        instance: fresh_instance(),
+        instance: fresh_instance()?,
         store: store.clone(),
         trust: trust.clone(),
         registry: registry.clone(),

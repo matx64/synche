@@ -181,7 +181,10 @@ async fn test_wire_codec() {
         .await;
         let mut healthy_peer = RawPeer::open(&healthy_sim.dialer).await;
         healthy_peer
-            .handshake(&hello_for("healthy", fresh_instance()))
+            .handshake(&hello_for(
+                "healthy",
+                fresh_instance().expect("instance id"),
+            ))
             .await;
 
         let (node, mut peer, session, _link) = start_row(0xA9).await;

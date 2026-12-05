@@ -335,19 +335,28 @@ async fn tailscale_localapi_parsers() {
     assert!(probe_candidates(None, peers.iter()).is_empty());
 
     let prober = std::sync::Arc::new(
-        NetEndpoint::bind_with(&DeviceKey::generate(), &EndpointOptions::new(0))
-            .await
-            .unwrap(),
+        NetEndpoint::bind_with(
+            &DeviceKey::generate().expect("device key"),
+            &EndpointOptions::new(0),
+        )
+        .await
+        .unwrap(),
     );
     let owner = std::sync::Arc::new(
-        NetEndpoint::bind_with(&DeviceKey::generate(), &EndpointOptions::new(0))
-            .await
-            .unwrap(),
+        NetEndpoint::bind_with(
+            &DeviceKey::generate().expect("device key"),
+            &EndpointOptions::new(0),
+        )
+        .await
+        .unwrap(),
     );
     let impostor = std::sync::Arc::new(
-        NetEndpoint::bind_with(&DeviceKey::generate(), &EndpointOptions::new(0))
-            .await
-            .unwrap(),
+        NetEndpoint::bind_with(
+            &DeviceKey::generate().expect("device key"),
+            &EndpointOptions::new(0),
+        )
+        .await
+        .unwrap(),
     );
     let owner_addr = owner.local_socket().unwrap();
     let impostor_addr = impostor.local_socket().unwrap();
@@ -369,9 +378,12 @@ async fn tailscale_localapi_parsers() {
         "a dial to an address owned by another key classifies as wrong-key: {wrong}"
     );
     let clean_dialer = std::sync::Arc::new(
-        NetEndpoint::bind_with(&DeviceKey::generate(), &EndpointOptions::new(0))
-            .await
-            .unwrap(),
+        NetEndpoint::bind_with(
+            &DeviceKey::generate().expect("device key"),
+            &EndpointOptions::new(0),
+        )
+        .await
+        .unwrap(),
     );
     timeout(
         Duration::from_secs(5),

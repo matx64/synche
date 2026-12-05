@@ -100,7 +100,7 @@ pub(crate) async fn test_node_with_parts(
     TestNode {
         _dirs: dirs,
         key,
-        instance: fresh_instance(),
+        instance: fresh_instance().expect("instance id"),
         store,
         trust,
         sessions,
@@ -112,8 +112,7 @@ impl TestNode {
     pub fn config(&self) -> SessionConfig {
         SessionConfig {
             device_name: "test-node".to_string(),
-            instance: self.instance,
-            ..SessionConfig::default()
+            ..SessionConfig::new(self.instance)
         }
     }
 
@@ -564,8 +563,11 @@ pub(crate) async fn pair_on_node(
     let sim = pair();
     let session = spawn_acceptor(node, sim.acceptor, remote, folders.clone(), files.clone()).await;
     let mut peer = RawPeer::open(&sim.dialer).await;
-    peer.handshake(&hello_for("raw-peer", fresh_instance()))
-        .await;
+    peer.handshake(&hello_for(
+        "raw-peer",
+        fresh_instance().expect("instance id"),
+    ))
+    .await;
     (peer, session, sim.dialer, folders, files)
 }
 
@@ -579,8 +581,11 @@ pub(crate) async fn prepared_session(
     let sim = pair();
     let session = spawn_acceptor(node, sim.acceptor, remote, folders.clone(), files.clone()).await;
     let mut peer = RawPeer::open(&sim.dialer).await;
-    peer.handshake(&hello_for("raw-peer", fresh_instance()))
-        .await;
+    peer.handshake(&hello_for(
+        "raw-peer",
+        fresh_instance().expect("instance id"),
+    ))
+    .await;
     (peer, session, sim.dialer, files)
 }
 

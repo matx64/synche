@@ -90,7 +90,7 @@ Folder shares live in the store (`shares` table) and in each folder ctx (`set_sh
 ### Key single sources (do not fork)
 
 - Std lock poisoning: `util::sync` (`locked` / `reading` / `writing`) recovers the guard; critical sections stay plain in-memory mutation. No `lock().expect`, `lock().unwrap`, or silent skip on poison.
-- `unwrap` / `expect` on runtime paths: only for cases that cannot fail, as `expect("<why>")`; input, I/O and peer data return errors.
+- `unwrap` / `expect` on runtime paths: only for cases that cannot fail, as `expect("<why>")`; input, I/O and peer data return errors. A failing OS random source is an error too: fatal at startup (`KeyError::Entropy`), a 500 over HTTP.
 - Conflict copy names: `util::paths::conflict_file_name` / `is_conflict_file` / `conflict_origin`.
 - Content hash + signature retry: `util::hash`.
 - Version compare/merge and the hostile-peer rules: `model`.

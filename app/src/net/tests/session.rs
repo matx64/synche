@@ -83,7 +83,7 @@ async fn test_wire_session() {
     {
         let node = test_node().await;
         let (mut peer, session, _link, _folders, _files) = open_session(&node, remote).await;
-        let mut hello = hello_for("raw-peer", fresh_instance());
+        let mut hello = hello_for("raw-peer", fresh_instance().expect("instance id"));
         hello.protocol = 2;
         peer.send_hello(&hello).await;
         assert_eq!(
@@ -630,7 +630,7 @@ async fn test_wire_session() {
             .mark_records_sent(&remote, records_id, 5)
             .await
             .expect("seed records_sent");
-        let mut hello = hello_for("raw-peer", fresh_instance());
+        let mut hello = hello_for("raw-peer", fresh_instance().expect("instance id"));
         hello.replicas_have = Some((records_id, 7));
         peer.send_hello(&hello).await;
         let mut replicas = None;
@@ -691,8 +691,11 @@ async fn test_wire_session() {
             vec![batch],
         )
         .await;
-        peer.send_hello(&hello_for("raw-peer", fresh_instance()))
-            .await;
+        peer.send_hello(&hello_for(
+            "raw-peer",
+            fresh_instance().expect("instance id"),
+        ))
+        .await;
         peer.read_peer_exchange().await;
         let mut entry = peer_folder_entry(8, 1, None);
         entry.paused = true;
@@ -720,8 +723,11 @@ async fn test_wire_session() {
             vec![batch],
         )
         .await;
-        peer.send_hello(&hello_for("raw-peer", fresh_instance()))
-            .await;
+        peer.send_hello(&hello_for(
+            "raw-peer",
+            fresh_instance().expect("instance id"),
+        ))
+        .await;
         peer.read_peer_exchange().await;
         let mut entry = peer_folder_entry(8, 1, None);
         entry.shared = false;
@@ -748,8 +754,11 @@ async fn test_wire_session() {
             Vec::new(),
         )
         .await;
-        peer.send_hello(&hello_for("raw-peer", fresh_instance()))
-            .await;
+        peer.send_hello(&hello_for(
+            "raw-peer",
+            fresh_instance().expect("instance id"),
+        ))
+        .await;
         peer.read_peer_exchange().await;
         peer.send_folders(&Folders {
             folders: vec![peer_folder_entry(8, 1, None)],
@@ -805,8 +814,11 @@ async fn test_wire_session() {
             Vec::new(),
         )
         .await;
-        peer.send_hello(&hello_for("raw-peer", fresh_instance()))
-            .await;
+        peer.send_hello(&hello_for(
+            "raw-peer",
+            fresh_instance().expect("instance id"),
+        ))
+        .await;
         let mut got = 0usize;
         loop {
             let (tag, payload) = peer.recv_frame().await.expect("exchange frame");
@@ -840,7 +852,7 @@ async fn test_wire_session() {
             Vec::new(),
         )
         .await;
-        let mut hello = hello_for("raw-peer", fresh_instance());
+        let mut hello = hello_for("raw-peer", fresh_instance().expect("instance id"));
         hello.replicas_have = Some((before, 50));
         peer.send_hello(&hello).await;
         peer.read_peer_exchange().await;
@@ -862,8 +874,11 @@ async fn test_wire_session() {
             Vec::new(),
         )
         .await;
-        peer.send_hello(&hello_for("raw-peer", fresh_instance()))
-            .await;
+        peer.send_hello(&hello_for(
+            "raw-peer",
+            fresh_instance().expect("instance id"),
+        ))
+        .await;
         peer.read_peer_exchange().await;
         peer.send_folders(&Folders {
             folders: vec![peer_folder_entry(8, 1, Some((7, 150)))],
@@ -897,8 +912,11 @@ async fn test_wire_session() {
         });
         let session = spawn_acceptor(&node, sim.acceptor, remote, folders.clone(), files).await;
         let mut peer = RawPeer::open(&sim.dialer).await;
-        peer.send_hello(&hello_for("raw-peer", fresh_instance()))
-            .await;
+        peer.send_hello(&hello_for(
+            "raw-peer",
+            fresh_instance().expect("instance id"),
+        ))
+        .await;
         peer.read_peer_exchange().await;
         peer.send_folders(&Folders {
             folders: vec![peer_folder_entry(8, 1, None)],
@@ -981,7 +999,7 @@ async fn test_wire_session() {
     }
     {
         let node = test_node().await;
-        let burst_remote = DeviceKey::generate().id();
+        let burst_remote = DeviceKey::generate().expect("device key").id();
         node.trust
             .pair(burst_remote, "raw-peer")
             .await
@@ -1008,8 +1026,11 @@ async fn test_wire_session() {
             deps,
         ));
         let mut peer = RawPeer::open(&sim.dialer).await;
-        peer.send_hello(&hello_for("raw-peer", fresh_instance()))
-            .await;
+        peer.send_hello(&hello_for(
+            "raw-peer",
+            fresh_instance().expect("instance id"),
+        ))
+        .await;
         peer.read_peer_exchange().await;
         peer.send_folders(&Folders {
             folders: vec![peer_folder_entry(7, 1, None)],
@@ -1065,8 +1086,11 @@ async fn test_wire_session() {
             Vec::new(),
         )
         .await;
-        peer.send_hello(&hello_for("raw-peer", fresh_instance()))
-            .await;
+        peer.send_hello(&hello_for(
+            "raw-peer",
+            fresh_instance().expect("instance id"),
+        ))
+        .await;
         peer.read_peer_exchange().await;
         let entry = FolderState {
             folder_id: UNSHARED_FOLDER,
@@ -1120,8 +1144,11 @@ async fn test_wire_session() {
             ..crate::net::sim::Sabotage::default()
         });
         let mut peer = RawPeer::open(&sim.dialer).await;
-        peer.send_hello(&hello_for("raw-peer", fresh_instance()))
-            .await;
+        peer.send_hello(&hello_for(
+            "raw-peer",
+            fresh_instance().expect("instance id"),
+        ))
+        .await;
         peer.read_peer_exchange().await;
         peer.send_folders(&Folders {
             folders: vec![peer_folder_entry(7, 1, None)],

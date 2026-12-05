@@ -13,7 +13,7 @@ use super::transfer::{DepsForStreams, dispatch_stream};
 pub use super::transfer::{
     FileServer, MAX_INBOUND_TRANSFERS, PullError, STREAM_FILE, STREAM_GIT, STREAM_PING, pull,
 };
-use crate::identity::{Admission, ConnPath, TrustStore, fresh_instance, now_unix_ms};
+use crate::identity::{Admission, ConnPath, TrustStore, now_unix_ms};
 use crate::model::{DeviceId, FolderId};
 use crate::store::{Store, VerifiedRecord};
 use crate::util::sync::MutexExt;
@@ -42,13 +42,13 @@ pub struct SessionConfig {
     pub path: ConnPath,
 }
 
-impl Default for SessionConfig {
-    fn default() -> Self {
+impl SessionConfig {
+    pub fn new(instance: [u8; 16]) -> Self {
         Self {
             device_name: String::new(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             capabilities: 0,
-            instance: fresh_instance(),
+            instance,
             path: ConnPath::Unknown,
         }
     }

@@ -54,7 +54,7 @@ async fn test_http() -> TestHttp {
     let home = root.join("home");
     std::fs::create_dir_all(&data).expect("data dir");
     std::fs::create_dir_all(&home).expect("home dir");
-    let key = DeviceKey::generate();
+    let key = DeviceKey::generate().expect("device key");
     let device = key.id();
     let store = Arc::new(
         Store::open(
@@ -80,6 +80,7 @@ async fn test_http() -> TestHttp {
     let deps = SupDeps {
         device,
         device_name: "test-node".to_string(),
+        instance: [1; 16],
         store: store.clone(),
         trust: trust.clone(),
         registry: registry.clone(),
@@ -545,7 +546,7 @@ async fn test_token_tickets() {
 async fn test_api_contract() {
     let env = test_http().await;
     let router = &env.router;
-    let peer = DeviceKey::generate();
+    let peer = DeviceKey::generate().expect("device key");
     let peer_id = peer.id();
     let peer_text = crate::util::paths::device_id_text(peer_id);
     let paired = send(
@@ -560,7 +561,7 @@ async fn test_api_contract() {
     .await;
     assert_eq!(paired.status(), StatusCode::OK);
     assert!(env.state.trust.is_trusted(&peer_id));
-    let other = DeviceKey::generate();
+    let other = DeviceKey::generate().expect("device key");
     let other_id = other.id();
     let other_text = crate::util::paths::device_id_text(other_id);
     env.state
@@ -657,7 +658,7 @@ async fn test_api_contract() {
     assert!(!shares_left.contains(&other_id));
     let ctx = env.state.registry.get(folder_id).expect("docs ctx");
     assert!(!ctx.shared(&other_id));
-    let offerer = DeviceKey::generate();
+    let offerer = DeviceKey::generate().expect("device key");
     let offerer_id = offerer.id();
     let offered_id = 0x9u128 << 124 | 0x2u128;
     env.state.offers.record(crate::folder::serve::Offer {
