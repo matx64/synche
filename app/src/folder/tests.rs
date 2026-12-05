@@ -1207,6 +1207,13 @@ async fn run_t6_row(name: &str) {
                 assert_eq!(edited.hash, Some(hash(b"OLD")));
                 assert!(env.actor.item_errors.contains_key(&edited.path));
                 assert!(env.stored_file("fresh.txt").await.is_some());
+                let issued = env.store.issued_max().await;
+                env.settle().await;
+                assert_eq!(
+                    env.store.issued_max().await,
+                    issued,
+                    "a row that cannot be authored draws no counter"
+                );
 
                 for content in [b"MINE".as_slice(), b"THEIRS"] {
                     let mut remote = env.file(
@@ -1234,6 +1241,24 @@ async fn run_t6_row(name: &str) {
                 assert_eq!(env.disk_bytes(copy.as_str()), b"COPY".to_vec());
                 assert!(!env.stored_file(copy.as_str()).await.expect("row").deleted);
                 assert!(env.actor.item_errors.contains_key(&copy));
+
+                let displaced = env.abs("displaced");
+                std::fs::write(&displaced, b"DISPLACED").expect("displaced");
+                env.actor.ctx.take_hints();
+                let mut bs = BatchState::new();
+                env.actor
+                    .keep_displaced(&displaced, &origin, &full, &mut bs)
+                    .await;
+                let hinted: Vec<RelativePath> =
+                    env.actor.ctx.take_hints().paths.into_iter().collect();
+                assert_eq!(
+                    hinted.len(),
+                    1,
+                    "the unindexed copy is scheduled for a scan"
+                );
+                env.actor.run_scan(Some(hinted.clone())).await;
+                let kept = env.stored_file(hinted[0].as_str()).await.expect("copy row");
+                assert_eq!(kept.hash, Some(hash(b"DISPLACED")));
             })
             .await
         }

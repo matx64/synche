@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::apply::{BatchState, IndexRow};
-use super::author::Recheck;
+use super::author::{DrawFail, Recheck};
 use super::commit;
 use super::ignore::IgnoreRules;
 use super::marker;
@@ -610,15 +610,15 @@ impl FolderActor {
             .as_ref()
             .map(|row| row.file.version.clone())
             .unwrap_or_else(|| copy_row.version.clone());
-        let (replica, counter) = self.take_draw_or_error().await.ok()?;
         let mut new_row = copy_row.clone();
         new_row.path = origin.clone();
-        new_row.version = match base.author(replica, counter) {
+        new_row.version = match self.author_version(&base).await {
             Ok(version) => version,
-            Err(full) => {
-                self.item_errors.insert(origin.clone(), full.to_string());
+            Err(error @ DrawFail::Full) => {
+                self.item_errors.insert(origin.clone(), error.to_message());
                 return None;
             }
+            Err(_) => return None,
         };
         new_row.modified_by = self.device;
         commit::prepare_staged(&staged.path, &new_row).ok()?;

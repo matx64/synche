@@ -213,6 +213,10 @@ impl Version {
         Version(out).capped()
     }
 
+    pub fn has_room_for(&self, replica: Option<ReplicaId>) -> bool {
+        self.0.len() < MAX_AXES || replica.is_some_and(|replica| self.0.contains_key(&replica))
+    }
+
     pub fn has_poisoned_counter(&self) -> bool {
         self.0.values().any(|c| *c >= POISON_FLOOR)
     }

@@ -690,6 +690,7 @@ impl FolderActor {
         mtime_ns: i64,
         size: u64,
     ) -> Result<FileInfo, DrawFail> {
+        self.require_room(base_version).await?;
         let (replica, counter) = self.draw_author().await.map_err(draw_fail)?;
         let version = base_version
             .author(replica, counter)
@@ -720,6 +721,7 @@ impl FolderActor {
         kind: Kind,
         base_version: &Version,
     ) -> Result<FileInfo, DrawFail> {
+        self.require_room(base_version).await?;
         let (replica, counter) = self.draw_author().await.map_err(draw_fail)?;
         let version = base_version
             .author(replica, counter)

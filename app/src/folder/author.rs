@@ -1,5 +1,4 @@
 use crate::folder::sys::{StatInfo, lstat};
-use crate::model::ReplicaId;
 use crate::model::{FileInfo, Kind, Version, VersionFull};
 use crate::util::hash::{ContentHash, FileSignature, compute_hash_blocking};
 use crate::util::paths::RelativePath;
@@ -130,18 +129,15 @@ impl FolderActor {
             }
             None => None,
         };
-        let (replica, counter) = self.take_draw_or_error().await?;
+        let existing = self.read_row(path, bs).await;
+        let base = existing
+            .as_ref()
+            .map(|row| row.file.version.clone())
+            .unwrap_or_default();
+        let version = self.author_version(&base).await?;
         match present {
             Some((stat, content)) => {
-                let existing = self.read_row(path, bs).await;
-                let version = existing
-                    .as_ref()
-                    .map(|row| row.file.version.clone())
-                    .unwrap_or_default();
                 let kind = content_kind(&content);
-                let version = version
-                    .author(replica, counter)
-                    .map_err(|_| DrawFail::Full)?;
                 let (hash, symlink_target, executable) = match &content {
                     DiskContent::Regular { hash, executable } => (Some(*hash), None, *executable),
                     DiskContent::Directory => (None, None, false),
@@ -163,15 +159,7 @@ impl FolderActor {
                 Ok(IndexRow::from_parts(file, Some(stat.sig()), false))
             }
             None => {
-                let existing = self.read_row(path, bs).await;
-                let version = existing
-                    .as_ref()
-                    .map(|row| row.file.version.clone())
-                    .unwrap_or_default();
                 let kind = existing.map(|row| row.file.kind).unwrap_or(Kind::File);
-                let version = version
-                    .author(replica, counter)
-                    .map_err(|_| DrawFail::Full)?;
                 let file = FileInfo {
                     path: path.clone(),
                     kind,
@@ -283,13 +271,10 @@ impl FolderActor {
         mtime_ns: i64,
         size: u64,
     ) -> Result<FileInfo, String> {
-        let (replica, counter) = self
-            .take_draw_or_error()
+        let version = self
+            .author_version(base_version)
             .await
             .map_err(|e| e.to_message())?;
-        let version = base_version
-            .author(replica, counter)
-            .map_err(|full| full.to_string())?;
         let (hash, symlink_target, executable) = match content {
             DiskContent::Regular { hash, executable } => (Some(*hash), None, *executable),
             DiskContent::Directory => (None, None, false),
@@ -310,14 +295,26 @@ impl FolderActor {
         })
     }
 
-    pub(crate) async fn take_draw_or_error(&mut self) -> Result<(ReplicaId, u64), DrawFail> {
-        if let Some(drawn) = self.cached_draw.take() {
-            return Ok(drawn);
+    pub(crate) async fn require_room(&self, base: &Version) -> Result<(), DrawFail> {
+        if base.has_room_for(self.store.replica().await) {
+            Ok(())
+        } else {
+            Err(DrawFail::Full)
         }
-        match self.draw_author().await {
-            Ok(drawn) => Ok(drawn),
-            Err(super::actor::DrawError::Holdoff) => Err(DrawFail::Holdoff),
-            Err(super::actor::DrawError::Store(e)) => Err(DrawFail::Other(e.to_string())),
-        }
+    }
+
+    pub(crate) async fn author_version(&mut self, base: &Version) -> Result<Version, DrawFail> {
+        self.require_room(base).await?;
+        let (replica, counter) = match self.cached_draw.take() {
+            Some(drawn) => drawn,
+            None => match self.draw_author().await {
+                Ok(drawn) => drawn,
+                Err(super::actor::DrawError::Holdoff) => return Err(DrawFail::Holdoff),
+                Err(super::actor::DrawError::Store(e)) => {
+                    return Err(DrawFail::Other(e.to_string()));
+                }
+            },
+        };
+        base.author(replica, counter).map_err(|_| DrawFail::Full)
     }
 }
