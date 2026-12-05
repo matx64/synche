@@ -2,6 +2,7 @@ app/src/cli.rs 0
 app/src/model 2
 app/src/util 1
 app/src/folder 3
+app/src/git 1
 app/src/store 1
 app/src/config 1
 app/src/net 2
@@ -9,4 +10,4 @@ app/src/identity 1
 app/src/discovery 1
 app/src/sim 2
 app/src/http 3
-total 17
+total 18

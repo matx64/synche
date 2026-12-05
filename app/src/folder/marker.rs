@@ -1,4 +1,5 @@
 use crate::folder::sys::{DirHandle, StatInfo, lstat};
+use crate::git::GitCapability;
 use crate::model::FolderId;
 use crate::store::{FolderRow, Store, StoreError};
 use serde::{Deserialize, Serialize};
@@ -8,7 +9,6 @@ use std::path::{Path, PathBuf};
 
 pub const MARKER_DIR: &str = ".synche";
 pub const MARKER_FILE: &str = "folder.toml";
-const GIT_MIN_VERSION: (u32, u32) = (2, 48);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Marker {
@@ -266,13 +266,13 @@ pub(crate) fn random_u64() -> Option<u64> {
     Some(if value == 0 { 1 } else { value })
 }
 
-pub fn write_exclude_line(root: &Path) {
+pub fn write_exclude_line(root: &Path, git: GitCapability) {
+    if !git.supported() {
+        return;
+    }
     let Some((work_tree, common_dir)) = git_layout(root) else {
         return;
     };
-    if !git_version_at_least(GIT_MIN_VERSION) {
-        return;
-    }
     let Ok(canonical_root) = root.canonicalize() else {
         return;
     };
@@ -331,27 +331,4 @@ fn git_layout(root: &Path) -> Option<(PathBuf, PathBuf)> {
         PathBuf::from(work_tree).canonicalize().ok()?,
         PathBuf::from(common_dir),
     ))
-}
-
-fn git_version_at_least(want: (u32, u32)) -> bool {
-    let Some(output) = std::process::Command::new("git")
-        .arg("--version")
-        .output()
-        .ok()
-    else {
-        return false;
-    };
-    let text = String::from_utf8_lossy(&output.stdout);
-    let Some(number) = text.split_whitespace().last() else {
-        return false;
-    };
-    let mut parts = number.split('.');
-    let Some(major) = parts.next().and_then(|p| p.parse::<u32>().ok()) else {
-        return false;
-    };
-    let minor = parts
-        .next()
-        .and_then(|p| p.parse::<u32>().ok())
-        .unwrap_or(0);
-    (major, minor) >= want
 }

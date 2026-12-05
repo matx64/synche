@@ -2,6 +2,7 @@ use crate::folder::pull_worker::PullWorker;
 use crate::folder::{
     FolderHandle, FolderOptions, FolderRegistry, FolderSpec, SpawnArgs, WallClock,
 };
+use crate::git::GitCapability;
 use crate::identity::TrustStore;
 use crate::model::DeviceId;
 use crate::net::registry::SessionSet;
@@ -53,6 +54,7 @@ pub struct SupDeps {
     pub sessions: Arc<SessionSet>,
     pub puller: Arc<PullWorker>,
     pub holdoff: Arc<AtomicBool>,
+    pub git: GitCapability,
     pub clock: Arc<dyn WallClock>,
     pub start_watcher: bool,
     pub mailbox: usize,
@@ -252,6 +254,7 @@ async fn spawn_folder_actor(
             puller: Some(deps.puller.clone()),
             clock: deps.clock.clone(),
             holdoff: deps.holdoff.clone(),
+            git: deps.git,
             ..FolderOptions::default()
         },
         mailbox: deps.mailbox,

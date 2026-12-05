@@ -20,6 +20,7 @@ pub use serve::{FolderFileServer, LocalFolderExchange, Offer, Offers};
 #[cfg(test)]
 mod tests;
 
+use crate::git::{GitCapability, Repo};
 use crate::model::{DeviceId, FolderId};
 use crate::util::paths::RelativePath;
 use crate::util::sync::{MutexExt, RwLockExt};
@@ -173,6 +174,7 @@ pub struct FolderCtx {
     _status_rx: tokio_watch::Receiver<FolderStatus>,
     pub shared_with: StdRwLock<HashSet<DeviceId>>,
     hints: StdMutex<HintBuffer>,
+    repos: StdRwLock<Vec<Repo>>,
     watch_limit: AtomicBool,
     changes: std::sync::OnceLock<tokio_watch::Sender<u64>>,
 }
@@ -208,6 +210,7 @@ impl FolderCtx {
             _status_rx: status_rx,
             shared_with: StdRwLock::new(HashSet::new()),
             hints: StdMutex::new(HintBuffer::default()),
+            repos: StdRwLock::new(Vec::new()),
             watch_limit: AtomicBool::new(false),
             changes: std::sync::OnceLock::new(),
         })
@@ -232,6 +235,16 @@ impl FolderCtx {
 
     pub fn take_hints(&self) -> HintBuffer {
         std::mem::take(&mut *self.hints.locked())
+    }
+
+    pub fn repos(&self) -> Vec<Repo> {
+        self.repos.reading().clone()
+    }
+
+    pub(crate) fn update_repos(&self, stale: impl Fn(&Repo) -> bool, found: Vec<Repo>) {
+        let mut repos = self.repos.writing();
+        repos.retain(|repo| !stale(repo) && !found.iter().any(|new| new.path == repo.path));
+        repos.extend(found);
     }
 
     pub fn note_watch_limit(&self) {
@@ -317,6 +330,7 @@ pub struct FolderOptions {
     pub clock: Arc<dyn WallClock>,
     pub puller: Option<Arc<dyn Puller>>,
     pub holdoff: Arc<AtomicBool>,
+    pub git: GitCapability,
 }
 
 impl Default for FolderOptions {
@@ -329,6 +343,7 @@ impl Default for FolderOptions {
             clock: Arc::new(SystemClock),
             puller: None,
             holdoff: Arc::new(AtomicBool::new(false)),
+            git: GitCapability::default(),
         }
     }
 }
@@ -471,13 +486,9 @@ pub fn spawn(args: SpawnArgs) -> FolderHandle {
 }
 
 pub fn is_permanently_excluded(rel: &RelativePath) -> bool {
-    let mut components = rel.as_str().split('/');
-    if components.next() == Some(".synche") {
-        return true;
-    }
-    rel.as_str().split('/').any(|c| c == ".git")
-}
-
-pub fn is_bare_repository(dir: &std::path::Path) -> bool {
-    dir.join("HEAD").is_file() && dir.join("objects").is_dir() && dir.join("refs").is_dir()
+    rel.as_str()
+        .split('/')
+        .next()
+        .is_some_and(|first| crate::git::resolves_to(first.as_ref(), marker::MARKER_DIR))
+        || crate::git::is_never_synced(rel)
 }

@@ -1,6 +1,7 @@
 pub mod config;
 pub mod discovery;
 pub mod folder;
+pub mod git;
 pub mod http;
 pub mod identity;
 pub mod model;

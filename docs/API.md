@@ -23,7 +23,7 @@ A request with a valid `X-Synche-Token` header may skip the cookie (used by the 
 | POST | `/api/ticket/status` | header | `{ticket}` → `{live}` |
 | GET | `/auth` | | paste form for the `synche open --paste` fallback |
 | POST | `/auth` | ticket | redeem the ticket, set the cookie, redirect to `/` |
-| GET | `/api/info` | | version, device id (full + short), name, ports, warnings |
+| GET | `/api/info` | | version, device id (full + short), name, ports, `git: {supported, version}` (`supported` means git 2.48 or newer; `version` is `null` when git was not found), warnings |
 | GET | `/api/events` | | SSE stream (below) |
 | GET | `/api/devices` | | trusted devices with connection state/path/errors, pending pairing requests, nearby untrusted devices |
 | POST | `/api/devices` | yes | pair a device `{id, name?}` |

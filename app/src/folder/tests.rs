@@ -10,6 +10,7 @@ use super::{
     ApiCommand, FolderCtx, FolderMsg, FolderOptions, FolderRegistry, FolderSpec, ResolveAction,
     SpawnArgs,
 };
+use crate::git::{GitCapability, RepoKind};
 use crate::identity::{DeviceKey, NoWhois, TrustStore, now_unix_ms};
 use crate::model::{
     DeviceId, FileInfo, FolderId, Kind, MAX_AXES, ReplicaId, ReplicaRecord, Version,
@@ -362,6 +363,10 @@ const T5_ROWS: &[&str] = &[
     "ignore files above the folder root are not applied",
     "repo exclude and linked worktree apply",
     "symlinked ignore file outside the root is refused",
+    "worktree and submodule boundaries are never synced",
+    "a worktree .git file is never synced",
+    "reserved names in any spelling are never synced",
+    "a separate git directory and a worktree folder root stay synced",
 ];
 
 #[tokio::test]
@@ -455,11 +460,11 @@ fn run_t5_row(name: &str) {
             std::fs::create_dir_all(bare.join("refs")).expect("refs");
             std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
             assert!(
-                super::is_bare_repository(&bare),
+                crate::git::is_bare_repository(&bare),
                 "a directory with HEAD, objects and refs is a bare repository"
             );
             assert!(
-                !super::is_bare_repository(&root.join("vendor")),
+                !crate::git::is_bare_repository(&root.join("vendor")),
                 "plain directories are not bare repositories"
             );
             assert!(
@@ -613,6 +618,147 @@ fn run_t5_row(name: &str) {
                 &mut cache,
             );
             assert!(inroot.is_ignored(), "an in-folder symlink still applies");
+        }
+        "worktree and submodule boundaries are never synced" => {
+            std::fs::create_dir_all(root.join(".git")).expect("repository");
+            write("main.rs", "main");
+            write("wt/.git", "gitdir: ../.git/worktrees/wt\n");
+            write("wt/src/lib.rs", "worktree");
+            write("vendor/lib/.git", "gitdir: ../../.git/modules/vendor/lib\n");
+            write("vendor/lib/lib.rs", "submodule");
+            let rules = IgnoreRules::new(vec![]);
+            for (rel, is_dir) in [
+                ("wt", true),
+                ("wt", false),
+                ("wt/src/lib.rs", false),
+                ("vendor/lib", true),
+                ("vendor/lib/lib.rs", false),
+            ] {
+                assert!(
+                    ignored(&rules, rel, is_dir),
+                    "{rel:?} lies in a repository boundary"
+                );
+            }
+            for (rel, is_dir) in [("main.rs", false), ("vendor", true), ("gone/a.rs", false)] {
+                assert!(!ignored(&rules, rel, is_dir), "{rel:?} must stay synced");
+            }
+            for rel in ["wt/new.rs", "vendor/lib/new.rs"] {
+                assert!(
+                    super::commit::check_ancestors(
+                        &root,
+                        &RelativePath::try_new(rel).expect("path")
+                    )
+                    .is_err(),
+                    "nothing is written or served through a boundary: {rel}"
+                );
+            }
+            let rows = [
+                ("wt", crate::model::Kind::Dir, None),
+                ("wt/src", crate::model::Kind::Dir, None),
+                (
+                    "wt/src/lib.rs",
+                    crate::model::Kind::File,
+                    Some(hash(b"worktree")),
+                ),
+            ];
+            let live: std::collections::HashMap<_, _> = rows
+                .into_iter()
+                .map(|(rel, kind, hash)| {
+                    let path = RelativePath::try_new(rel).expect("path");
+                    let row = crate::model::FileInfo {
+                        path: path.clone(),
+                        kind,
+                        size: 0,
+                        mtime_ns: 0,
+                        executable: false,
+                        hash,
+                        symlink_target: None,
+                        deleted: false,
+                        version: Version::from_pairs(vec![(1, 1)]),
+                        modified_by: DeviceId::from_bytes([1u8; 32]),
+                        seq: 0,
+                    };
+                    (path, (row, None))
+                })
+                .collect();
+            let output = run_walk(WalkInput {
+                root: root.clone(),
+                ignore_rules: rules,
+                live,
+                scopes: vec![Scope::All],
+                root_dev: super::sys::lstat(&root).expect("stat").dev,
+            });
+            assert!(
+                output.missing.is_empty(),
+                "a new boundary must not tombstone: {:?}",
+                output.missing
+            );
+            let mut flagged: Vec<&str> = output.to_flag.iter().map(RelativePath::as_str).collect();
+            flagged.sort();
+            assert_eq!(flagged, ["wt", "wt/src", "wt/src/lib.rs"]);
+            let mut authored: Vec<&str> = output
+                .pending
+                .iter()
+                .map(|change| change.path.as_str())
+                .collect();
+            authored.sort();
+            assert_eq!(authored, ["main.rs", "vendor"]);
+            let mut repos: Vec<(Option<&str>, RepoKind)> = output
+                .repos
+                .iter()
+                .map(|repo| (repo.path.as_ref().map(RelativePath::as_str), repo.kind))
+                .collect();
+            repos.sort_by_key(|(path, _)| *path);
+            assert_eq!(
+                repos,
+                [
+                    (None, RepoKind::Repository),
+                    (Some("vendor/lib"), RepoKind::Submodule),
+                    (Some("wt"), RepoKind::LinkedWorktree),
+                ]
+            );
+        }
+        "a worktree .git file is never synced" => {
+            let rel = RelativePath::try_new("elsewhere/wt/.git").expect("path");
+            assert!(
+                super::is_permanently_excluded(&rel),
+                "a peer's row for a .git file is excluded even where no worktree exists here"
+            );
+            assert!(ignored(&IgnoreRules::new(vec![]), rel.as_str(), false));
+        }
+        "reserved names in any spelling are never synced" => {
+            let rules = IgnoreRules::new(vec![]);
+            for rel in [
+                ".GIT/config",
+                "a/.Git/HEAD",
+                "a/.g\u{200c}it/HEAD",
+                "a/.gi\u{200f}t/HEAD",
+                "\u{202a}.git/config",
+                ".GIT\u{206f}",
+                ".Synche/folder.toml",
+                ".syn\u{feff}che/folder.toml",
+                ".\u{17f}ynche/folder.toml",
+            ] {
+                let path = RelativePath::try_new(rel).expect("path");
+                assert!(
+                    super::is_permanently_excluded(&path),
+                    "{rel:?} resolves to a reserved name on some volumes"
+                );
+                assert!(ignored(&rules, rel, false), "{rel:?} must never sync");
+            }
+        }
+        "a separate git directory and a worktree folder root stay synced" => {
+            write(".git", "gitdir: /srv/main/.git/worktrees/folder\n");
+            write("src/a.rs", "a");
+            write("tool/.git", "gitdir: /srv/stores/tool.git\n");
+            write("tool/b.rs", "b");
+            let rules = IgnoreRules::new(vec![]);
+            for rel in ["src/a.rs", "tool/b.rs"] {
+                assert!(!ignored(&rules, rel, false), "{rel:?} must stay synced");
+            }
+            for rel in [".git", "tool/.git"] {
+                assert!(ignored(&rules, rel, false), "{rel:?} is never synced");
+            }
         }
         other => panic!("unknown T5 row: {other}"),
     }
@@ -2241,8 +2387,29 @@ async fn run_t6_row(name: &str) {
                     wide,
                     env.peer,
                 );
-                assert_eq!(env.apply_batch(vec![hashless, oversize]).await, 2);
+                let reserved = [
+                    "sub/.Git/config",
+                    "sub/.g\u{200c}it/config",
+                    ".Synche/folder.toml",
+                    ".syn\u{feff}che/folder.toml",
+                    ".\u{17f}ynche/folder.toml",
+                ];
+                let mut batch = vec![hashless, oversize];
+                batch.extend(reserved.map(|rel| {
+                    env.file(
+                        rel,
+                        Kind::File,
+                        fld(1, Some(hash(b"H")), false),
+                        env.peer_version(1),
+                        env.peer,
+                    )
+                }));
+                assert_eq!(env.apply_batch(batch).await, 7);
                 assert!(env.stored_file("wide.txt").await.is_none());
+                for rel in reserved {
+                    assert!(env.stored_file(rel).await.is_none(), "{rel:?}");
+                    assert!(env.need_state(rel).is_none(), "{rel:?}");
+                }
             })
             .await
         }
@@ -2880,6 +3047,7 @@ const T7_ROWS: &[&str] = &[
     "in-place restore re-adopts",
     "replaced root fails the guard",
     "git exclude line is written once",
+    "git exclude line needs a capable git",
     "foreign adoption re-adopts",
     "foreign folder id pauses",
     "unreadable subtree is not tombstoned",
@@ -2917,7 +3085,7 @@ async fn t7_marker_and_scan_safety() {
 
 async fn run_t7_row(name: &str) {
     match name {
-        "matching marker tombstones offline deletes" => {
+        "matching marker tombstones offline deletes" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             env.settle().await;
             let file = env
@@ -2939,8 +3107,9 @@ async fn run_t7_row(name: &str) {
                 stored.version.compare(&file.version) == crate::model::Cmp::Dominates,
                 "the tombstone must dominate the deleted version"
             );
-        }
-        "offline deleted tree is tombstoned deepest first" => {
+        })
+        .await,
+        "offline deleted tree is tombstoned deepest first" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             env.settle().await;
             let _ = env.seed_dir_row("d", env.peer_version(1), env.peer).await;
@@ -2967,8 +3136,9 @@ async fn run_t7_row(name: &str) {
                 seqs[0] < seqs[1] && seqs[1] < seqs[2],
                 "children must be tombstoned before their parents: {seqs:?}"
             );
-        }
-        "marker missing at start pauses" => {
+        })
+        .await,
+        "marker missing at start pauses" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             let _ = env
                 .seed_file(
@@ -3001,8 +3171,9 @@ async fn run_t7_row(name: &str) {
                 "an empty root must also pause: {:?}",
                 empty.actor.state
             );
-        }
-        "marker missing before a runtime rescan pauses" => {
+        })
+        .await,
+        "marker missing before a runtime rescan pauses" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             let _ = env
                 .seed_file(
@@ -3025,8 +3196,9 @@ async fn run_t7_row(name: &str) {
             );
             let stored = env.stored_file("a.txt").await.expect("row");
             assert!(!stored.deleted, "no tombstones while paused");
-        }
-        "marker gone mid-walk stops before the next tombstone chunk" => {
+        })
+        .await,
+        "marker gone mid-walk stops before the next tombstone chunk" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             env.settle().await;
             let _ = env
@@ -3053,8 +3225,9 @@ async fn run_t7_row(name: &str) {
                 !stored.deleted,
                 "no tombstone may commit after the guard fails"
             );
-        }
-        "hinted rescan of a missing file with the marker gone pauses" => {
+        })
+        .await,
+        "hinted rescan of a missing file with the marker gone pauses" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             let _ = env
                 .seed_file(
@@ -3079,8 +3252,9 @@ async fn run_t7_row(name: &str) {
                 !stored.deleted,
                 "no tombstone from a hinted rescan without a marker"
             );
-        }
-        "dev change with equal generation runs restore mode" => {
+        })
+        .await,
+        "dev change with equal generation runs restore mode" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             let _ = env
                 .seed_file(
@@ -3132,8 +3306,9 @@ async fn run_t7_row(name: &str) {
                     .is_none(),
                 "restore mode deletes the progress rows"
             );
-        }
-        "interrupted restore resumes in restore mode" => {
+        })
+        .await,
+        "interrupted restore resumes in restore mode" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             let _ = env
                 .seed_file(
@@ -3160,8 +3335,9 @@ async fn run_t7_row(name: &str) {
                 env.stored_file("gone.txt").await.is_none(),
                 "the missing row is dropped, not tombstoned"
             );
-        }
-        "older backup marker re-adopts" => {
+        })
+        .await,
+        "older backup marker re-adopts" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             let _ = env
                 .seed_file(
@@ -3221,8 +3397,9 @@ async fn run_t7_row(name: &str) {
                     .any(|stored| stored.file.path.as_str() == "gone-row.txt"),
                 "nothing tombstoned"
             );
-        }
-        "in-place restore re-adopts" => {
+        })
+        .await,
+        "in-place restore re-adopts" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             env.set_flags(false, None, Some(7), None).await;
             let adoption = env.row().await.adoption_id;
@@ -3243,8 +3420,9 @@ async fn run_t7_row(name: &str) {
             env.actor.cached_row_adoption = Some(adoption);
             env.actor.run_scan(None).await;
             assert_ne!(env.row().await.adoption_id, adoption);
-        }
-        "replaced root fails the guard" => {
+        })
+        .await,
+        "replaced root fails the guard" => Box::pin(async move {
             let env = new_env("t7", true, vec![]).await;
             let root = super::sys::DirHandle::open_root(&env.root).expect("open root");
             let snapshot = marker::read_through(&root).expect("snapshot");
@@ -3254,8 +3432,9 @@ async fn run_t7_row(name: &str) {
                 super::scan::GuardResult::Paused(_) => {}
                 other => panic!("the replaced root must fail the guard: {other:?}"),
             }
-        }
-        "git exclude line is written once" => {
+        })
+        .await,
+        "git exclude line is written once" => Box::pin(async move {
             let dirs = TempDir::new().expect("temp dir");
             let repo = dirs.path().join("repo");
             let status = std::process::Command::new("git")
@@ -3270,8 +3449,8 @@ async fn run_t7_row(name: &str) {
             let ctx = FolderCtx::new(env.actor.ctx.spec.clone(), root.clone());
             env.actor.ctx = ctx.clone();
             env.actor.adopt_folder(1).await.expect("adopt");
-            marker::write_exclude_line(&root);
-            marker::write_exclude_line(&root);
+            marker::write_exclude_line(&root, crate::git::probe().await);
+            marker::write_exclude_line(&root, crate::git::probe().await);
             let exclude = std::fs::read_to_string(repo.join(".git/info/exclude")).expect("exclude");
             let hits = exclude
                 .lines()
@@ -3281,8 +3460,33 @@ async fn run_t7_row(name: &str) {
                 hits, 1,
                 "the exclude entry must be written exactly once: {exclude:?}"
             );
-        }
-        "foreign adoption re-adopts" => {
+        })
+        .await,
+        "git exclude line needs a capable git" => Box::pin(async move {
+            let dirs = TempDir::new().expect("temp dir");
+            let repo = dirs.path().join("repo");
+            let status = std::process::Command::new("git")
+                .args(["init", "-q"])
+                .arg(&repo)
+                .status()
+                .expect("git init");
+            assert!(status.success(), "git init must succeed");
+            let exclude = repo.join(".git/info/exclude");
+            let before = std::fs::read(&exclude).ok();
+            for git in [
+                GitCapability::default(),
+                GitCapability::from_version_output("git version 2.47.0"),
+            ] {
+                marker::write_exclude_line(&repo, git);
+                assert_eq!(
+                    std::fs::read(&exclude).ok(),
+                    before,
+                    "nothing is written under .git with {git:?}"
+                );
+            }
+        })
+        .await,
+        "foreign adoption re-adopts" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             std::fs::write(env.abs("a.txt"), b"CONTENT").expect("file");
             let generation = env.row().await.generation;
@@ -3304,8 +3508,9 @@ async fn run_t7_row(name: &str) {
             );
             let all = env.store.files_for_folder(FOLDER).await.expect("rows");
             assert!(all.iter().all(|stored| !stored.file.deleted));
-        }
-        "foreign folder id pauses" => {
+        })
+        .await,
+        "foreign folder id pauses" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             marker::write(&env.root, &marker::Marker::new(0xBADF00D_u128, 1, 1))
                 .expect("foreign marker");
@@ -3319,8 +3524,9 @@ async fn run_t7_row(name: &str) {
                     .as_deref()
                     .is_some_and(|r| r.contains("mismatch"))
             );
-        }
-        "unreadable subtree is not tombstoned" => {
+        })
+        .await,
+        "unreadable subtree is not tombstoned" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             env.settle().await;
             let _ = env
@@ -3360,8 +3566,9 @@ async fn run_t7_row(name: &str) {
                 errors.iter().any(|row| row.path.as_str() == "locked"),
                 "the unreadable subdirectory must be an item error: {errors:?}"
             );
-        }
-        "nested mount is not descended" => {
+        })
+        .await,
+        "nested mount is not descended" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             let _ = env
                 .seed_file(
@@ -3408,8 +3615,9 @@ async fn run_t7_row(name: &str) {
                     .any(|(path, _)| path.as_str() == "sub/inner.txt"),
                 "rows under the mount must not tombstone"
             );
-        }
-        "marker generation ahead rotates the index" => {
+        })
+        .await,
+        "marker generation ahead rotates the index" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             let _ = env
                 .seed_file(
@@ -3464,8 +3672,9 @@ async fn run_t7_row(name: &str) {
             );
             let here = env.stored_file("here.txt").await.expect("row");
             assert!(!here.deleted);
-        }
-        "store generation ahead re-adopts" => {
+        })
+        .await,
+        "store generation ahead re-adopts" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             env.set_flags(false, None, Some(7), None).await;
             let adoption = env.row().await.adoption_id;
@@ -3483,8 +3692,9 @@ async fn run_t7_row(name: &str) {
             env.actor.cached_row_adoption = Some(adoption);
             env.actor.run_scan(None).await;
             assert_ne!(env.row().await.adoption_id, adoption, "re-adopt");
-        }
-        "crash between marker and store writes rotates" => {
+        })
+        .await,
+        "crash between marker and store writes rotates" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             let _ = env
                 .seed_file(
@@ -3513,8 +3723,9 @@ async fn run_t7_row(name: &str) {
                 !here.deleted && here.hash == Some(hash(b"HERE")),
                 "nothing is lost on the store-restore path"
             );
-        }
-        "offer into a foreign marker adopts after confirmation" => {
+        })
+        .await,
+        "offer into a foreign marker adopts after confirmation" => Box::pin(async move {
             let mut env = new_env("t7", false, vec![]).await;
             std::fs::write(env.abs("a.txt"), b"CONTENT").expect("file");
             let unmarked = marker::check_offer_target(&env.store, &env.root, &env.actor.ctx.spec)
@@ -3555,8 +3766,9 @@ async fn run_t7_row(name: &str) {
                 env.stored_file("a.txt").await.is_some(),
                 "existing files are authored as new on adopt"
             );
-        }
-        "unreadable file keeps its row and reports an item error" => {
+        })
+        .await,
+        "unreadable file keeps its row and reports an item error" => Box::pin(async move {
             use std::os::unix::fs::PermissionsExt;
             let mut env = new_env("t7", true, vec![]).await;
             let seeded = env
@@ -3580,8 +3792,9 @@ async fn run_t7_row(name: &str) {
                 errors.iter().any(|row| row.path.as_str() == "doc.txt"),
                 "the unreadable file must be an item error: {errors:?}"
             );
-        }
-        "delete after a generation bump does not pause" => {
+        })
+        .await,
+        "delete after a generation bump does not pause" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             let _ = env
                 .seed_file("doc.txt", b"A", env.peer_version(1), env.peer, 1_000, false)
@@ -3596,8 +3809,9 @@ async fn run_t7_row(name: &str) {
                 !env.actor.state.paused(),
                 "the bump must not pause the scan"
             );
-        }
-        "remote batch bumps the generation" => {
+        })
+        .await,
+        "remote batch bumps the generation" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             env.actor.last_generation_bump_ms = 0;
             let before = env.row().await.generation;
@@ -3625,8 +3839,9 @@ async fn run_t7_row(name: &str) {
                 env.row().await.generation > guarded,
                 "index commits bump the generation when the guard does not"
             );
-        }
-        "readdir failure is an error not a short listing" => {
+        })
+        .await,
+        "readdir failure is an error not a short listing" => Box::pin(async move {
             let dirs = TempDir::new().expect("temp dir");
             std::fs::write(dirs.path().join("a"), b"1").expect("a");
             std::fs::write(dirs.path().join("b"), b"2").expect("b");
@@ -3646,8 +3861,9 @@ async fn run_t7_row(name: &str) {
                 "a mid-listing error must not look complete"
             );
             assert_eq!(handle.entries().expect("full listing").len(), 2);
-        }
-        "non-utf8 and non-normalized names are item errors" => {
+        })
+        .await,
+        "non-utf8 and non-normalized names are item errors" => Box::pin(async move {
             use std::os::unix::ffi::OsStrExt;
             let mut env = new_env("t7", true, vec![]).await;
             std::fs::write(
@@ -3671,8 +3887,9 @@ async fn run_t7_row(name: &str) {
                 env.stored_file("nfd-e\u{301}.txt").await.is_none(),
                 "an unnormalized name must not be indexed"
             );
-        }
-        "hint buffer coalesces and overflows to a rescan" => {
+        })
+        .await,
+        "hint buffer coalesces and overflows to a rescan" => Box::pin(async move {
             let env = new_env("t7", true, vec![]).await;
             let ctx = env.actor.ctx.clone();
             let one = RelativePath::try_new("a.txt").expect("path");
@@ -3691,8 +3908,9 @@ async fn run_t7_row(name: &str) {
                 "an overflowing buffer must fall back to a rescan"
             );
             assert!(taken.paths.is_empty());
-        }
-        "linked worktree exclude goes to the common directory" => {
+        })
+        .await,
+        "linked worktree exclude goes to the common directory" => Box::pin(async move {
             let dirs = TempDir::new().expect("temp dir");
             let repo = dirs.path().join("repo");
             let git = |args: &[&str], cwd: &std::path::Path| {
@@ -3712,15 +3930,16 @@ async fn run_t7_row(name: &str) {
                 &["worktree", "add", "-q", linked.to_str().expect("utf8")],
                 &repo,
             );
-            marker::write_exclude_line(&linked);
+            marker::write_exclude_line(&linked, crate::git::probe().await);
             let exclude =
                 std::fs::read_to_string(repo.join(".git/info/exclude")).expect("common exclude");
             assert!(
                 exclude.lines().any(|line| line.trim() == "/.synche/"),
                 "the linked worktree root pattern must land in the common exclude: {exclude:?}"
             );
-        }
-        "unmounted root drops a remote batch" => {
+        })
+        .await,
+        "unmounted root drops a remote batch" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             let _ = env
                 .seed_file(
@@ -3762,8 +3981,9 @@ async fn run_t7_row(name: &str) {
                     .is_none()
             );
             assert!(matches!(env.actor.state, super::FolderStateKind::Paused(_)));
-        }
-        "unmounted root drops a finished pull" => {
+        })
+        .await,
+        "unmounted root drops a finished pull" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             let _ = env
                 .seed_file("doc.txt", b"A", env.peer_version(1), env.peer, 1_000, false)
@@ -3790,8 +4010,9 @@ async fn run_t7_row(name: &str) {
                 Some(hash(b"A"))
             );
             assert!(matches!(env.actor.state, super::FolderStateKind::Paused(_)));
-        }
-        "chunked scan stops when the marker vanishes between chunks" => {
+        })
+        .await,
+        "chunked scan stops when the marker vanishes between chunks" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             env.settle().await;
             for name in ["a.txt", "b.txt", "c.txt"] {
@@ -3824,8 +4045,9 @@ async fn run_t7_row(name: &str) {
                 "only the chunk committed before the marker vanished may tombstone"
             );
             assert!(matches!(env.actor.state, super::FolderStateKind::Paused(_)));
-        }
-        "a dev change keeps the old root dev until the restore walk completes" => {
+        })
+        .await,
+        "a dev change keeps the old root dev until the restore walk completes" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             let _ = env
                 .seed_file(
@@ -3863,8 +4085,9 @@ async fn run_t7_row(name: &str) {
                 row.root_dev, 999_999,
                 "root_dev is written only with the final restore chunk"
             );
-        }
-        "a failed marker write leaves the store generation" => {
+        })
+        .await,
+        "a failed marker write leaves the store generation" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             env.settle().await;
             let blocker = env.abs(".synche/folder.toml.tmp");
@@ -3899,8 +4122,9 @@ async fn run_t7_row(name: &str) {
                 before,
                 "the post-commit bump writes the marker before the store"
             );
-        }
-        "restore chunks never tombstone absent rows" => {
+        })
+        .await,
+        "restore chunks never tombstone absent rows" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             for name in ["gone1.txt", "gone2.txt"] {
                 let _ = env
@@ -3949,8 +4173,9 @@ async fn run_t7_row(name: &str) {
                 env.row().await.restore_pending,
                 "the interrupted restore stays pending"
             );
-        }
-        "persisted user pause survives a restart" => {
+        })
+        .await,
+        "persisted user pause survives a restart" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             env.actor.handle_command(super::ApiCommand::Pause).await;
             env.actor.state = super::FolderStateKind::Active;
@@ -3963,8 +4188,9 @@ async fn run_t7_row(name: &str) {
                 env.stored_file("fresh.txt").await.is_none(),
                 "a user-paused folder must not scan at start"
             );
-        }
-        "readopt resumes the folder" => {
+        })
+        .await,
+        "readopt resumes the folder" => Box::pin(async move {
             Box::pin(async move {
                 let mut env = new_env("t7", true, vec![]).await;
                 env.actor.handle_command(super::ApiCommand::Pause).await;
@@ -3988,8 +4214,9 @@ async fn run_t7_row(name: &str) {
                 );
             })
             .await
-        }
-        "watch limit error is noted" => {
+        })
+        .await,
+        "watch limit error is noted" => Box::pin(async move {
             let env = new_env("t7", true, vec![]).await;
             let other = notify::Error::generic("boom");
             assert!(!super::watch::note_watch_limit(&env.actor.ctx, &other));
@@ -3997,8 +4224,9 @@ async fn run_t7_row(name: &str) {
             let limit = notify::Error::new(notify::ErrorKind::MaxFilesWatch);
             assert!(super::watch::note_watch_limit(&env.actor.ctx, &limit));
             assert!(env.actor.ctx.take_watch_limit());
-        }
-        "store guard failure drops a batch without pausing" => {
+        })
+        .await,
+        "store guard failure drops a batch without pausing" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             let remote = env.file(
                 "doc.txt",
@@ -4025,8 +4253,9 @@ async fn run_t7_row(name: &str) {
                 matches!(env.actor.state, super::FolderStateKind::Active),
                 "a transient guard failure must not pause the folder or the scan"
             );
-        }
-        "hinted scan keeps restore pending" => {
+        })
+        .await,
+        "hinted scan keeps restore pending" => Box::pin(async move {
             Box::pin(async move {
                 let mut env = new_env("t7", true, vec![]).await;
                 let gone = env
@@ -4062,7 +4291,8 @@ async fn run_t7_row(name: &str) {
                 let _ = gone;
             })
             .await
-        }
+        })
+        .await,
         other => panic!("unknown T7 row: {other}"),
     }
 }
