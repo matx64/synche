@@ -1,7 +1,9 @@
-use crate::git::gitdir_target;
+use crate::git::{NO_REPO_PROGRAMS, gitdir_target};
+use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -72,21 +74,25 @@ impl Finished {
     }
 }
 
-pub(super) fn git() -> Command {
+pub(super) type GitEnv = Arc<[(OsString, OsString)]>;
+
+pub(super) fn git(env: &GitEnv) -> Command {
     let mut command = Command::new("git");
     for name in INHERITED {
         command.env_remove(name);
     }
     command
+        .args(NO_REPO_PROGRAMS)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
+        .envs(env.iter().map(|(name, value)| (name, value)))
         .stdin(Stdio::null())
         .kill_on_drop(true);
     command
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct WorkTree(pub PathBuf);
+pub(super) struct WorkTree(pub PathBuf, pub GitEnv);
 
 impl WorkTree {
     pub(super) fn git_dir(&self) -> PathBuf {
@@ -94,10 +100,10 @@ impl WorkTree {
     }
 
     pub(super) fn command(&self) -> Command {
-        let mut command = git();
-        let mut git_dir = std::ffi::OsString::from("--git-dir=");
+        let mut command = git(&self.1);
+        let mut git_dir = OsString::from("--git-dir=");
         git_dir.push(self.0.join(".git"));
-        let mut work_tree = std::ffi::OsString::from("--work-tree=");
+        let mut work_tree = OsString::from("--work-tree=");
         work_tree.push(&self.0);
         command.arg(git_dir).arg(work_tree).current_dir(&self.0);
         command
@@ -109,12 +115,15 @@ impl WorkTree {
         run(command).await
     }
 
-    pub(super) async fn write(&self, build: impl Fn() -> Command) -> Result<Finished, GitError> {
+    pub(super) async fn write_unbounded(
+        &self,
+        build: impl Fn() -> Command,
+    ) -> Result<Finished, GitError> {
         let index_lock = self.git_dir().join(INDEX_LOCK);
         let mut delays = LOCK_RETRY_DELAYS.iter();
         loop {
             if std::fs::symlink_metadata(&index_lock).is_err() {
-                let finished = run(build()).await?;
+                let finished = collect(build()).await?;
                 if !finished.lost_a_lock() {
                     return finished.success();
                 }
@@ -127,19 +136,32 @@ impl WorkTree {
     }
 }
 
-pub(super) async fn run(mut command: Command) -> Result<Finished, GitError> {
-    command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn()?;
+pub(super) async fn run(command: Command) -> Result<Finished, GitError> {
+    let mut child = spawn(command)?;
+    match timeout(COMMAND_TIMEOUT, finish(&mut child)).await {
+        Ok(finished) => finished,
+        Err(_) => {
+            terminate(&mut child).await;
+            Err(GitError::TimedOut)
+        }
+    }
+}
+
+async fn collect(command: Command) -> Result<Finished, GitError> {
+    finish(&mut spawn(command)?).await
+}
+
+fn spawn(mut command: Command) -> io::Result<Child> {
+    command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+}
+
+async fn finish(child: &mut Child) -> Result<Finished, GitError> {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
-    let finished = timeout(COMMAND_TIMEOUT, async {
-        tokio::join!(child.wait(), read_all(stdout), read_all(stderr))
-    })
-    .await;
-    let Ok((status, stdout, stderr)) = finished else {
-        terminate(&mut child).await;
-        return Err(GitError::TimedOut);
-    };
+    let (status, stdout, stderr) = tokio::join!(child.wait(), read_all(stdout), read_all(stderr));
     Ok(Finished {
         code: status?.code(),
         stdout: stdout?,

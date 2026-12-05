@@ -175,12 +175,18 @@ pub struct FolderCtx {
     pub shared_with: StdRwLock<HashSet<DeviceId>>,
     hints: StdMutex<HintBuffer>,
     repos: StdRwLock<Vec<Repo>>,
-    git_notes: StdMutex<BTreeMap<String, String>>,
+    git_notes: StdMutex<BTreeMap<(GitNote, String), String>>,
     watch_limit: AtomicBool,
     changes: std::sync::OnceLock<tokio_watch::Sender<u64>>,
 }
 
 const HINT_PATH_CAP: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GitNote {
+    Removed,
+    Fetch,
+}
 
 #[derive(Default)]
 pub struct HintBuffer {
@@ -262,12 +268,13 @@ impl FolderCtx {
         }
     }
 
-    pub fn set_git_note(&self, repo: &str, note: Option<String>) {
+    pub fn set_git_note(&self, kind: GitNote, repo: &str, note: Option<String>) {
         let changed = {
             let mut notes = self.git_notes.locked();
+            let key = (kind, repo.to_string());
             match note {
-                Some(note) => notes.insert(repo.to_string(), note.clone()) != Some(note),
-                None => notes.remove(repo).is_some(),
+                Some(note) => notes.insert(key, note.clone()) != Some(note),
+                None => notes.remove(&key).is_some(),
             }
         };
         if changed {

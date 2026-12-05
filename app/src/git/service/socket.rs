@@ -5,6 +5,7 @@ use crate::net::codec::{self, TAG_GIT_OPEN, TAG_GIT_REPLY};
 use crate::net::link::{BoxRecv, BoxSend, Link};
 use crate::net::messages::{GitOpen, GitReply, GitService};
 use crate::net::transfer::STREAM_GIT;
+use crate::util::paths::device_id_text;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::path::Path;
@@ -30,7 +31,7 @@ pub(super) struct Target {
 }
 
 pub(super) fn url(device: &DeviceId, folder_id: FolderId, repo: &str) -> String {
-    format!("{SCHEME}{}/{folder_id:x}/{repo}", device.short())
+    format!("{SCHEME}{}/{folder_id:x}/{repo}", device_id_text(*device))
 }
 
 fn parse_url(url: &str) -> Option<Target> {

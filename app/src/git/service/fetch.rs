@@ -1,4 +1,4 @@
-use super::command::{GitError, WorkTree, git, run};
+use super::command::{GitEnv, GitError, WorkTree, git, run};
 use super::helper::SOCKET_ENV;
 use super::serve::{real_directories, repo_path};
 use crate::folder::ignore::{ChainCache, IgnoreRules};
@@ -7,12 +7,10 @@ use crate::git::{
     BoundaryCache, GitCapability, RepoKind, is_bare_repository, repo_kind, within_boundary,
 };
 use crate::net::messages::{ObjectFormat, RepoState};
-use crate::store::StoreError;
+use crate::store::{Store, StoreError};
 use std::ffi::OsString;
 use std::path::PathBuf;
 use thiserror::Error;
-
-const NO_HOOKS: &str = "core.hooksPath=/dev/null";
 
 #[derive(Debug, Error)]
 pub(super) enum SyncError {
@@ -32,7 +30,7 @@ pub(super) struct HelperPaths {
     pub socket: PathBuf,
 }
 
-fn work_tree(ctx: &FolderCtx, repo: &str) -> Result<WorkTree, SyncError> {
+fn work_tree(ctx: &FolderCtx, repo: &str, env: &GitEnv) -> Result<WorkTree, SyncError> {
     let path = repo_path(repo).ok_or(SyncError::Skipped("not a repository path"))?;
     let directory = match &path {
         None => ctx.root.clone(),
@@ -66,18 +64,28 @@ fn work_tree(ctx: &FolderCtx, repo: &str) -> Result<WorkTree, SyncError> {
     {
         return Err(SyncError::Skipped("the path is not an ordinary repository"));
     }
-    Ok(WorkTree(directory))
+    Ok(WorkTree(directory, env.clone()))
 }
 
 pub(super) async fn prepare(
     ctx: &FolderCtx,
     registry: &FolderRegistry,
+    store: &Store,
     state: &RepoState,
     capability: GitCapability,
+    env: &GitEnv,
 ) -> Result<WorkTree, SyncError> {
-    let tree = work_tree(ctx, &state.repo)?;
+    let tree = work_tree(ctx, &state.repo, env)?;
     if std::fs::symlink_metadata(tree.0.join(".git")).is_err() {
+        let folder_id = ctx.spec.folder_id;
+        if store.knows_git_repo(folder_id, &state.repo).await? {
+            return Err(SyncError::Skipped("the repository was removed here"));
+        }
+        if !std::fs::symlink_metadata(&tree.0).is_ok_and(|meta| meta.is_dir()) {
+            return Err(SyncError::Skipped("the directory has not arrived yet"));
+        }
         init(&tree, state.object_format).await?;
+        store.save_git_repo(folder_id, &state.repo, false).await?;
         match repo_path(&state.repo).flatten() {
             None => {
                 marker::write_exclude_line(&ctx.root, capability);
@@ -93,9 +101,9 @@ pub(super) async fn prepare(
 }
 
 async fn init(tree: &WorkTree, format: ObjectFormat) -> Result<(), GitError> {
-    let mut command = git();
+    let mut command = git(&tree.1);
     command
-        .args(["-c", NO_HOOKS, "init", "--quiet"])
+        .args(["init", "--quiet", "--template="])
         .arg(format!("--object-format={}", format.name()))
         .arg("--")
         .arg(&tree.0);
@@ -116,17 +124,26 @@ pub(super) async fn fetch(
     {
         return Err(SyncError::RemoteTaken(remote.to_string()));
     }
+    pull(tree, url, remote, helper).await
+}
+
+pub(super) async fn pull(
+    tree: &WorkTree,
+    url: &str,
+    remote: &str,
+    helper: &HelperPaths,
+) -> Result<(), SyncError> {
     let mut search = OsString::from(&helper.bin_dir);
     if let Some(path) = std::env::var_os("PATH") {
         search.push(":");
         search.push(path);
     }
     let refspec = format!("+refs/heads/*:refs/remotes/{remote}/*");
-    tree.write(|| {
+    tree.write_unbounded(|| {
         let mut command = tree.command();
         command
-            .args(["-c", NO_HOOKS])
             .args(["-c", "protocol.synche.allow=always"])
+            .args(["-c", "fetch.fsckObjects=true"])
             .args(["-c", "protocol.version=2"])
             .args(["-c", "fetch.pruneTags=false"])
             .args([

@@ -1,0 +1,308 @@
+use super::command::GitError;
+use super::fetch::{self, SyncError};
+use super::{GitService, RepoKey, remotes, socket, state, until_stopped};
+use crate::folder::{FolderCtx, FolderStateKind, GitNote};
+use crate::model::{DeviceId, FolderId};
+use crate::net::link::Link;
+use crate::net::messages::RepoState;
+use crate::util::sync::MutexExt;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{Semaphore, watch as signal};
+use tokio::time::{sleep, timeout};
+
+const SCAN_POLL: Duration = Duration::from_secs(1);
+const MAX_PEER_REPOS: usize = 1024;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Backoff {
+    pub first: Duration,
+    pub cap: Duration,
+    pub blocked_cap: Duration,
+}
+
+impl Backoff {
+    pub const DEFAULT: Backoff = Backoff {
+        first: Duration::from_secs(5),
+        cap: Duration::from_secs(15 * 60),
+        blocked_cap: Duration::from_secs(60),
+    };
+
+    pub(super) fn delay(self, failures: u32, blocked: bool) -> Duration {
+        let factor = 1u32
+            .checked_shl(failures.saturating_sub(1))
+            .unwrap_or(u32::MAX);
+        let cap = if blocked { self.blocked_cap } else { self.cap };
+        self.first.saturating_mul(factor).min(cap)
+    }
+}
+
+struct Heard {
+    state: RepoState,
+    revision: u64,
+    fresh: bool,
+    done: bool,
+    running: bool,
+    failures: u32,
+    poke: signal::Sender<()>,
+}
+
+pub(super) struct Peer {
+    pub serial: u64,
+    pub name: String,
+    pub link: Arc<dyn Link>,
+    pub outbound: Arc<Semaphore>,
+    heard: HashMap<RepoKey, Heard>,
+}
+
+impl Peer {
+    pub(super) fn new(serial: u64, name: String, link: Arc<dyn Link>, outbound: usize) -> Self {
+        Self {
+            serial,
+            name,
+            link,
+            outbound: Arc::new(Semaphore::new(outbound)),
+            heard: HashMap::new(),
+        }
+    }
+}
+
+struct Job {
+    state: RepoState,
+    name: String,
+    revision: u64,
+    fresh: bool,
+}
+
+enum Next {
+    Again,
+    Stop,
+    Wait(Duration, signal::Receiver<()>),
+}
+
+impl GitService {
+    pub(super) fn heard(&self, device: &DeviceId, state: RepoState) {
+        let key = (state.folder_id, state.repo.clone());
+        let serial = {
+            let mut peers = self.peers.locked();
+            let Some(peer) = peers.get_mut(device) else {
+                return;
+            };
+            if peer.heard.len() >= MAX_PEER_REPOS && !peer.heard.contains_key(&key) {
+                tracing::warn!("ignoring a repository from {device}: too many announced");
+                return;
+            }
+            let heard = peer.heard.entry(key.clone()).or_insert_with(|| Heard {
+                state: state.clone(),
+                revision: 0,
+                fresh: true,
+                done: false,
+                running: false,
+                failures: 0,
+                poke: signal::channel(()).0,
+            });
+            if heard.state != state {
+                heard.state = state;
+                heard.revision += 1;
+                heard.poke.send_replace(());
+            }
+            heard.done = false;
+            if heard.running {
+                return;
+            }
+            heard.running = true;
+            peer.serial
+        };
+        self.start_fetching(*device, serial, key);
+    }
+
+    pub(super) fn retry_waiting(&self) {
+        let mut start = Vec::new();
+        for (device, peer) in self.peers.locked().iter_mut() {
+            for (key, heard) in &mut peer.heard {
+                if !heard.done && !heard.running {
+                    heard.running = true;
+                    start.push((*device, peer.serial, key.clone()));
+                }
+            }
+        }
+        for (device, serial, key) in start {
+            self.start_fetching(device, serial, key);
+        }
+    }
+
+    fn start_fetching(&self, device: DeviceId, serial: u64, key: RepoKey) {
+        if let Some(service) = self.me.upgrade() {
+            self.spawn(async move { service.fetch_until_current(device, serial, key).await });
+        }
+    }
+
+    fn job(&self, device: &DeviceId, serial: u64, key: &RepoKey) -> Option<Job> {
+        let mut peers = self.peers.locked();
+        let peer = peers.get_mut(device).filter(|peer| peer.serial == serial)?;
+        let name = peer.name.clone();
+        let heard = peer.heard.get_mut(key)?;
+        if heard.done || self.stopped() {
+            heard.running = false;
+            return None;
+        }
+        Some(Job {
+            state: heard.state.clone(),
+            name,
+            revision: heard.revision,
+            fresh: heard.fresh,
+        })
+    }
+
+    fn settle(
+        &self,
+        device: &DeviceId,
+        serial: u64,
+        key: &RepoKey,
+        revision: u64,
+        outcome: &Result<(), SyncError>,
+    ) -> Next {
+        let mut peers = self.peers.locked();
+        let Some(heard) = peers
+            .get_mut(device)
+            .filter(|peer| peer.serial == serial)
+            .and_then(|peer| peer.heard.get_mut(key))
+        else {
+            return Next::Stop;
+        };
+        let current = heard.revision == revision;
+        match outcome {
+            Ok(()) => {
+                heard.fresh = false;
+                heard.failures = 0;
+                heard.done = current;
+                Next::Again
+            }
+            Err(SyncError::Skipped(_)) if current => {
+                heard.running = false;
+                Next::Stop
+            }
+            Err(SyncError::Skipped(_)) => Next::Again,
+            Err(error) => {
+                heard.failures = heard.failures.saturating_add(1);
+                if !current {
+                    return Next::Again;
+                }
+                let blocked = matches!(
+                    error,
+                    SyncError::Git(GitError::Locked) | SyncError::RemoteTaken(_)
+                );
+                Next::Wait(
+                    self.backoff.delay(heard.failures, blocked),
+                    heard.poke.subscribe(),
+                )
+            }
+        }
+    }
+
+    async fn fetch_until_current(&self, device: DeviceId, serial: u64, key: RepoKey) {
+        let mut stop = self.stop.subscribe();
+        while let Some(job) = self.job(&device, serial, &key) {
+            let outcome = self.follow(&device, &key, &job).await;
+            self.report(&key, &outcome);
+            match self.settle(&device, serial, &key, job.revision, &outcome) {
+                Next::Again => {}
+                Next::Stop => return,
+                Next::Wait(delay, mut poked) => {
+                    tokio::select! {
+                        () = sleep(delay) => {}
+                        changed = poked.changed() => {
+                            if changed.is_err() {
+                                return;
+                            }
+                        }
+                        () = until_stopped(&mut stop) => return,
+                    }
+                }
+            }
+        }
+    }
+
+    async fn scanned(&self, folder_id: FolderId) -> Result<Arc<FolderCtx>, SyncError> {
+        loop {
+            if self.stopped() {
+                return Err(SyncError::Skipped("Synche is shutting down"));
+            }
+            let ctx = self
+                .registry
+                .get(folder_id)
+                .ok_or(SyncError::Skipped("the folder is gone"))?;
+            let mut status = ctx.status_tx.subscribe();
+            let state = status.borrow_and_update().state.clone();
+            match state {
+                FolderStateKind::Active => return Ok(ctx),
+                FolderStateKind::Paused(_) => {
+                    return Err(SyncError::Skipped("the folder is paused"));
+                }
+                FolderStateKind::Scanning => {
+                    let _ = timeout(SCAN_POLL, status.changed()).await;
+                }
+            }
+        }
+    }
+
+    async fn follow(&self, device: &DeviceId, key: &RepoKey, job: &Job) -> Result<(), SyncError> {
+        let ctx = self.scanned(key.0).await?;
+        if !ctx.shared(device) {
+            return Err(SyncError::Skipped("the folder is not shared with the peer"));
+        }
+        let _slot = self
+            .fetches
+            .acquire()
+            .await
+            .map_err(|_| SyncError::Skipped("Synche is shutting down"))?;
+        let lock = self.repo_lock(key);
+        let _guard = lock.lock().await;
+        let tree = fetch::prepare(
+            &ctx,
+            &self.registry,
+            &self.store,
+            &job.state,
+            self.capability,
+            &self.env,
+        )
+        .await?;
+        let name = self
+            .trust
+            .device_name(device)
+            .unwrap_or_else(|| job.name.clone());
+        let name = if name.is_empty() {
+            device.short()
+        } else {
+            name
+        };
+        let remote = remotes::remote_name(&self.store, device, &name).await?;
+        let tracked = format!("refs/remotes/{remote}/");
+        if !job.fresh && state::refs_digest(&tree, &tracked).await? == job.state.refs {
+            return Ok(());
+        }
+        let url = socket::url(device, key.0, &key.1);
+        fetch::fetch(&tree, &url, &remote, &self.helper).await
+    }
+
+    fn report(&self, key: &RepoKey, outcome: &Result<(), SyncError>) {
+        let place = if key.1.is_empty() { "." } else { &key.1 };
+        let note = match outcome {
+            Ok(()) => None,
+            Err(SyncError::Skipped(reason)) => {
+                tracing::debug!("not fetching {place:?}: {reason}");
+                return;
+            }
+            Err(error @ SyncError::Git(GitError::Locked)) => Some(format!("{error} in {place}")),
+            Err(error @ SyncError::RemoteTaken(_)) => Some(format!("{error} in {place}")),
+            Err(error) => {
+                tracing::warn!("fetch into {place:?} failed: {error}");
+                return;
+            }
+        };
+        if let Some(ctx) = self.registry.get(key.0) {
+            ctx.set_git_note(GitNote::Fetch, &key.1, note);
+        }
+    }
+}

@@ -1,4 +1,4 @@
-use super::command::{WorkTree, git};
+use super::command::{GitEnv, git};
 use super::pipe::proxy;
 use crate::folder::{FolderCtx, FolderRegistry, FolderStateKind};
 use crate::git::{BoundaryCache, RepoKind, repo_kind, within_boundary};
@@ -15,6 +15,7 @@ use tokio::process::Child;
 use tokio::time::timeout;
 
 const EXIT_GRACE: Duration = Duration::from_secs(5);
+const KEEPALIVE: &str = "uploadpack.keepAlive=5";
 
 pub(super) fn repo_path(repo: &str) -> Option<Option<RelativePath>> {
     if repo.is_empty() {
@@ -64,19 +65,20 @@ fn known_repo(ctx: &FolderCtx, repo: &str) -> Option<PathBuf> {
 
 pub(super) fn serve(
     registry: &FolderRegistry,
+    env: &GitEnv,
     request: &GitOpen,
 ) -> Result<Box<dyn GitPipe>, GitReply> {
     let ctx = registry.get(request.folder_id).ok_or(GitReply::NotARepo)?;
     if matches!(ctx.status().state, FolderStateKind::Paused(_)) {
         return Err(GitReply::Busy);
     }
-    let repo = WorkTree(known_repo(&ctx, &request.repo).ok_or(GitReply::NotARepo)?);
-    let mut command = git();
+    let repo = known_repo(&ctx, &request.repo).ok_or(GitReply::NotARepo)?;
+    let mut command = git(env);
     match request.service {
-        GitService::UploadPack => command.args(["upload-pack", "--strict", "--"]),
+        GitService::UploadPack => command.args(["-c", KEEPALIVE, "upload-pack", "--strict", "--"]),
     };
     command
-        .arg(repo.0.join(".git"))
+        .arg(repo.join(".git"))
         .env("GIT_PROTOCOL", "version=2")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -20,7 +20,7 @@ impl GitTransport {
         store: &Arc<Store>,
         trust: &Arc<TrustStore>,
     ) -> Self {
-        use crate::git::service::{GitDeps, GitService, socket_path};
+        use crate::git::service::{Backoff, GitDeps, GitService, socket_path};
         if !capability.supported() {
             return Self { service: None };
         }
@@ -32,7 +32,9 @@ impl GitTransport {
                 capability,
                 bin_dir: data_dir.join("bin"),
                 socket: socket_path(&data_dir),
-                helper: std::env::current_exe()?,
+                helper: current_binary()?,
+                env: Vec::new(),
+                backoff: Backoff::DEFAULT,
             })
         });
         let service = match started {
@@ -56,6 +58,18 @@ impl GitTransport {
             service.shutdown().await;
         }
     }
+}
+
+#[cfg(unix)]
+fn current_binary() -> std::io::Result<std::path::PathBuf> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let path = std::env::current_exe()?;
+    Ok(
+        match path.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
+            Some(kept) => std::ffi::OsString::from_vec(kept.to_vec()).into(),
+            None => path,
+        },
+    )
 }
 
 #[cfg(not(unix))]
