@@ -2043,6 +2043,8 @@ async fn run_t6_row(name: &str) {
                     registry,
                     store: env.store.clone(),
                     trust: env.actor.trust.clone(),
+                    offers: Arc::new(serve::Offers::default()),
+                    clock: env.actor.options.clock.clone(),
                 };
                 let entry = crate::net::messages::FolderState {
                     folder_id: FOLDER,
@@ -2086,6 +2088,8 @@ async fn run_t6_row(name: &str) {
                     registry,
                     store: env.store.clone(),
                     trust: env.actor.trust.clone(),
+                    offers: Arc::new(serve::Offers::default()),
+                    clock: env.actor.options.clock.clone(),
                 };
                 let batch = IndexBatch {
                     folder_id: FOLDER,
@@ -2126,6 +2130,8 @@ async fn run_t6_row(name: &str) {
                     registry,
                     store: env.store.clone(),
                     trust: env.actor.trust.clone(),
+                    offers: Arc::new(serve::Offers::default()),
+                    clock: env.actor.options.clock.clone(),
                 };
                 let published = exchange.published(&env.peer, FOLDER).expect("published");
                 let expected = env.row().await.index_id;

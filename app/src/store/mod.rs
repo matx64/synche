@@ -1150,6 +1150,13 @@ pub struct FileRow {
     pub local_sig: Option<FileSignature>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FolderCounts {
+    pub items: u64,
+    pub needs: u64,
+    pub errors: u64,
+}
+
 async fn create_replica(
     store: &Store,
     slot: &mut Option<ReplicaId>,

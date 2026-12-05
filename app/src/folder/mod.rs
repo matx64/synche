@@ -13,6 +13,8 @@ pub mod serve;
 pub mod sys;
 pub mod watch;
 
+pub use serve::{FolderFileServer, LocalFolderExchange, Offer, Offers};
+
 #[cfg(test)]
 mod tests;
 
@@ -69,6 +71,14 @@ pub enum FolderStateKind {
 }
 
 impl FolderStateKind {
+    pub fn kind_text(&self) -> &'static str {
+        match self {
+            FolderStateKind::Scanning => "scanning",
+            FolderStateKind::Active => "active",
+            FolderStateKind::Paused(_) => "paused",
+        }
+    }
+
     pub fn paused_reason(&self) -> Option<&str> {
         match self {
             FolderStateKind::Paused(reason) => Some(reason),

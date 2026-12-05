@@ -171,6 +171,14 @@ impl PairingRequests {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    pub home_path: PathBuf,
+    pub relays: String,
+    pub lan_discovery: bool,
+    pub tailscale_auto_approve: bool,
+}
+
 #[derive(Debug, Error)]
 pub enum TrustError {
     #[error(transparent)]
@@ -280,6 +288,14 @@ impl TrustStore {
             .contains(key)
     }
 
+    pub fn revoked_keys(&self) -> HashSet<DeviceId> {
+        self.snapshot
+            .read()
+            .expect("trust snapshot lock")
+            .revoked
+            .clone()
+    }
+
     pub fn device_name(&self, key: &DeviceId) -> Option<String> {
         self.snapshot
             .read()
@@ -289,8 +305,44 @@ impl TrustStore {
             .map(|(name, _)| name.clone())
     }
 
+    pub fn devices(&self) -> Vec<(DeviceId, String)> {
+        self.snapshot
+            .read()
+            .expect("trust snapshot lock")
+            .devices
+            .iter()
+            .map(|(id, (name, _))| (*id, name.clone()))
+            .collect()
+    }
+
     pub fn set_auto_approve(&self, on: bool) {
         self.auto_approve.store(on, Ordering::Relaxed);
+    }
+
+    pub fn auto_approve(&self) -> bool {
+        self.auto_approve.load(Ordering::Relaxed)
+    }
+
+    pub async fn settings(&self) -> Settings {
+        let config = self.doc.lock().await.config().clone();
+        Settings {
+            home_path: config.home_path,
+            relays: config.relays.as_text(),
+            lan_discovery: config.lan_discovery,
+            tailscale_auto_approve: config.tailscale_auto_approve,
+        }
+    }
+
+    pub async fn modify_config(
+        &self,
+        apply: impl FnOnce(&mut crate::config::ConfigDoc),
+    ) -> Result<(), TrustError> {
+        let mut doc = self.doc.lock().await;
+        apply(&mut doc);
+        doc.save(&self.config_dir).await?;
+        let snapshot = Self::snapshot_from(doc.config(), self.local_id());
+        *self.snapshot.write().expect("trust snapshot lock") = snapshot;
+        Ok(())
     }
 
     pub fn pairing(&self) -> &PairingRequests {

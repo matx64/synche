@@ -159,6 +159,11 @@ pub trait FolderExchange: Send + Sync {
         let _ = (peer, folder);
         false
     }
+
+    fn offer(&self, peer: &DeviceId, entry: &FolderState) {
+        let _ = (peer, entry);
+    }
+
     fn resync_requests(&self) -> Option<broadcast::Receiver<DeviceId>> {
         None
     }
@@ -888,6 +893,8 @@ async fn apply_folder_entries(
                     Err(close) => return Some(close),
                 }
             }
+        } else if entry.shared {
+            deps.folders.offer(&remote, &entry);
         }
         if peer.exchange.peer_entry(entry)
             && deps.folders.shared(&remote, folder)

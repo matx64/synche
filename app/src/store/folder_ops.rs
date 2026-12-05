@@ -1,5 +1,5 @@
 use super::queries::{file_row_from_row, folder_to_blob, kind_to_int, shape_error, u128_to_blob};
-use super::{FileRow, FolderRow, Store, StoreError};
+use super::{FileRow, FolderCounts, FolderRow, Store, StoreError};
 use crate::model::{DeviceId, FileInfo, FolderId, ReplicaId};
 use crate::util::hash::FileSignature;
 use crate::util::paths::RelativePath;
@@ -111,6 +111,170 @@ impl Store {
             rejections_overflow: row.try_get::<i64, _>("rejections_overflow")? != 0,
             state: row.try_get("state")?,
         }))
+    }
+
+    pub async fn all_folders(&self) -> Result<Vec<FolderRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT folder_id, name, adoption_id, index_id, max_seq, generation, root_dev,
+                    restore_pending, rejections_overflow, state
+             FROM folders ORDER BY folder_id",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id_blob: Vec<u8> = row.try_get("folder_id")?;
+            let id_bytes: [u8; 16] = id_blob
+                .as_slice()
+                .try_into()
+                .map_err(|_| StoreError::Io(shape_error()))?;
+            let folder_id = u128::from_le_bytes(id_bytes);
+            let adoption: Vec<u8> = row.try_get("adoption_id")?;
+            let adoption_bytes: [u8; 16] = adoption
+                .try_into()
+                .map_err(|_| StoreError::Io(shape_error()))?;
+            out.push(FolderRow {
+                folder_id,
+                name: row.try_get("name")?,
+                adoption_id: u128::from_le_bytes(adoption_bytes),
+                index_id: row.try_get::<i64, _>("index_id")? as u64,
+                max_seq: row.try_get::<i64, _>("max_seq")? as u64,
+                generation: row.try_get::<i64, _>("generation")? as u64,
+                root_dev: row.try_get::<i64, _>("root_dev")? as u64,
+                restore_pending: row.try_get::<i64, _>("restore_pending")? != 0,
+                rejections_overflow: row.try_get::<i64, _>("rejections_overflow")? != 0,
+                state: row.try_get("state")?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn purge_folder(&self, folder_id: FolderId) -> Result<(), StoreError> {
+        let blob = folder_to_blob(folder_id);
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        for table in [
+            "DELETE FROM files WHERE folder_id = ?",
+            "DELETE FROM needs WHERE folder_id = ?",
+            "DELETE FROM progress WHERE folder_id = ?",
+            "DELETE FROM item_errors WHERE folder_id = ?",
+            "DELETE FROM h2_rejections WHERE folder_id = ?",
+            "DELETE FROM vouches WHERE folder_id = ?",
+            "DELETE FROM index_sent WHERE folder_id = ?",
+            "DELETE FROM shares WHERE folder_id = ?",
+            "DELETE FROM folders WHERE folder_id = ?",
+        ] {
+            sqlx::query(table)
+                .bind(blob.as_slice())
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn set_share(
+        &self,
+        folder_id: FolderId,
+        device: DeviceId,
+        on: bool,
+    ) -> Result<(), StoreError> {
+        if on {
+            sqlx::query("INSERT OR IGNORE INTO shares (folder_id, device) VALUES (?, ?)")
+                .bind(folder_to_blob(folder_id).as_slice())
+                .bind(device.as_bytes().as_slice())
+                .execute(&self.pool)
+                .await?;
+        } else {
+            sqlx::query("DELETE FROM shares WHERE folder_id = ? AND device = ?")
+                .bind(folder_to_blob(folder_id).as_slice())
+                .bind(device.as_bytes().as_slice())
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn shares_for(&self, folder_id: FolderId) -> Result<Vec<DeviceId>, StoreError> {
+        let rows = sqlx::query("SELECT device FROM shares WHERE folder_id = ?")
+            .bind(folder_to_blob(folder_id).as_slice())
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|row| row.try_get::<Vec<u8>, _>("device").ok())
+            .filter_map(|bytes| {
+                let array: [u8; 32] = bytes.as_slice().try_into().ok()?;
+                Some(DeviceId::from_bytes(array))
+            })
+            .collect())
+    }
+
+    pub async fn all_shares(&self) -> Result<Vec<(FolderId, DeviceId)>, StoreError> {
+        let rows = sqlx::query("SELECT folder_id, device FROM shares")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let folder_blob: Vec<u8> = row.try_get("folder_id")?;
+            let device_blob: Vec<u8> = row.try_get("device")?;
+            let (folder, device) = match (
+                <[u8; 16]>::try_from(folder_blob.as_slice()),
+                <[u8; 32]>::try_from(device_blob.as_slice()),
+            ) {
+                (Ok(folder), Ok(device)) => {
+                    (u128::from_le_bytes(folder), DeviceId::from_bytes(device))
+                }
+                _ => continue,
+            };
+            out.push((folder, device));
+        }
+        Ok(out)
+    }
+
+    pub async fn folder_counts(&self, folder_id: FolderId) -> Result<FolderCounts, StoreError> {
+        let row = sqlx::query(
+            "SELECT
+               (SELECT COUNT(*) FROM files WHERE folder_id = ? AND deleted = 0 AND ignored = 0) AS items,
+               (SELECT COUNT(*) FROM needs WHERE folder_id = ?) AS needs,
+               (SELECT COUNT(*) FROM item_errors WHERE folder_id = ?)
+                 + (SELECT COUNT(*) FROM needs WHERE folder_id = ? AND state = 'failed') AS errors",
+        )
+        .bind(folder_to_blob(folder_id).as_slice())
+        .bind(folder_to_blob(folder_id).as_slice())
+        .bind(folder_to_blob(folder_id).as_slice())
+        .bind(folder_to_blob(folder_id).as_slice())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(FolderCounts {
+            items: row.try_get::<i64, _>("items")? as u64,
+            needs: row.try_get::<i64, _>("needs")? as u64,
+            errors: row.try_get::<i64, _>("errors")? as u64,
+        })
+    }
+
+    pub async fn conflict_rows(&self, folder_id: FolderId) -> Result<Vec<FileRow>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT folder_id, path, kind, size, mtime_ns, executable, hash, symlink_target,
+                    deleted, version, modified_by, seq, local_sig, ignored, tombstoned_at
+             FROM files
+             WHERE folder_id = ? AND deleted = 0 AND path LIKE '%\\_CONFLICT\\_%' ESCAPE '\\'
+             ORDER BY seq",
+        )
+        .bind(folder_to_blob(folder_id).as_slice())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| file_row_from_row(&row))
+            .collect::<Result<Vec<_>, _>>()
+    }
+
+    pub async fn failed_needs(&self, folder_id: FolderId) -> Result<Vec<NeedRow>, StoreError> {
+        Ok(self
+            .needs_for_folder(folder_id)
+            .await?
+            .into_iter()
+            .filter(|need| need.state == "failed")
+            .collect())
     }
 
     pub async fn files_for_folder(&self, folder_id: FolderId) -> Result<Vec<FileRow>, StoreError> {

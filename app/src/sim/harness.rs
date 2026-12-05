@@ -4,7 +4,7 @@ use crate::folder::pull_worker::PullWorker;
 use crate::folder::serve::{FolderFileServer, LocalFolderExchange};
 use crate::folder::{
     ApiCommand, FolderHandle, FolderMsg, FolderOptions, FolderRegistry, FolderSpec,
-    FolderStateKind, Puller, SpawnArgs, WallClock,
+    FolderStateKind, SpawnArgs, WallClock,
 };
 use crate::identity::{DeviceKey, NoWhois, TrustStore, fresh_instance, now_unix_ms};
 use crate::model::{DeviceId, FolderId, Kind, POISON_FLOOR};
@@ -381,6 +381,7 @@ impl Sim {
         let registry = FolderRegistry::new();
         let puller = PullWorker::new(store.clone(), registry.clone(), sessions.clone());
         let close_signal = CloseSignal::default();
+        let offers = Arc::new(crate::folder::serve::Offers::default());
         let endpoint = Endpoint {
             name: format!("node{node}"),
             device: key.id(),
@@ -391,6 +392,8 @@ impl Sim {
                 registry: registry.clone(),
                 store: store.clone(),
                 trust: trust.clone(),
+                offers: offers.clone(),
+                clock: self.nodes[node].clock.clone(),
             }),
             files: Arc::new(FolderFileServer {
                 store: store.clone(),

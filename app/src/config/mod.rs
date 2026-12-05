@@ -81,6 +81,14 @@ impl RelayChoice {
                 .map_err(|_| invalid("network.relays", "expected \"off\", \"n0\" or a relay URL")),
         }
     }
+
+    pub fn as_text(&self) -> String {
+        match self {
+            Self::Off => "off".to_string(),
+            Self::N0 => "n0".to_string(),
+            Self::Custom(url) => url.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +144,53 @@ impl ConfigDoc {
     pub fn set_sync_port(&mut self, port: Option<u16>) {
         self.config.sync_port = port;
         set_opt_u16(&mut self.doc, "sync", port);
+    }
+
+    pub fn set_auto_approve(&mut self, on: bool) {
+        self.config.tailscale_auto_approve = on;
+        match on {
+            true => self.doc["tailscale"]["auto_approve_same_user"] = value(on),
+            false => {
+                if let Some(tailscale) = self.doc["tailscale"].as_table_mut() {
+                    tailscale.remove("auto_approve_same_user");
+                    if tailscale.is_empty() {
+                        self.doc.remove("tailscale");
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn set_relays(&mut self, choice: RelayChoice) {
+        self.config.relays = choice.clone();
+        match choice {
+            RelayChoice::Off => {
+                if let Some(network) = self.doc["network"].as_table_mut() {
+                    network.remove("relays");
+                    if network.is_empty() {
+                        self.doc.remove("network");
+                    }
+                }
+            }
+            other => {
+                self.doc["network"]["relays"] = value(other.as_text());
+            }
+        }
+    }
+
+    pub fn set_lan_discovery(&mut self, on: bool) {
+        self.config.lan_discovery = on;
+        match on {
+            true => {
+                if let Some(network) = self.doc["network"].as_table_mut() {
+                    network.remove("mdns");
+                    if network.is_empty() {
+                        self.doc.remove("network");
+                    }
+                }
+            }
+            false => self.doc["network"]["mdns"] = value(on),
+        }
     }
 
     pub fn set_http_bind(&mut self, bind: Option<IpAddr>) {
