@@ -4,7 +4,7 @@ use crate::folder::pull_worker::PullWorker;
 use crate::folder::serve::{FolderFileServer, LocalFolderExchange};
 use crate::folder::{
     ApiCommand, FolderHandle, FolderMsg, FolderOptions, FolderRegistry, FolderSpec,
-    FolderStateKind, SpawnArgs, WallClock,
+    FolderStateKind, FolderStatus, SpawnArgs, WallClock,
 };
 use crate::identity::{DeviceKey, NoWhois, TrustStore, fresh_instance, now_unix_ms};
 use crate::model::{DeviceId, FolderId, Kind, POISON_FLOOR};
@@ -130,6 +130,7 @@ pub struct Sim {
     pub net: Arc<SimNet>,
     seed: u64,
     log: Vec<String>,
+    pending_commands: Vec<(usize, ApiCommand)>,
     dir: TempDir,
     _frozen: FrozenTime,
 }
@@ -210,6 +211,7 @@ impl Sim {
             net: SimNet::new(seed),
             seed,
             log: Vec::new(),
+            pending_commands: Vec::new(),
             dir: TempDir::new().expect("sim dir"),
             _frozen: FrozenTime::new(),
         }
@@ -677,7 +679,35 @@ impl Sim {
         None
     }
 
+    fn command_applied(status: &FolderStatus, command: &ApiCommand) -> bool {
+        match command {
+            ApiCommand::Pause => matches!(status.state, FolderStateKind::Paused(_)),
+            ApiCommand::Resume => status.state == FolderStateKind::Active,
+            _ => true,
+        }
+    }
+
+    async fn wait_pending_commands(&mut self) {
+        for _ in 0..STEP_BOUND {
+            self.pending_commands.retain(|(node, command)| {
+                let Some(handle) = self.nodes[*node].running.as_ref() else {
+                    return false;
+                };
+                let Some(folder) = handle.handles.get(&FOLDER) else {
+                    return false;
+                };
+                !Self::command_applied(&folder.ctx.status(), command)
+            });
+            if self.pending_commands.is_empty() {
+                return;
+            }
+            self.step(0).await;
+        }
+        self.pending_commands.clear();
+    }
+
     pub async fn settle(&mut self) {
+        self.wait_pending_commands().await;
         let mut stable = 0;
         let mut step = FIRST_STEP_MS;
         let mut last = String::new();
@@ -787,8 +817,9 @@ impl Sim {
         self.note(format!("command {node} {command:?}"));
         self.running(node).handles[&FOLDER]
             .msgs
-            .try_send(FolderMsg::Command(command))
+            .try_send(FolderMsg::Command(command.clone()))
             .expect("command");
+        self.pending_commands.push((node, command));
     }
 
     pub fn sabotage(&mut self, from: usize, to: usize, sabotage: Option<Sabotage>) {

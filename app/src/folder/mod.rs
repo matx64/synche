@@ -136,7 +136,7 @@ pub enum FolderMsg {
     Shutdown,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ApiCommand {
     ResolveConflict {
         copy_path: RelativePath,
