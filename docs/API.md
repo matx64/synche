@@ -30,7 +30,7 @@ A request with a valid `X-Synche-Token` header may skip the cookie (used by the 
 | POST | `/api/devices/{id}/accept` | yes | accept a pending pairing request |
 | POST | `/api/devices/{id}/reject` | yes | reject a pending pairing request |
 | DELETE | `/api/devices/{id}` | yes | revoke a device |
-| GET | `/api/folders` | | folders (state, counts, shares, warnings) and pending folder offers |
+| GET | `/api/folders` | | folders (state, counts, shares, warnings) and pending folder offers. With no other warning, `warning` carries git fetch problems, for example `waiting for git lock in <repo>` (`.` is the folder root) |
 | POST | `/api/folders` | yes | create a folder `{name}` → `201 {id}` |
 | DELETE | `/api/folders/{id}` | yes | stop syncing; rows purged, no disk change |
 | POST | `/api/folders/{id}/share` | yes | share with a paired device `{device}` |
