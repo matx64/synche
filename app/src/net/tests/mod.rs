@@ -142,19 +142,31 @@ pub(crate) struct StubFoldersState {
     pub advertise: HashMap<DeviceId, Vec<FolderState>>,
     pub batches: Vec<IndexBatch>,
     pub forwarded: Vec<(DeviceId, IndexBatch)>,
+    pub offered: Vec<(DeviceId, FolderId)>,
     pub violations: usize,
     pub stall: bool,
 }
 
 pub(crate) struct StubFolders {
     pub state: TokioMutex<StubFoldersState>,
+    changes: tokio::sync::watch::Sender<u64>,
 }
 
 impl StubFolders {
     pub fn new() -> Arc<Self> {
+        let (changes, _) = tokio::sync::watch::channel(0u64);
         Arc::new(Self {
             state: TokioMutex::new(StubFoldersState::default()),
+            changes,
         })
+    }
+
+    pub async fn bump(&self) {
+        self.changes.send_modify(|revision| *revision += 1);
+    }
+
+    pub async fn offered(&self) -> Vec<(DeviceId, FolderId)> {
+        self.state.lock().await.offered.clone()
     }
 
     pub async fn share_with(&self, peer: DeviceId, folder: FolderId) {
@@ -197,6 +209,16 @@ impl FolderExchange for StubFolders {
             Ok(state) => state.shared.contains(&(*peer, folder)),
             Err(_) => false,
         }
+    }
+
+    fn offer(&self, peer: &DeviceId, entry: &FolderState) {
+        if let Ok(mut state) = self.state.try_lock() {
+            state.offered.push((*peer, entry.folder_id));
+        }
+    }
+
+    fn changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.changes.subscribe())
     }
 
     async fn outbound(
