@@ -835,7 +835,6 @@ fn health_task(store: Arc<Store>, holdoff: Arc<AtomicBool>, shutdown: CloseSigna
     let holdoff_ms = store.authoring_hold_off().max(0) as u64;
     tokio::spawn(async move {
         let holdoff_wait = if holdoff_ms > 0 {
-            holdoff.store(true, Ordering::SeqCst);
             tracing::warn!(
                 "the last shutdown was unclean; authoring is held off for another {holdoff_ms}ms"
             );
@@ -1106,7 +1105,7 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
         registry: registry.clone(),
         sessions: sessions.clone(),
         puller: puller.clone(),
-        holdoff: Arc::new(AtomicBool::new(false)),
+        holdoff: Arc::new(AtomicBool::new(store.authoring_hold_off() > 0)),
         clock: clock.clone(),
         start_watcher: true,
         mailbox: 128,
@@ -1125,6 +1124,8 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
         .http_bind
         .or(config.http_bind)
         .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    let listener = http::server::bind(http_bind, http_port).await?;
+    let bound = listener.local_addr()?;
     let state = Arc::new(HttpState {
         device: key.id(),
         device_name: device_name.clone(),
@@ -1139,12 +1140,10 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
         tailscale: tailscale_rx,
         book: book.clone(),
         sync_ports,
-        http_port,
+        http_port: bound.port(),
         clock: clock.clone(),
         crashed: crashed.clone(),
     });
-    let listener = http::server::bind(http_bind, http_port).await?;
-    let bound = listener.local_addr()?;
     let mut http_task = tokio::spawn(http::server::serve(listener, state));
     if !bound.ip().is_loopback() {
         tracing::warn!(

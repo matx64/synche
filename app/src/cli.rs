@@ -146,6 +146,7 @@ async fn wait_redeemed(addr: SocketAddr, token_hex: &str, ticket: &str) {
 }
 
 const TICKET_POLLS: usize = 60;
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 
 async fn http_post(
     addr: SocketAddr,
@@ -158,8 +159,9 @@ async fn http_post(
     use hyper::body::Bytes;
     use hyper::{Request, header};
     use hyper_util::rt::TokioIo;
-    let stream = tokio::net::TcpStream::connect(addr)
+    let stream = tokio::time::timeout(REQUEST_TIMEOUT, tokio::net::TcpStream::connect(addr))
         .await
+        .map_err(|_| "could not reach the API in time".to_string())?
         .map_err(|e| format!("could not reach {addr}: {e}"))?;
     let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
@@ -178,9 +180,9 @@ async fn http_post(
     let request = builder
         .body(http_body_util::Full::new(Bytes::from(body.to_string())))
         .map_err(|e| e.to_string())?;
-    let response = sender
-        .send_request(request)
+    let response = tokio::time::timeout(REQUEST_TIMEOUT, sender.send_request(request))
         .await
+        .map_err(|_| "the API did not answer in time".to_string())?
         .map_err(|e| format!("the request failed: {e}"))?;
     if !response.status().is_success() {
         return Err(format!(
