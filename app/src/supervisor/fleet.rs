@@ -46,6 +46,7 @@ pub enum SupCommand {
 pub struct SupDeps {
     pub device: DeviceId,
     pub device_name: String,
+    pub instance: [u8; 16],
     pub store: Arc<Store>,
     pub trust: Arc<TrustStore>,
     pub registry: Arc<FolderRegistry>,

@@ -206,6 +206,7 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
     let deps = SupDeps {
         device: key.id(),
         device_name: device_name.clone(),
+        instance: fresh_instance(),
         store: store.clone(),
         trust: trust.clone(),
         registry: registry.clone(),
@@ -277,7 +278,6 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
         files.clone(),
         close_signal.clone(),
         handles,
-        fresh_instance(),
     ));
     let handles = SessionHandleBundle {
         dialer: dialer_handle.clone(),
@@ -290,7 +290,6 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
         files.clone(),
         close_signal.clone(),
         handles,
-        fresh_instance(),
     ));
     tokio::spawn(observe(
         deps.clone(),

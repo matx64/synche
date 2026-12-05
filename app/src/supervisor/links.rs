@@ -18,7 +18,6 @@ fn session_deps(
     exchange: &Arc<LocalFolderExchange>,
     files: &Arc<FolderFileServer>,
     close_signal: &CloseSignal,
-    instance: [u8; 16],
     path: ConnPath,
 ) -> SessionDeps {
     SessionDeps {
@@ -33,7 +32,7 @@ fn session_deps(
             device_name: deps.device_name.clone(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             capabilities: 0,
-            instance,
+            instance: deps.instance,
             path,
         },
     }
@@ -85,7 +84,6 @@ pub(super) async fn accept_loop(
     files: Arc<FolderFileServer>,
     close_signal: CloseSignal,
     handles: SessionHandleBundle,
-    instance: [u8; 16],
 ) {
     loop {
         let handshake = tokio::select! {
@@ -117,7 +115,6 @@ pub(super) async fn accept_loop(
             &exchange,
             &files,
             &close_signal,
-            instance,
             addr.map(classify_addr).unwrap_or(ConnPath::Unknown),
         );
         spawn_session(
@@ -156,7 +153,6 @@ pub(super) async fn dial_links_task(
     files: Arc<FolderFileServer>,
     close_signal: CloseSignal,
     handles: SessionHandleBundle,
-    instance: [u8; 16],
 ) {
     while let Some(dialed) = link_rx.recv().await {
         let session = session_deps(
@@ -165,7 +161,6 @@ pub(super) async fn dial_links_task(
             &exchange,
             &files,
             &close_signal,
-            instance,
             dialed.addr.map(classify_addr).unwrap_or(ConnPath::Unknown),
         );
         spawn_session(

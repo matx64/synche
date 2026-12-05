@@ -65,6 +65,7 @@ Dependency rule: `model`/`util` know nothing about the rest; `store`/`config` kn
 ### Startup and shutdown (supervisor)
 
 - Order: config load → device key + API token → store open → address book → TrustStore → SessionSet/registry/pull worker → iroh endpoint (`NetEndpoint::bind_with`, LAN name only when `lan_discovery`) → static addresses → `load_seen` → Tailscale session → dialer task → HTTP listener → folder fleet → accept loop → dialed-link loop → SSE observer → signal watcher.
+- The `Hello` instance id is drawn once per process (`SupDeps::instance`); accepted and dialed sessions both send it. Two ids make an honest device look duplicated when both sides dial at once.
 - Authoring holdoff comes from `store.authoring_hold_off()` (unclean-open count); `health_task` releases it when the holdoff ends and marks the store healthy 10 minutes past that point.
 - Shutdown: `CloseSignal` fires `Close::Shutdown`, endpoint closes, dialer aborts, sessions drain (15 s cap), folder actors shut down, puller drains, `store.shutdown_clean()` + `store.close()`.
 - Home-path change (PUT /api/settings) goes through `SupCommand::ReloadHome`: fleet shuts down and respawns actors under the new root; sessions stay up.
