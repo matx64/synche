@@ -150,4 +150,9 @@ CREATE TABLE IF NOT EXISTS shares (
   device    BLOB NOT NULL,
   PRIMARY KEY (folder_id, device)
 );
+
+CREATE TABLE IF NOT EXISTS git_remotes (
+  device      BLOB PRIMARY KEY,
+  remote_name TEXT NOT NULL UNIQUE COLLATE NOCASE
+);
 ";

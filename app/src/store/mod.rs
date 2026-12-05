@@ -1,6 +1,7 @@
 mod folder_ops;
 mod folder_tx;
 mod folders;
+mod git_remotes;
 mod peers;
 mod queries;
 mod records;
