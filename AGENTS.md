@@ -74,9 +74,9 @@ Dependency rule: `model`/`util` know nothing about the rest; `git` knows `util`;
 
 ### Git repositories (design §15)
 
-- `git::is_never_synced` (a `.git` path component) is the only lexical `.git` rule; `folder::is_permanently_excluded` adds `.synche/`. A peer row it matches is a violation.
-- `git::within_boundary` / `git::boundary_kind`: a directory below the folder root whose `.git` file points at a linked worktree or a submodule is excluded as a whole, itself included. It is a device-local rule: `IgnoreRules::decide` applies it (rows are flagged, remote rows become `ignored` needs, never tombstones or violations), and `commit::check_ancestors` refuses to write or serve through it. The folder root is never a boundary, and a `.git` file pointing anywhere else (separate git dir) marks an ordinary repo.
-- `git::probe` runs once at startup (git >= 2.48); the result reaches folder actors through `SupDeps::git` / `FolderOptions::git` (default: missing) and `/api/info`. Nothing is written under `.git` unless it is `Ready`, including the §9.4 `info/exclude` line.
+- `git::is_never_synced` (a `.git` path component, matched case-insensitively through `git::is_dot_git` on every platform) is the only lexical `.git` rule; never compare a name to `".git"` directly. `folder::is_permanently_excluded` adds `.synche/`. A peer row it matches is a violation.
+- `git::within_boundary` / `git::boundary_kind`: a directory below the folder root whose `.git` file points at a linked worktree or a submodule is excluded as a whole, itself included. It is a device-local rule: `IgnoreRules::decide` applies it (rows are flagged, remote rows become `ignored` needs, never tombstones or violations, while the boundary stands; once it is gone the path rejoins sync like an un-ignored one), and `commit::check_ancestors` refuses to write or serve through it. The folder root is never a boundary, and a `.git` file pointing anywhere else (separate git dir) marks an ordinary repo.
+- `git::probe` runs once at startup (git >= 2.48, 5 s timeout, any failure is `Missing` with a reason); the result reaches folder actors through `SupDeps::git` / `FolderOptions::git` (default: missing) and `/api/info`. Nothing is written under `.git` unless it is `Ready`, including the §9.4 `info/exclude` line.
 - Scans record the repo roots, worktrees and submodules they meet in `FolderCtx::repos()`.
 
 ### Sharing

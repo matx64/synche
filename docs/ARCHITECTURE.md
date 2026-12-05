@@ -35,7 +35,7 @@ Folder actors own their folder's disk and store rows. Sessions, the HTTP layer, 
 
 ## Git repositories
 
-Nothing under a `.git` directory, and no `.git` file, is ever file-synced. A directory with a `.git` directory is an ordinary repo: its working tree syncs. A linked worktree or a submodule inside a folder (a `.git` file pointing into `worktrees/` or `modules/`) is a boundary that this device does not sync; rows that synced before are frozen, not deleted. Bare repositories are excluded with a folder warning. At startup Synche probes for git 2.48 or newer; without it nothing is written under `.git` and `/api/info` carries a warning. Git data transport is not implemented yet ([design §15](design/0001-core-v1.md#15-git-model-phase-3)).
+Nothing under a `.git` directory, and no `.git` file, is ever file-synced; the name matches in any letter case. A directory with a `.git` directory is an ordinary repo: its working tree syncs. A linked worktree or a submodule inside a folder (a `.git` file pointing into `worktrees/` or `modules/`) is a boundary that this device does not sync. Rows that synced before are frozen while the boundary stands. When it disappears (`git worktree remove` or `move`, `git submodule deinit`), the path rejoins sync as an un-ignored path does: a file now missing is a delete that reaches peers, and a concurrent peer edit still wins through the conflict policy. Bare repositories are excluded with a folder warning. At startup Synche probes for git 2.48 or newer; without it nothing is written under `.git` and `/api/info` carries a warning. Git data transport is not implemented yet ([design §15](design/0001-core-v1.md#15-git-model-phase-3)).
 
 ## Trust model
 
