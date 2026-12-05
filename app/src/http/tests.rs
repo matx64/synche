@@ -1,0 +1,689 @@
+use crate::config;
+use crate::discovery::{SharedBook, shared_book};
+use crate::folder::pull_worker::PullWorker;
+use crate::folder::serve::Offers;
+use crate::folder::{FolderRegistry, WallClock};
+use crate::http::sse;
+use crate::http::sse::SseEvent;
+use crate::http::{HttpState, server};
+use crate::identity::{DeviceKey, NoWhois, TrustStore, now_unix_ms};
+use crate::net::registry::SessionSet;
+use crate::store::{Store, StoreLimits};
+use crate::supervisor::{SupCommand, SupDeps};
+use axum::{
+    body::Body,
+    http::{Request, StatusCode, header},
+};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+use std::sync::atomic::{AtomicI64, Ordering};
+use tower::ServiceExt;
+use tower_http::trace::TraceLayer;
+
+struct TickClock(AtomicI64);
+
+impl WallClock for TickClock {
+    fn now_ms(&self) -> i64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+impl TickClock {
+    fn advance(&self, ms: i64) {
+        self.0.fetch_add(ms, Ordering::SeqCst);
+    }
+}
+
+const TOKEN: [u8; 32] = [7; 32];
+
+struct TestHttp {
+    _dir: tempfile::TempDir,
+    state: Arc<HttpState>,
+    router: axum::Router,
+    clock: Arc<TickClock>,
+}
+
+async fn test_http() -> TestHttp {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let root = dir.path().to_path_buf();
+    let data = root.join("data");
+    let config_dir = root.join("config");
+    let home = root.join("home");
+    std::fs::create_dir_all(&data).expect("data dir");
+    std::fs::create_dir_all(&home).expect("home dir");
+    let key = DeviceKey::generate();
+    let device = key.id();
+    let store = Arc::new(
+        Store::open(
+            &data,
+            device,
+            Arc::new(key),
+            now_unix_ms(),
+            StoreLimits::default(),
+        )
+        .await
+        .expect("store"),
+    );
+    let doc = default_doc(&config_dir, &home).await;
+    let clock = Arc::new(TickClock(AtomicI64::new(now_unix_ms())));
+    let trust = TrustStore::new(doc, config_dir, device, store.clone(), Arc::new(NoWhois));
+    let sessions = SessionSet::new(device);
+    let registry = FolderRegistry::new();
+    let offers = Arc::new(Offers::default());
+    let puller = PullWorker::new(store.clone(), registry.clone(), sessions.clone());
+    let (events, _events_rx) = sse::channel();
+    let (control, command_rx) = tokio::sync::mpsc::channel::<SupCommand>(16);
+    let book: SharedBook = shared_book(0);
+    let deps = SupDeps {
+        device,
+        device_name: "test-node".to_string(),
+        store: store.clone(),
+        trust: trust.clone(),
+        registry: registry.clone(),
+        sessions: sessions.clone(),
+        puller,
+        holdoff: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        clock: clock.clone(),
+        start_watcher: false,
+        mailbox: 64,
+        crashed: Arc::new(StdMutex::new(Default::default())),
+    };
+    tokio::spawn(drain_commands(deps.clone(), command_rx));
+    let state = Arc::new(HttpState {
+        device,
+        device_name: "test-node".to_string(),
+        store,
+        trust,
+        registry,
+        sessions,
+        offers,
+        events,
+        control,
+        auth: crate::http::auth::Auth::new(TOKEN),
+        tailscale: tokio::sync::watch::channel(
+            crate::discovery::tailscale::TailscaleStatus::Starting,
+        )
+        .1,
+        book,
+        sync_ports: vec![0],
+        http_port: 1,
+        clock: clock.clone(),
+        crashed: deps.crashed.clone(),
+    });
+    let router = server::served_router(state.clone(), std::net::IpAddr::from([127, 0, 0, 1]), 1)
+        .layer(TraceLayer::new_for_http());
+    TestHttp {
+        _dir: dir,
+        state,
+        router,
+        clock,
+    }
+}
+
+async fn drain_commands(deps: SupDeps, mut rx: tokio::sync::mpsc::Receiver<SupCommand>) {
+    let mut fleet = crate::supervisor::Fleet::new();
+    while let Some(command) = rx.recv().await {
+        crate::supervisor::handle_command(&deps, &mut fleet, command).await;
+    }
+}
+
+async fn default_doc(config_dir: &Path, home: &Path) -> config::ConfigDoc {
+    std::fs::create_dir_all(config_dir).expect("config dir");
+    let path = config_dir.join("config.toml");
+    std::fs::write(&path, format!("home_path = \"{}\"\n", home.display())).expect("config write");
+    let load = config::load(config_dir).await.expect("config load");
+    load.doc
+}
+
+async fn send(router: &axum::Router, request: Request<Body>) -> axum::response::Response {
+    router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("oneshot response")
+}
+
+fn get(uri: &str, host: &str) -> Request<Body> {
+    Request::builder()
+        .uri(uri)
+        .header(header::HOST, host)
+        .body(Body::empty())
+        .expect("request builds")
+}
+
+fn request_with(
+    method: Method2,
+    uri: &str,
+    host: &str,
+    body: Body,
+    headers: Vec<(&str, String)>,
+) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(match method {
+            Method2::Post => hyper::Method::POST,
+            Method2::Put => hyper::Method::PUT,
+            Method2::Delete => hyper::Method::DELETE,
+        })
+        .uri(uri)
+        .header(header::HOST, host);
+    for (name, value) in headers {
+        builder = builder.header(name, value);
+    }
+    builder.body(body).expect("request builds")
+}
+
+enum Method2 {
+    Post,
+    Put,
+    Delete,
+}
+
+fn token_header() -> Vec<(&'static str, String)> {
+    let hex: String = TOKEN.iter().map(|byte| format!("{byte:02x}")).collect();
+    vec![("x-synche-token", hex)]
+}
+
+fn json_body(value: &Value) -> Body {
+    Body::from(value.to_string())
+}
+
+fn json_request(
+    method: Method2,
+    uri: &str,
+    value: &Value,
+    headers: Vec<(&str, String)>,
+) -> Request<Body> {
+    let mut headers = headers;
+    headers.push(("content-type", "application/json".to_string()));
+    request_with(method, uri, "localhost:1", json_body(value), headers)
+}
+
+async fn body_json(response: axum::response::Response) -> Value {
+    let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+        .await
+        .expect("body");
+    serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+async fn test_request_guard() {
+    let env = test_http().await;
+    let router = &env.router;
+    let rows: Vec<(Request<Body>, StatusCode)> = vec![
+        (get("/", "localhost:1"), StatusCode::OK),
+        (get("/", "127.0.0.1:1"), StatusCode::OK),
+        (get("/", "[::1]:1"), StatusCode::OK),
+        (get("/", "evil.example:1"), StatusCode::FORBIDDEN),
+        (get("/", "localhost.localdomain:1"), StatusCode::FORBIDDEN),
+        (
+            Request::builder()
+                .uri("/")
+                .body(Body::empty())
+                .expect("no host request"),
+            StatusCode::FORBIDDEN,
+        ),
+        (get("/api/info", "localhost:1"), StatusCode::OK),
+        (
+            request_with(
+                Method2::Post,
+                "/api/devices",
+                "localhost:1",
+                json_body(&json!({"id": "x"})),
+                Vec::new(),
+            ),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            request_with(
+                Method2::Post,
+                "/api/devices",
+                "localhost:1",
+                json_body(&json!({})),
+                vec![("origin", "http://localhost:1".to_string())],
+            ),
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            request_with(
+                Method2::Post,
+                "/api/devices",
+                "localhost:1",
+                json_body(&json!({})),
+                vec![("origin", "http://evil.example:1".to_string())],
+            ),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            request_with(
+                Method2::Post,
+                "/api/devices",
+                "evil.example:1",
+                json_body(&json!({})),
+                token_header(),
+            ),
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            request_with(
+                Method2::Post,
+                "/api/devices",
+                "localhost:1",
+                json_body(&json!({})),
+                {
+                    let mut headers = token_header();
+                    headers.push(("content-type", "application/json".to_string()));
+                    headers
+                },
+            ),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ];
+    for (request, expected) in rows {
+        let response = send(router, request).await;
+        assert_eq!(response.status(), expected, "guard row status");
+    }
+    let ok = send(router, get("/api/info", "localhost:1")).await;
+    let headers = ok.headers();
+    assert!(headers.contains_key("x-synche-version"));
+    assert_eq!(
+        headers.get("x-content-type-options").expect("nosniff"),
+        "nosniff"
+    );
+    assert_eq!(headers.get("x-frame-options").expect("frame"), "DENY");
+    assert_eq!(
+        headers.get("content-security-policy").expect("csp"),
+        "frame-ancestors 'none'"
+    );
+    let denied = send(router, get("/", "evil.example:1")).await;
+    let headers = denied.headers();
+    assert_eq!(
+        headers.get("x-frame-options").expect("frame on 403"),
+        "DENY"
+    );
+    assert!(headers.contains_key("x-content-type-options"));
+    assert!(headers.contains_key("content-security-policy"));
+    let info = body_json(send(router, get("/api/info", "localhost:1")).await).await;
+    assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
+    assert!(info["device"].as_str().is_some());
+    assert!(info["warnings"].is_array());
+}
+
+#[tokio::test]
+async fn test_token_tickets() {
+    let env = test_http().await;
+    let router = &env.router;
+    let gate = request_with(
+        Method2::Post,
+        "/api/devices",
+        "localhost:1",
+        json_body(&json!({})),
+        vec![("origin", "http://localhost:1".to_string())],
+    );
+    assert_eq!(send(router, gate).await.status(), StatusCode::UNAUTHORIZED);
+    let wrong = request_with(
+        Method2::Post,
+        "/api/ticket",
+        "localhost:1",
+        Body::empty(),
+        vec![("x-synche-token", "00".repeat(32))],
+    );
+    assert_eq!(send(router, wrong).await.status(), StatusCode::UNAUTHORIZED);
+    let issued = send(
+        router,
+        request_with(
+            Method2::Post,
+            "/api/ticket",
+            "localhost:1",
+            Body::empty(),
+            token_header(),
+        ),
+    )
+    .await;
+    assert_eq!(issued.status(), StatusCode::OK);
+    let ticket = body_json(issued).await["ticket"]
+        .as_str()
+        .expect("ticket string")
+        .to_string();
+    let redeem = request_with(
+        Method2::Post,
+        "/auth",
+        "localhost:1",
+        Body::from(format!("ticket={ticket}")),
+        vec![("origin", "null".to_string())],
+    );
+    let redeemed = send(router, redeem).await;
+    assert_eq!(redeemed.status(), StatusCode::SEE_OTHER);
+    let cookie = redeemed
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("cookie set")
+        .to_str()
+        .expect("cookie text")
+        .to_string();
+    assert!(cookie.starts_with("synche_session="));
+    assert!(cookie.contains("HttpOnly"));
+    assert!(cookie.contains("SameSite=Strict"));
+    let again = request_with(
+        Method2::Post,
+        "/auth",
+        "localhost:1",
+        Body::from(format!("ticket={ticket}")),
+        vec![("origin", "null".to_string())],
+    );
+    assert_eq!(send(router, again).await.status(), StatusCode::UNAUTHORIZED);
+    let second = body_json(
+        send(
+            router,
+            request_with(
+                Method2::Post,
+                "/api/ticket",
+                "localhost:1",
+                Body::empty(),
+                token_header(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    let ticket2 = second["ticket"]
+        .as_str()
+        .expect("second ticket")
+        .to_string();
+    let foreign = request_with(
+        Method2::Post,
+        "/auth",
+        "evil.example:1",
+        Body::from(format!("ticket={ticket2}")),
+        vec![("origin", "http://evil.example:1".to_string())],
+    );
+    assert_eq!(send(router, foreign).await.status(), StatusCode::FORBIDDEN);
+    let still_live = body_json(
+        send(
+            router,
+            json_request(
+                Method2::Post,
+                "/api/ticket/status",
+                &json!({"ticket": ticket2}),
+                token_header(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(still_live["live"], json!(true));
+    env.clock.advance(61_000);
+    let expired = request_with(
+        Method2::Post,
+        "/auth",
+        "localhost:1",
+        Body::from(format!("ticket={ticket2}")),
+        vec![("origin", "null".to_string())],
+    );
+    assert_eq!(
+        send(router, expired).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let status_after = body_json(
+        send(
+            router,
+            json_request(
+                Method2::Post,
+                "/api/ticket/status",
+                &json!({"ticket": ticket2}),
+                token_header(),
+            ),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(status_after["live"], json!(false));
+}
+
+#[tokio::test]
+async fn test_api_contract() {
+    let env = test_http().await;
+    let router = &env.router;
+    let peer = DeviceKey::generate();
+    let peer_id = peer.id();
+    let peer_text = crate::util::paths::device_id_text(peer_id);
+    let paired = send(
+        router,
+        json_request(
+            Method2::Post,
+            "/api/devices",
+            &json!({"id": peer_text, "name": "Laptop"}),
+            token_header(),
+        ),
+    )
+    .await;
+    assert_eq!(paired.status(), StatusCode::OK);
+    assert!(env.state.trust.is_trusted(&peer_id));
+    let other = DeviceKey::generate();
+    let other_id = other.id();
+    let other_text = crate::util::paths::device_id_text(other_id);
+    env.state
+        .trust
+        .pairing()
+        .note(other_id, "Inbound", env.clock.now_ms())
+        .await;
+    let accept = send(
+        router,
+        request_with(
+            Method2::Post,
+            &format!("/api/devices/{other_text}/accept"),
+            "localhost:1",
+            Body::empty(),
+            token_header(),
+        ),
+    )
+    .await;
+    assert_eq!(accept.status(), StatusCode::OK);
+    assert!(env.state.trust.is_trusted(&other_id));
+    let revoke = send(
+        router,
+        request_with(
+            Method2::Delete,
+            &format!("/api/devices/{peer_text}"),
+            "localhost:1",
+            Body::empty(),
+            token_header(),
+        ),
+    )
+    .await;
+    assert_eq!(revoke.status(), StatusCode::OK);
+    assert!(!env.state.trust.is_trusted(&peer_id));
+    assert!(env.state.trust.is_revoked(&peer_id));
+    let created = send(
+        router,
+        json_request(
+            Method2::Post,
+            "/api/folders",
+            &json!({"name": "docs"}),
+            token_header(),
+        ),
+    )
+    .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let folder_id = {
+        let value = body_json(created).await;
+        u128::from_str_radix(value["id"].as_str().expect("folder id"), 16).expect("folder id hex")
+    };
+    assert!(
+        env.state
+            .store
+            .folder_row(folder_id)
+            .await
+            .expect("folder row")
+            .is_some()
+    );
+    let share = send(
+        router,
+        json_request(
+            Method2::Post,
+            &format!("/api/folders/{folder_id:x}/share"),
+            &json!({"device": other_text}),
+            token_header(),
+        ),
+    )
+    .await;
+    assert_eq!(share.status(), StatusCode::NO_CONTENT);
+    assert!(
+        env.state
+            .store
+            .shares_for(folder_id)
+            .await
+            .expect("shares")
+            .contains(&other_id)
+    );
+    let unshare = send(
+        router,
+        json_request(
+            Method2::Post,
+            &format!("/api/folders/{folder_id:x}/unshare"),
+            &json!({"device": other_text}),
+            token_header(),
+        ),
+    )
+    .await;
+    assert_eq!(unshare.status(), StatusCode::NO_CONTENT);
+    let listed = body_json(send(router, get("/api/folders", "localhost:1")).await).await;
+    assert_eq!(listed["folders"][0]["id"], json!(format!("{folder_id:x}")));
+    let resolve_missing = send(
+        router,
+        json_request(
+            Method2::Post,
+            "/api/conflicts/resolve",
+            &json!({
+                "folder_id": format!("{folder_id:x}"),
+                "copy_path": "notes_CONFLICT_1_aabbccdd.txt",
+                "action": "keep-mine"
+            }),
+            token_header(),
+        ),
+    )
+    .await;
+    assert_eq!(resolve_missing.status(), StatusCode::NOT_FOUND);
+    let new_home = env._dir.path().join("home2");
+    std::fs::create_dir_all(&new_home).expect("new home");
+    let settings = send(
+        router,
+        json_request(
+            Method2::Put,
+            "/api/settings",
+            &json!({"home_path": new_home.display().to_string(), "relays": "off", "lan_discovery": false}),
+            token_header(),
+        ),
+    )
+    .await;
+    assert_eq!(settings.status(), StatusCode::OK);
+    let saved =
+        std::fs::read_to_string(env._dir.path().join("config/config.toml")).expect("config read");
+    assert!(saved.contains(&new_home.display().to_string()));
+    assert!(saved.contains("mdns = false"));
+    assert_eq!(
+        env.state
+            .store
+            .all_folders()
+            .await
+            .expect("folders after reload")
+            .len(),
+        1
+    );
+    let deleted = send(
+        router,
+        request_with(
+            Method2::Delete,
+            &format!("/api/folders/{folder_id:x}"),
+            "localhost:1",
+            Body::empty(),
+            token_header(),
+        ),
+    )
+    .await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    assert!(
+        env.state
+            .store
+            .folder_row(folder_id)
+            .await
+            .expect("purged row")
+            .is_none()
+    );
+    let rows: Vec<(SseEvent, &str, &[&str])> = vec![
+        (
+            SseEvent::DeviceConnected {
+                device: "abc".to_string(),
+                path: "lan".to_string(),
+            },
+            "DeviceConnected",
+            &["device", "path"],
+        ),
+        (
+            SseEvent::PairingRequested {
+                device: "abc".to_string(),
+                name: "n".to_string(),
+                short: "s".to_string(),
+            },
+            "PairingRequested",
+            &["device", "name", "short"],
+        ),
+        (
+            SseEvent::FolderOffered {
+                folder: "1".to_string(),
+                name: "docs".to_string(),
+                from: "abc".to_string(),
+            },
+            "FolderOffered",
+            &["folder", "name", "from"],
+        ),
+        (
+            SseEvent::FolderStateChanged {
+                folder: "1".to_string(),
+                state: "active".to_string(),
+                items: 1,
+                needs: 0,
+                errors: 0,
+                reason: None,
+                warning: None,
+            },
+            "FolderStateChanged",
+            &["folder", "state", "items", "needs", "errors"],
+        ),
+        (
+            SseEvent::ItemFailed {
+                folder: "1".to_string(),
+                path: "a".to_string(),
+                error: "e".to_string(),
+            },
+            "ItemFailed",
+            &["folder", "path", "error"],
+        ),
+        (
+            SseEvent::ConflictDetected {
+                folder: "1".to_string(),
+                copy_path: "c".to_string(),
+                origin_path: "o".to_string(),
+            },
+            "ConflictDetected",
+            &["folder", "copy_path", "origin_path"],
+        ),
+        (
+            SseEvent::SettingsChanged { keys: vec![] },
+            "SettingsChanged",
+            &["keys"],
+        ),
+    ];
+    for (event, name, fields) in rows {
+        let parsed: Value = serde_json::from_str(&event.json()).expect("event json");
+        assert_eq!(event.name(), name, "event name");
+        assert_eq!(parsed["event"], json!(name), "event tag");
+        for field in fields {
+            assert!(
+                parsed["data"].get(*field).is_some(),
+                "{name} carries {field}"
+            );
+        }
+    }
+}

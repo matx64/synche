@@ -1,0 +1,819 @@
+use crate::folder::{ApiCommand, FolderMsg, ResolveAction};
+use crate::http::HttpState;
+use crate::http::auth;
+use crate::http::sse::SseEvent;
+use crate::identity::TrustError;
+use crate::model::DeviceId;
+use crate::supervisor::{self, SupCommand};
+use crate::util::paths::{RelativePath, device_id_from_text, device_id_text};
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    middleware::{self, Next},
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+    routing::{delete, get, post, put},
+};
+use futures::Stream;
+use serde::Deserialize;
+use serde_json::json;
+use std::convert::Infallible;
+use std::sync::Arc;
+
+fn ok_json(value: serde_json::Value) -> Response {
+    (StatusCode::OK, Json(value)).into_response()
+}
+
+fn error(status: StatusCode, code: &str, message: &str) -> Response {
+    (status, Json(json!({ "error": code, "message": message }))).into_response()
+}
+
+fn bad_request(message: &str) -> Response {
+    error(StatusCode::BAD_REQUEST, "bad_request", message)
+}
+
+fn not_found(message: &str) -> Response {
+    error(StatusCode::NOT_FOUND, "not_found", message)
+}
+
+fn unauthorized() -> Response {
+    error(
+        StatusCode::UNAUTHORIZED,
+        "unauthorized",
+        "Sign in with `synche open` to run this action.",
+    )
+}
+
+fn supervisor_down() -> Response {
+    error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "supervisor",
+        "the supervisor is not running",
+    )
+}
+
+async fn token_gate(
+    state: Arc<HttpState>,
+    request: axum::extract::Request,
+    next: Next,
+) -> Response {
+    if token_allowed(&state, request.headers()) {
+        return next.run(request).await;
+    }
+    unauthorized()
+}
+
+fn token_allowed(state: &HttpState, headers: &HeaderMap) -> bool {
+    if auth::cookie_present(headers) {
+        return true;
+    }
+    if let Some(token) = headers
+        .get("x-synche-token")
+        .and_then(|value| value.to_str().ok())
+    {
+        return state.auth.token_matches(token);
+    }
+    false
+}
+
+pub fn routes(state: Arc<HttpState>) -> Router {
+    let ungated = Router::new()
+        .route("/api/ticket", post(auth::issue_ticket))
+        .route("/api/ticket/status", post(auth::ticket_status))
+        .route("/auth", get(auth::paste_form).post(auth::redeem))
+        .route("/api/info", get(info))
+        .route("/api/events", get(events))
+        .route("/api/devices", get(devices))
+        .route("/api/folders", get(folders).post(create_folder))
+        .route("/api/folders/{id}/rescan", post(rescan_folder))
+        .route("/api/folders/{id}/errors", get(folder_errors))
+        .route("/api/conflicts", get(conflicts))
+        .route("/api/settings", get(settings))
+        .with_state(state.clone());
+    let gated_state = state.clone();
+    let gated = Router::new()
+        .route("/api/devices", post(pair_device))
+        .route("/api/devices/{id}/accept", post(accept_device))
+        .route("/api/devices/{id}/reject", post(reject_device))
+        .route("/api/devices/{id}", delete(revoke_device))
+        .route("/api/folders/{id}", delete(delete_folder))
+        .route("/api/folders/{id}/share", post(share_folder))
+        .route("/api/folders/{id}/unshare", post(unshare_folder))
+        .route("/api/folders/{id}/accept", post(accept_offer))
+        .route("/api/folders/{id}/adopt", post(adopt_folder))
+        .route("/api/folders/{id}/vouches/clear", post(clear_vouches))
+        .route("/api/conflicts/resolve", post(resolve_conflict))
+        .route("/api/settings", put(update_settings))
+        .layer(middleware::from_fn(
+            move |request: axum::extract::Request, next: Next| {
+                let state = gated_state.clone();
+                async move { token_gate(state, request, next).await }
+            },
+        ))
+        .with_state(state);
+    ungated.merge(gated)
+}
+
+async fn info(State(state): State<Arc<HttpState>>) -> Response {
+    let settings = state.trust.settings().await;
+    let mut warnings = Vec::new();
+    let tailscale = state.tailscale.borrow().clone();
+    if let crate::discovery::tailscale::TailscaleStatus::Unavailable(reason) = tailscale {
+        warnings.push(reason);
+    }
+    match settings.relays.as_str() {
+        "off" => warnings.push(
+            "relays are off; devices behind NAT need LAN, Tailscale or a static address"
+                .to_string(),
+        ),
+        "n0" => {}
+        _ => warnings.push("a custom relay is configured".to_string()),
+    }
+    if !settings.lan_discovery {
+        warnings.push("LAN discovery is off; peers need static addresses".to_string());
+    }
+    ok_json(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "device": device_id_text(state.device),
+        "device_short": crate::util::paths::short_id(state.device.as_bytes()),
+        "device_name": state.device_name,
+        "http_port": state.http_port,
+        "sync_ports": state.sync_ports,
+        "warnings": warnings,
+    }))
+}
+
+async fn events(
+    State(state): State<Arc<HttpState>>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    let rx = state.events.subscribe();
+    Sse::new(event_stream(rx)).keep_alive(KeepAlive::default())
+}
+
+fn event_stream(
+    rx: tokio::sync::broadcast::Receiver<SseEvent>,
+) -> impl Stream<Item = Result<Event, Infallible>> {
+    futures::stream::unfold(rx, |mut rx| async move {
+        loop {
+            match rx.recv().await {
+                Ok(event) => {
+                    let sse = Event::default().event(event.name()).data(event.json());
+                    return Some((Ok(sse), rx));
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    })
+}
+
+fn parse_device(text: &str) -> Option<DeviceId> {
+    device_id_from_text(text).map(DeviceId::from_bytes)
+}
+
+fn device_error(status: StatusCode, e: TrustError) -> Response {
+    match e {
+        TrustError::NoRequest(_) => not_found("no pending pairing request for this device"),
+        TrustError::NotPaired(_) => not_found("this device is not paired"),
+        other => error(status, "trust", &other.to_string()),
+    }
+}
+
+async fn devices(State(state): State<Arc<HttpState>>) -> Response {
+    let now = state.clock.now_ms();
+    let mut rows = Vec::new();
+    for (id, name) in state.trust.devices() {
+        let connected = state.sessions.is_live(&id);
+        let error = state.sessions.error(&id);
+        let candidates = state
+            .book
+            .lock()
+            .expect("address book lock")
+            .candidates(&id, now);
+        let path = connected.then(|| path_kind(&candidates));
+        rows.push(json!({
+            "id": device_id_text(id),
+            "short": crate::util::paths::short_id(id.as_bytes()),
+            "name": name,
+            "connected": connected,
+            "path": path,
+            "error": error,
+        }));
+    }
+    let pending: Vec<serde_json::Value> = state
+        .trust
+        .pending_requests()
+        .await
+        .into_iter()
+        .map(|request| {
+            json!({
+                "id": device_id_text(request.key),
+                "short": crate::util::paths::short_id(request.key.as_bytes()),
+                "name": request.name,
+                "at": request.at_ms,
+            })
+        })
+        .collect();
+    let nearby: Vec<serde_json::Value> = state
+        .book
+        .lock()
+        .expect("address book lock")
+        .lan_peers()
+        .into_iter()
+        .filter(|peer| !state.trust.is_trusted(&peer.id))
+        .map(|peer| {
+            json!({
+                "id": device_id_text(peer.id),
+                "short": crate::util::paths::short_id(peer.id.as_bytes()),
+                "name": peer.name,
+                "addr": peer.addrs.first().map(|addr| addr.to_string()),
+            })
+        })
+        .collect();
+    ok_json(json!({
+        "devices": rows,
+        "pending": pending,
+        "nearby": nearby,
+    }))
+}
+
+fn path_kind(candidates: &[crate::discovery::book::Candidate]) -> String {
+    use crate::discovery::book::Source;
+    for candidate in candidates {
+        match candidate.source {
+            Source::Tailscale => return "tailscale".to_string(),
+            Source::LanMdns => return "lan".to_string(),
+            Source::Static => return "static".to_string(),
+            Source::LastSuccess => {}
+        }
+    }
+    "last-success".to_string()
+}
+
+#[derive(Deserialize)]
+struct PairBody {
+    id: String,
+    name: Option<String>,
+}
+
+async fn pair_device(State(state): State<Arc<HttpState>>, Json(body): Json<PairBody>) -> Response {
+    let Some(device) = parse_device(&body.id) else {
+        return bad_request("id is not a valid device key");
+    };
+    let name = body
+        .name
+        .clone()
+        .unwrap_or_else(|| crate::util::paths::short_id(device.as_bytes()));
+    match state.trust.pair(device, &name).await {
+        Ok(()) => ok_json(json!({ "id": device_id_text(device), "name": name })),
+        Err(e) => device_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn accept_device(State(state): State<Arc<HttpState>>, Path(id): Path<String>) -> Response {
+    let Some(device) = parse_device(&id) else {
+        return bad_request("id is not a valid device key");
+    };
+    match state.trust.accept(&device).await {
+        Ok(request) => ok_json(json!({ "id": device_id_text(device), "name": request.name })),
+        Err(e) => device_error(StatusCode::NOT_FOUND, e),
+    }
+}
+
+async fn reject_device(State(state): State<Arc<HttpState>>, Path(id): Path<String>) -> Response {
+    let Some(device) = parse_device(&id) else {
+        return bad_request("id is not a valid device key");
+    };
+    if state.trust.reject(&device).await {
+        ok_json(json!({ "id": device_id_text(device) }))
+    } else {
+        not_found("no pending pairing request for this device")
+    }
+}
+
+async fn revoke_device(State(state): State<Arc<HttpState>>, Path(id): Path<String>) -> Response {
+    let Some(device) = parse_device(&id) else {
+        return bad_request("id is not a valid device key");
+    };
+    match state.trust.revoke(&device).await {
+        Ok(()) => ok_json(json!({ "id": device_id_text(device) })),
+        Err(TrustError::NotPaired(_)) => not_found("this device is not paired"),
+        Err(e) => device_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+fn folder_state_view(
+    state: &HttpState,
+    id: u128,
+    name: String,
+    state_text: String,
+) -> serde_json::Value {
+    let crashed = state
+        .crashed
+        .lock()
+        .ok()
+        .and_then(|crashed| crashed.get(&id).cloned());
+    let mut view = json!({
+        "id": format!("{id:x}"),
+        "name": name,
+        "state": state_text,
+    });
+    if let Some(error) = crashed {
+        view["state"] = json!(format!("error: {error}"));
+    }
+    view
+}
+
+async fn folders(State(state): State<Arc<HttpState>>) -> Response {
+    let rows = match state.store.all_folders().await {
+        Ok(rows) => rows,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "store", &e.to_string()),
+    };
+    let mut out = Vec::new();
+    for row in rows {
+        let id = row.folder_id;
+        let status = state.registry.get(id).map(|ctx| ctx.status());
+        let state_text = match &status {
+            Some(status) => supervisor::folder_state_text(&status.state),
+            None => row.state.clone(),
+        };
+        let mut view = folder_state_view(&state, id, row.name.clone(), state_text);
+        let counts = state.store.folder_counts(id).await.unwrap_or_default();
+        view["items"] = json!(counts.items);
+        view["needs"] = json!(counts.needs);
+        view["errors"] = json!(counts.errors);
+        view["warning"] = json!(status.as_ref().and_then(|status| status.warning.clone()));
+        view["shares"] = json!(
+            state
+                .store
+                .shares_for(id)
+                .await
+                .unwrap_or_default()
+                .into_iter()
+                .map(|device| {
+                    json!({
+                        "id": device_id_text(device),
+                        "short": crate::util::paths::short_id(device.as_bytes()),
+                        "name": state.trust.device_name(&device),
+                    })
+                })
+                .collect::<Vec<_>>()
+        );
+        out.push(view);
+    }
+    let offers: Vec<serde_json::Value> = state
+        .offers
+        .list()
+        .into_iter()
+        .map(|offer| {
+            json!({
+                "id": format!("{:x}", offer.folder_id),
+                "name": offer.name_hint,
+                "from": device_id_text(offer.from),
+            })
+        })
+        .collect();
+    ok_json(json!({ "folders": out, "offers": offers }))
+}
+
+#[derive(Deserialize)]
+struct NameBody {
+    name: String,
+}
+
+async fn create_folder(
+    State(state): State<Arc<HttpState>>,
+    Json(body): Json<NameBody>,
+) -> Response {
+    let (done, answer) = tokio::sync::oneshot::channel();
+    if state
+        .control
+        .send(SupCommand::CreateFolder {
+            name: body.name,
+            done,
+        })
+        .await
+        .is_err()
+    {
+        return supervisor_down();
+    }
+    match answer.await {
+        Ok(Ok(id)) => (
+            StatusCode::CREATED,
+            Json(json!({ "id": format!("{id:x}") })),
+        )
+            .into_response(),
+        Ok(Err(message)) => bad_request(&message),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "supervisor",
+            "the supervisor dropped the command",
+        ),
+    }
+}
+
+fn parse_folder_id(text: &str) -> Option<u128> {
+    u128::from_str_radix(text, 16).ok()
+}
+
+async fn delete_folder(State(state): State<Arc<HttpState>>, Path(id): Path<String>) -> Response {
+    let Some(folder) = parse_folder_id(&id) else {
+        return bad_request("id is not a folder id");
+    };
+    let (done, answer) = tokio::sync::oneshot::channel();
+    if state
+        .control
+        .send(SupCommand::DeleteFolder { folder, done })
+        .await
+        .is_err()
+    {
+        return supervisor_down();
+    }
+    match answer.await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(message)) if message == "folder not found" => not_found(&message),
+        Ok(Err(message)) => bad_request(&message),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "supervisor",
+            "the supervisor dropped the command",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+struct DeviceBody {
+    device: String,
+}
+
+async fn share_unshare(state: Arc<HttpState>, id: &str, body: DeviceBody, on: bool) -> Response {
+    let Some(folder) = parse_folder_id(id) else {
+        return bad_request("id is not a folder id");
+    };
+    let Some(device) = parse_device(&body.device) else {
+        return bad_request("device is not a valid device key");
+    };
+    if !state.trust.is_trusted(&device) {
+        return bad_request("device is not paired");
+    }
+    let Some(ctx) = state.registry.get(folder) else {
+        return not_found("folder not found");
+    };
+    if let Err(e) = state.store.set_share(folder, device, on).await {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "store", &e.to_string());
+    }
+    ctx.set_shared(device, on);
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn share_folder(
+    State(state): State<Arc<HttpState>>,
+    Path(id): Path<String>,
+    Json(body): Json<DeviceBody>,
+) -> Response {
+    share_unshare(state, &id, body, true).await
+}
+
+async fn unshare_folder(
+    State(state): State<Arc<HttpState>>,
+    Path(id): Path<String>,
+    Json(body): Json<DeviceBody>,
+) -> Response {
+    share_unshare(state, &id, body, false).await
+}
+
+#[derive(Deserialize)]
+struct AcceptOfferBody {
+    name: String,
+    merge_existing: Option<bool>,
+}
+
+async fn accept_offer(
+    State(state): State<Arc<HttpState>>,
+    Path(id): Path<String>,
+    Json(body): Json<AcceptOfferBody>,
+) -> Response {
+    let Some(folder) = parse_folder_id(&id) else {
+        return bad_request("id is not a folder id");
+    };
+    let from = state
+        .offers
+        .list()
+        .into_iter()
+        .find(|offer| offer.folder_id == folder)
+        .map(|offer| offer.from);
+    let (done, answer) = tokio::sync::oneshot::channel();
+    if state
+        .control
+        .send(SupCommand::AcceptOffer {
+            folder,
+            name: body.name,
+            merge_existing: body.merge_existing.unwrap_or(false),
+            from,
+            done,
+        })
+        .await
+        .is_err()
+    {
+        return supervisor_down();
+    }
+    match answer.await {
+        Ok(Ok(())) => StatusCode::NO_CONTENT.into_response(),
+        Ok(Err(message)) if message == "confirm_merge" => error(
+            StatusCode::CONFLICT,
+            "confirm_merge",
+            "the target directory exists; resend with merge_existing: true to merge into it",
+        ),
+        Ok(Err(message)) => bad_request(&message),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "supervisor",
+            "the supervisor dropped the command",
+        ),
+    }
+}
+
+fn folder_id_or_404(state: &HttpState, id: &str) -> Result<u128, FolderLookupFail> {
+    let Some(folder) = parse_folder_id(id) else {
+        return Err(FolderLookupFail::BadId);
+    };
+    if state.registry.get(folder).is_none() {
+        return Err(FolderLookupFail::Missing);
+    }
+    Ok(folder)
+}
+
+#[derive(Clone, Copy)]
+enum FolderLookupFail {
+    BadId,
+    Missing,
+}
+
+impl FolderLookupFail {
+    fn response(self) -> Response {
+        match self {
+            FolderLookupFail::BadId => bad_request("id is not a folder id"),
+            FolderLookupFail::Missing => not_found("folder not found"),
+        }
+    }
+}
+
+async fn rescan_folder(State(state): State<Arc<HttpState>>, Path(id): Path<String>) -> Response {
+    let folder = match folder_id_or_404(&state, &id) {
+        Ok(folder) => folder,
+        Err(fail) => return fail.response(),
+    };
+    let Some(sender) = state.registry.sender(folder) else {
+        return error(
+            StatusCode::CONFLICT,
+            "folder_down",
+            "the folder actor is not running",
+        );
+    };
+    let _ = sender.send(FolderMsg::Rescan).await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn adopt_folder(State(state): State<Arc<HttpState>>, Path(id): Path<String>) -> Response {
+    let folder = match folder_id_or_404(&state, &id) {
+        Ok(folder) => folder,
+        Err(fail) => return fail.response(),
+    };
+    let Some(sender) = state.registry.sender(folder) else {
+        return error(
+            StatusCode::CONFLICT,
+            "folder_down",
+            "the folder actor is not running",
+        );
+    };
+    let _ = sender.send(FolderMsg::Command(ApiCommand::Readopt)).await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn clear_vouches(State(state): State<Arc<HttpState>>, Path(id): Path<String>) -> Response {
+    let Some(folder) = parse_folder_id(&id) else {
+        return bad_request("id is not a folder id");
+    };
+    if state
+        .store
+        .folder_row(folder)
+        .await
+        .ok()
+        .flatten()
+        .is_none()
+    {
+        return not_found("folder not found");
+    }
+    match state.trust.clear_vouches(folder).await {
+        Ok(removed) => ok_json(json!({ "removed": removed })),
+        Err(e) => device_error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+async fn folder_errors(State(state): State<Arc<HttpState>>, Path(id): Path<String>) -> Response {
+    let folder = match folder_id_or_404(&state, &id) {
+        Ok(folder) => folder,
+        Err(fail) => return fail.response(),
+    };
+    let items: Vec<serde_json::Value> = state
+        .store
+        .item_errors_for_folder(folder)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|row| json!({ "path": row.path.as_str(), "error": row.error }))
+        .collect();
+    let failed: Vec<serde_json::Value> = state
+        .store
+        .failed_needs(folder)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|need| {
+            json!({
+                "path": need.path.as_str(),
+                "error": need.last_error.unwrap_or_else(|| "failed".to_string()),
+                "attempts": need.attempts,
+            })
+        })
+        .collect();
+    ok_json(json!({ "items": items, "failed_needs": failed }))
+}
+
+async fn conflicts(State(state): State<Arc<HttpState>>) -> Response {
+    let rows = match state.store.all_folders().await {
+        Ok(rows) => rows,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "store", &e.to_string()),
+    };
+    let mut out = Vec::new();
+    for row in rows {
+        let copies = state
+            .store
+            .conflict_rows(row.folder_id)
+            .await
+            .unwrap_or_default();
+        for copy in copies {
+            if !copy.file.path.is_conflict_file() {
+                continue;
+            }
+            let origin = copy
+                .file
+                .path
+                .conflict_origin()
+                .map(|origin| origin.as_str().to_string())
+                .unwrap_or_else(|| copy.file.path.as_str().to_string());
+            out.push(json!({
+                "folder_id": format!("{:x}", row.folder_id),
+                "folder": row.name,
+                "copy_path": copy.file.path.as_str(),
+                "origin_path": origin,
+            }));
+        }
+    }
+    ok_json(json!({ "conflicts": out }))
+}
+
+#[derive(Deserialize)]
+struct ResolveBody {
+    folder_id: String,
+    copy_path: String,
+    action: String,
+}
+
+async fn resolve_conflict(
+    State(state): State<Arc<HttpState>>,
+    Json(body): Json<ResolveBody>,
+) -> Response {
+    let Some(folder) = parse_folder_id(&body.folder_id) else {
+        return bad_request("folder_id is not a folder id");
+    };
+    let action = match body.action.as_str() {
+        "keep-mine" => ResolveAction::KeepMine,
+        "keep-theirs" => ResolveAction::KeepTheirs,
+        _ => return bad_request("action must be keep-mine or keep-theirs"),
+    };
+    let Ok(copy_path) = RelativePath::try_new(&body.copy_path) else {
+        return bad_request("copy_path is not a valid relative path");
+    };
+    let Some(sender) = state.registry.sender(folder) else {
+        return not_found("folder not found");
+    };
+    let row = state
+        .store
+        .get_file(folder, &copy_path)
+        .await
+        .ok()
+        .flatten();
+    match row {
+        Some(row) if !row.file.deleted => {}
+        _ => return not_found("this conflict has already been resolved"),
+    }
+    let _ = sender
+        .send(FolderMsg::Command(ApiCommand::ResolveConflict {
+            copy_path,
+            action,
+        }))
+        .await;
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn settings(State(state): State<Arc<HttpState>>) -> Response {
+    let settings = state.trust.settings().await;
+    ok_json(json!({
+        "home_path": settings.home_path.display().to_string(),
+        "relays": settings.relays,
+        "lan_discovery": settings.lan_discovery,
+        "tailscale_auto_approve": settings.tailscale_auto_approve,
+    }))
+}
+
+#[derive(Deserialize)]
+struct SettingsBody {
+    home_path: Option<String>,
+    relays: Option<String>,
+    lan_discovery: Option<bool>,
+    tailscale_auto_approve: Option<bool>,
+}
+
+async fn update_settings(
+    State(state): State<Arc<HttpState>>,
+    Json(body): Json<SettingsBody>,
+) -> Response {
+    if let Some(relays) = &body.relays
+        && relays != "off"
+        && relays != "n0"
+        && relays.parse::<iroh::RelayUrl>().is_err()
+    {
+        return bad_request("relays must be \"off\", \"n0\" or a relay URL");
+    }
+    if let Some(home_path) = &body.home_path
+        && !std::path::Path::new(home_path).is_dir()
+    {
+        return bad_request("home_path must be an existing directory");
+    }
+    let mut changed: Vec<String> = Vec::new();
+    let apply = |doc: &mut crate::config::ConfigDoc| {
+        if let Some(home_path) = &body.home_path {
+            doc.set_home_path(&std::path::PathBuf::from(home_path));
+            changed.push("home_path".to_string());
+        }
+        if let Some(relays) = &body.relays {
+            let choice = match relays.as_str() {
+                "off" => crate::config::RelayChoice::Off,
+                "n0" => crate::config::RelayChoice::N0,
+                other => crate::config::RelayChoice::Custom(
+                    other.parse::<iroh::RelayUrl>().expect("validated above"),
+                ),
+            };
+            doc.set_relays(choice);
+            changed.push("relays".to_string());
+        }
+        if let Some(lan) = body.lan_discovery {
+            doc.set_lan_discovery(lan);
+            changed.push("lan_discovery".to_string());
+        }
+        if let Some(auto) = body.tailscale_auto_approve {
+            doc.set_auto_approve(auto);
+            changed.push("tailscale_auto_approve".to_string());
+        }
+    };
+    if let Err(e) = state.trust.modify_config(apply).await {
+        return device_error(StatusCode::INTERNAL_SERVER_ERROR, e);
+    }
+    if let Some(auto) = body.tailscale_auto_approve {
+        state.trust.set_auto_approve(auto);
+    }
+    if let Some(home_path) = &body.home_path {
+        let (done, answer) = tokio::sync::oneshot::channel();
+        if state
+            .control
+            .send(SupCommand::ReloadHome {
+                path: std::path::PathBuf::from(home_path),
+                done,
+            })
+            .await
+            .is_err()
+        {
+            return supervisor_down();
+        }
+        match answer.await {
+            Ok(Ok(())) => {}
+            Ok(Err(message)) => return bad_request(&message),
+            Err(_) => {
+                return error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "supervisor",
+                    "the supervisor dropped the command",
+                );
+            }
+        }
+    }
+    let restart_required = body.relays.is_some() || body.lan_discovery.is_some();
+    let _ = state
+        .events
+        .send(SseEvent::SettingsChanged { keys: changed });
+    ok_json(json!({ "restart_required": restart_required }))
+}
