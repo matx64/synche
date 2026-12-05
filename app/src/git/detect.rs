@@ -31,8 +31,24 @@ pub struct BoundaryCache {
     entries: HashMap<PathBuf, bool>,
 }
 
+pub fn resolves_to(name: &OsStr, reserved: &str) -> bool {
+    name.to_str().is_some_and(|name| {
+        name.chars()
+            .filter(|c| !is_hfs_ignorable(*c))
+            .map(|c| c.to_ascii_lowercase())
+            .eq(reserved.chars())
+    })
+}
+
+fn is_hfs_ignorable(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'
+    )
+}
+
 pub fn is_dot_git(name: &OsStr) -> bool {
-    name.eq_ignore_ascii_case(DOT_GIT)
+    resolves_to(name, DOT_GIT)
 }
 
 pub fn is_never_synced(rel: &RelativePath) -> bool {

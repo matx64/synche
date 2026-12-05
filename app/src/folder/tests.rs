@@ -365,7 +365,7 @@ const T5_ROWS: &[&str] = &[
     "symlinked ignore file outside the root is refused",
     "worktree and submodule boundaries are never synced",
     "a worktree .git file is never synced",
-    "a .git component in any case is never synced",
+    "reserved names in any spelling are never synced",
     "a separate git directory and a worktree folder root stay synced",
 ];
 
@@ -726,13 +726,21 @@ fn run_t5_row(name: &str) {
             );
             assert!(ignored(&IgnoreRules::new(vec![]), rel.as_str(), false));
         }
-        "a .git component in any case is never synced" => {
+        "reserved names in any spelling are never synced" => {
             let rules = IgnoreRules::new(vec![]);
-            for rel in [".GIT/config", "a/.Git/HEAD"] {
+            for rel in [
+                ".GIT/config",
+                "a/.Git/HEAD",
+                "a/.g\u{200c}it/HEAD",
+                "\u{202a}.git/config",
+                ".GIT\u{206f}",
+                ".Synche/folder.toml",
+                ".syn\u{feff}che/folder.toml",
+            ] {
                 let path = RelativePath::try_new(rel).expect("path");
                 assert!(
                     super::is_permanently_excluded(&path),
-                    "{rel:?} is .git on a case-insensitive volume"
+                    "{rel:?} resolves to a reserved name on some volumes"
                 );
                 assert!(ignored(&rules, rel, false), "{rel:?} must never sync");
             }
@@ -2377,17 +2385,28 @@ async fn run_t6_row(name: &str) {
                     wide,
                     env.peer,
                 );
-                let hook = env.file(
+                let reserved = [
                     "sub/.Git/config",
-                    Kind::File,
-                    fld(1, Some(hash(b"H")), false),
-                    env.peer_version(1),
-                    env.peer,
-                );
-                assert_eq!(env.apply_batch(vec![hashless, oversize, hook]).await, 3);
+                    "sub/.g\u{200c}it/config",
+                    ".Synche/folder.toml",
+                    ".syn\u{feff}che/folder.toml",
+                ];
+                let mut batch = vec![hashless, oversize];
+                batch.extend(reserved.map(|rel| {
+                    env.file(
+                        rel,
+                        Kind::File,
+                        fld(1, Some(hash(b"H")), false),
+                        env.peer_version(1),
+                        env.peer,
+                    )
+                }));
+                assert_eq!(env.apply_batch(batch).await, 6);
                 assert!(env.stored_file("wide.txt").await.is_none());
-                assert!(env.stored_file("sub/.Git/config").await.is_none());
-                assert!(env.need_state("sub/.Git/config").is_none());
+                for rel in reserved {
+                    assert!(env.stored_file(rel).await.is_none(), "{rel:?}");
+                    assert!(env.need_state(rel).is_none(), "{rel:?}");
+                }
             })
             .await
         }

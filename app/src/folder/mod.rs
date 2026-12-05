@@ -486,5 +486,9 @@ pub fn spawn(args: SpawnArgs) -> FolderHandle {
 }
 
 pub fn is_permanently_excluded(rel: &RelativePath) -> bool {
-    rel.as_str().split('/').next() == Some(".synche") || crate::git::is_never_synced(rel)
+    rel.as_str()
+        .split('/')
+        .next()
+        .is_some_and(|first| crate::git::resolves_to(first.as_ref(), marker::MARKER_DIR))
+        || crate::git::is_never_synced(rel)
 }
