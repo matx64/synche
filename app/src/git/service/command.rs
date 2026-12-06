@@ -19,7 +19,8 @@ const LOCK_RETRY_DELAYS: [Duration; 3] = [
 ];
 const INDEX_LOCK: &str = "index.lock";
 const MAX_ERROR_CHARS: usize = 400;
-const INHERITED: [&str; 10] = [
+const INHERITED: [&str; 12] = [
+    "GIT_ALLOW_PROTOCOL",
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_COMMON_DIR",
     "GIT_CONFIG_COUNT",
@@ -28,6 +29,7 @@ const INHERITED: [&str; 10] = [
     "GIT_INDEX_FILE",
     "GIT_NAMESPACE",
     "GIT_OBJECT_DIRECTORY",
+    "GIT_PROTOCOL",
     "GIT_SHALLOW_FILE",
     "GIT_WORK_TREE",
 ];

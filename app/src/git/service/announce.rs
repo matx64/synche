@@ -196,7 +196,10 @@ impl GitService {
             if recorded != Some(removed) {
                 self.store.save_git_repo(folder_id, &path, removed).await?;
             }
-            let note = removed.then(|| {
+            let visible = removed
+                && (std::fs::symlink_metadata(directory(ctx, &path)).is_ok()
+                    || self.announced(&(folder_id, path.clone())));
+            let note = visible.then(|| {
                 format!(
                     "git repository removed here, not recreated: {}",
                     place(&path)

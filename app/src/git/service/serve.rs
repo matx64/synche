@@ -15,7 +15,22 @@ use tokio::process::Child;
 use tokio::time::timeout;
 
 const EXIT_GRACE: Duration = Duration::from_secs(5);
-const KEEPALIVE: &str = "uploadpack.keepAlive=5";
+const UPLOAD_PACK_CONFIG: [&str; 14] = [
+    "-c",
+    "uploadpack.keepAlive=5",
+    "-c",
+    "uploadpack.allowAnySHA1InWant=false",
+    "-c",
+    "uploadpack.allowReachableSHA1InWant=false",
+    "-c",
+    "uploadpack.allowTipSHA1InWant=false",
+    "-c",
+    "uploadpack.hideRefs=refs",
+    "-c",
+    "uploadpack.hideRefs=!refs/heads",
+    "upload-pack",
+    "--strict",
+];
 
 pub(super) fn repo_path(repo: &str) -> Option<Option<RelativePath>> {
     if repo.is_empty() {
@@ -75,11 +90,10 @@ pub(super) fn serve(
     let repo = known_repo(&ctx, &request.repo).ok_or(GitReply::NotARepo)?;
     let mut command = git(env);
     match request.service {
-        GitService::UploadPack => command.args(["-c", KEEPALIVE, "upload-pack", "--strict", "--"]),
+        GitService::UploadPack => command.args(UPLOAD_PACK_CONFIG).arg("--"),
     };
     command
         .arg(repo.join(".git"))
-        .env("GIT_PROTOCOL", "version=2")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

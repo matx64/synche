@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Semaphore, watch as signal};
-use tokio::time::{sleep, timeout};
+use tokio::time::{Instant, sleep, timeout};
 
 const SCAN_POLL: Duration = Duration::from_secs(1);
 const MAX_PEER_REPOS: usize = 1024;
@@ -44,8 +44,13 @@ struct Heard {
     fresh: bool,
     done: bool,
     running: bool,
-    failures: u32,
     poke: signal::Sender<()>,
+}
+
+pub(super) struct Failed {
+    count: u32,
+    retry_at: Instant,
+    state: RepoState,
 }
 
 pub(super) struct Peer {
@@ -99,7 +104,6 @@ impl GitService {
                 fresh: true,
                 done: false,
                 running: false,
-                failures: 0,
                 poke: signal::channel(()).0,
             });
             if heard.state != state {
@@ -115,6 +119,13 @@ impl GitService {
             peer.serial
         };
         self.start_fetching(*device, serial, key);
+    }
+
+    pub(super) fn announced(&self, key: &RepoKey) -> bool {
+        self.peers
+            .locked()
+            .values()
+            .any(|peer| peer.heard.contains_key(key))
     }
 
     pub(super) fn retry_waiting(&self) {
@@ -172,11 +183,12 @@ impl GitService {
             return Next::Stop;
         };
         let current = heard.revision == revision;
+        let id = (*device, key.clone());
         match outcome {
             Ok(()) => {
                 heard.fresh = false;
-                heard.failures = 0;
                 heard.done = current;
+                self.grudges.locked().remove(&id);
                 Next::Again
             }
             Err(SyncError::Skipped(_)) if current => {
@@ -185,41 +197,71 @@ impl GitService {
             }
             Err(SyncError::Skipped(_)) => Next::Again,
             Err(error) => {
-                heard.failures = heard.failures.saturating_add(1);
-                if !current {
-                    return Next::Again;
-                }
                 let blocked = matches!(
                     error,
                     SyncError::Git(GitError::Locked { ran: false }) | SyncError::RemoteTaken(_)
                 );
-                Next::Wait(
-                    self.backoff.delay(heard.failures, blocked),
-                    heard.poke.subscribe(),
-                )
+                let now = Instant::now();
+                let mut grudges = self.grudges.locked();
+                grudges.retain(|_, failed| failed.retry_at + self.backoff.cap > now);
+                let count = grudges
+                    .get(&id)
+                    .map_or(1, |failed| failed.count.saturating_add(1));
+                let delay = self.backoff.delay(count, blocked);
+                grudges.insert(
+                    id,
+                    Failed {
+                        count,
+                        retry_at: if current { now + delay } else { now },
+                        state: heard.state.clone(),
+                    },
+                );
+                if current {
+                    Next::Wait(delay, heard.poke.subscribe())
+                } else {
+                    Next::Again
+                }
             }
         }
     }
 
+    fn remembered(&self, device: &DeviceId, serial: u64, key: &RepoKey) -> Option<Next> {
+        let mut peers = self.peers.locked();
+        let heard = peers
+            .get_mut(device)
+            .filter(|peer| peer.serial == serial)?
+            .heard
+            .get_mut(key)?;
+        let grudges = self.grudges.locked();
+        let failed = grudges.get(&(*device, key.clone()))?;
+        let wait = failed.retry_at.checked_duration_since(Instant::now())?;
+        (failed.state == heard.state).then(|| Next::Wait(wait, heard.poke.subscribe()))
+    }
+
     async fn fetch_until_current(&self, device: DeviceId, serial: u64, key: RepoKey) {
         let mut stop = self.stop.subscribe();
-        while let Some(job) = self.job(&device, serial, &key) {
+        let mut next = self.remembered(&device, serial, &key);
+        loop {
+            if let Some(Next::Wait(delay, mut poked)) = next.take() {
+                tokio::select! {
+                    () = sleep(delay) => {}
+                    changed = poked.changed() => {
+                        if changed.is_err() {
+                            return;
+                        }
+                    }
+                    () = until_stopped(&mut stop) => return,
+                }
+            }
+            let Some(job) = self.job(&device, serial, &key) else {
+                return;
+            };
             let outcome = self.follow(&device, &key, &job).await;
             self.report(&key, &outcome);
             match self.settle(&device, serial, &key, job.revision, &outcome) {
                 Next::Again => {}
                 Next::Stop => return,
-                Next::Wait(delay, mut poked) => {
-                    tokio::select! {
-                        () = sleep(delay) => {}
-                        changed = poked.changed() => {
-                            if changed.is_err() {
-                                return;
-                            }
-                        }
-                        () = until_stopped(&mut stop) => return,
-                    }
-                }
+                wait @ Next::Wait(..) => next = Some(wait),
             }
         }
     }
@@ -252,11 +294,6 @@ impl GitService {
         if !ctx.shared(device) {
             return Err(SyncError::Skipped("the folder is not shared with the peer"));
         }
-        let _slot = self
-            .fetches
-            .acquire()
-            .await
-            .map_err(|_| SyncError::Skipped("Synche is shutting down"))?;
         let lock = self.repo_lock(key);
         let _guard = lock.lock().await;
         let tree = fetch::prepare(

@@ -30,6 +30,7 @@ use tokio::io::{AsyncWriteExt, duplex, sink};
 const HELPER_ENV: &str = "SYNCHE_TEST_GIT_HELPER";
 const SHARED: FolderId = 0xA1;
 const PRIVATE: FolderId = 0xB2;
+const ORPHANS: FolderId = 0xC3;
 const WAIT: Duration = Duration::from_secs(30);
 
 struct Device {
@@ -433,7 +434,13 @@ async fn slow_fetch(dir: &Path) {
         bin_dir,
         socket: dir.join("unused.sock"),
     };
-    let outcome = fetch::pull(&tree, "synche://peer/a1/", "peer", &helper).await;
+    let outcome = fetch::pull(
+        &tree,
+        "synche://peer/a1/",
+        "+refs/heads/*:refs/remotes/peer/*",
+        &helper,
+    )
+    .await;
     assert!(
         matches!(outcome, Err(SyncError::Git(GitError::Failed(_)))),
         "a fetch has no wall-clock limit: {outcome:?}"
@@ -760,13 +767,48 @@ async fn transport(dir: &Path) {
         );
         let tree = WorkTree(repo.clone(), b.git.env.clone());
         let url = socket::url(&a.id, SHARED, "");
-        let outcome = fetch::pull(&tree, &url, "alpha-box", &b.git.helper).await;
+        let heads = "+refs/heads/*:refs/remotes/alpha-box/*";
+        let outcome = fetch::pull(&tree, &url, heads, &b.git.helper).await;
         assert!(
             matches!(outcome, Err(SyncError::Git(GitError::Failed(_)))),
             "a malformed object is refused: {outcome:?}"
         );
         assert_eq!(tracked("bad"), None);
         git(&a.root, &["update-ref", "-d", "refs/heads/bad"]);
+
+        let head_tree = git(&a.root, &["rev-parse", "HEAD^{tree}"]);
+        let parent = git(&a.root, &["rev-parse", "HEAD"]);
+        let rows = [
+            ("stash", Some("refs/stash"), false),
+            (
+                "remote-tracking ref",
+                Some("refs/remotes/other/main"),
+                false,
+            ),
+            ("notes", Some("refs/notes/review"), false),
+            ("tag", Some("refs/tags/v2"), false),
+            ("custom namespace", Some("refs/custom/x"), false),
+            ("unreferenced commit", None, false),
+            ("advertised branch", Some("refs/heads/ctl"), true),
+        ];
+        for (row, name, served) in rows {
+            let oid = git(
+                &a.root,
+                &["commit-tree", &head_tree, "-p", &parent, "-m", row],
+            );
+            if let Some(name) = name {
+                git(&a.root, &["update-ref", name, &oid]);
+            }
+            let outcome = fetch::pull(&tree, &url, &oid, &b.git.helper).await;
+            let present = command(&repo, &["cat-file", "-e", &oid])
+                .status()
+                .expect("git runs")
+                .success();
+            assert_eq!((outcome.is_ok(), present), (served, served), "{row}");
+            if let Some(name) = name {
+                git(&a.root, &["update-ref", "-d", name]);
+            }
+        }
     }
 
     let copy = b.root.join("later");
@@ -822,7 +864,31 @@ async fn transport(dir: &Path) {
 
     refused_bootstraps(a.id, &b).await;
 
-    for device in [a, b] {
+    let mut c = Device::start(&dir.join("c"), &script, Path::new("/dev/null")).await;
+    let orphan = c.root.join("orphan");
+    commit(&orphan, "orphan");
+    c.add_folder(ORPHANS, c.root.clone(), "", None);
+    let recorded = |removed| vec![("orphan".to_string(), removed)];
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while c.store.git_repos(ORPHANS).await.expect("repos") != recorded(false) {
+        assert!(tokio::time::Instant::now() < deadline, "repo is recorded");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    std::fs::remove_dir_all(orphan.join(".git")).expect("remove .git");
+    let note = "git repository removed here, not recreated: orphan";
+    eventually("a removed repository is noted", || c.warning() == note).await;
+    std::fs::remove_dir_all(&orphan).expect("remove directory");
+    eventually("the note goes with the directory", || {
+        c.warning().is_empty()
+    })
+    .await;
+    assert_eq!(
+        c.store.git_repos(ORPHANS).await.expect("repos"),
+        recorded(true),
+        "the removal is still remembered"
+    );
+
+    for device in [a, b, c] {
         device.git.shutdown().await;
         for folder in device.folders {
             folder.shutdown().await;

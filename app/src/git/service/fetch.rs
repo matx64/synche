@@ -9,7 +9,7 @@ use crate::git::{
 use crate::net::messages::{ObjectFormat, RepoState};
 use crate::store::{Store, StoreError};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -56,6 +56,11 @@ fn work_tree(ctx: &FolderCtx, repo: &str, env: &GitEnv) -> Result<WorkTree, Sync
             ctx.abs(path)
         }
     };
+    if std::fs::symlink_metadata(&directory).is_ok() && !spelled_as_on_disk(&ctx.root, &directory) {
+        return Err(SyncError::Skipped(
+            "the path is not spelled as it is on disk",
+        ));
+    }
     if is_bare_repository(&directory) {
         return Err(SyncError::Skipped("the path is a bare repository"));
     }
@@ -65,6 +70,26 @@ fn work_tree(ctx: &FolderCtx, repo: &str, env: &GitEnv) -> Result<WorkTree, Sync
         return Err(SyncError::Skipped("the path is not an ordinary repository"));
     }
     Ok(WorkTree(directory, env.clone()))
+}
+
+fn spelled_as_on_disk(root: &Path, directory: &Path) -> bool {
+    let Ok(relative) = directory.strip_prefix(root) else {
+        return false;
+    };
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let Ok(entries) = std::fs::read_dir(&current) else {
+            return false;
+        };
+        if !entries
+            .flatten()
+            .any(|entry| entry.file_name() == component.as_os_str())
+        {
+            return false;
+        }
+        current.push(component);
+    }
+    true
 }
 
 pub(super) async fn prepare(
@@ -103,10 +128,11 @@ pub(super) async fn prepare(
 async fn init(tree: &WorkTree, format: ObjectFormat) -> Result<(), GitError> {
     let mut command = git(&tree.1);
     command
+        .current_dir(&tree.0)
         .args(["init", "--quiet", "--template="])
         .arg(format!("--object-format={}", format.name()))
         .arg("--")
-        .arg(&tree.0);
+        .arg(".");
     run(command).await?.success()?;
     Ok(())
 }
@@ -124,13 +150,19 @@ pub(super) async fn fetch(
     {
         return Err(SyncError::RemoteTaken(remote.to_string()));
     }
-    pull(tree, url, remote, helper).await
+    pull(
+        tree,
+        url,
+        &format!("+refs/heads/*:refs/remotes/{remote}/*"),
+        helper,
+    )
+    .await
 }
 
 pub(super) async fn pull(
     tree: &WorkTree,
     url: &str,
-    remote: &str,
+    refspec: &str,
     helper: &HelperPaths,
 ) -> Result<(), SyncError> {
     let mut search = OsString::from(&helper.bin_dir);
@@ -138,13 +170,12 @@ pub(super) async fn pull(
         search.push(":");
         search.push(path);
     }
-    let refspec = format!("+refs/heads/*:refs/remotes/{remote}/*");
     tree.write_unbounded(|| {
         let mut command = tree.command();
         command
             .args(["-c", "protocol.synche.allow=always"])
             .args(["-c", "fetch.fsckObjects=true"])
-            .args(["-c", "protocol.version=2"])
+            .args(["-c", "protocol.version=0"])
             .args(["-c", "fetch.pruneTags=false"])
             .args([
                 "fetch",
@@ -156,7 +187,7 @@ pub(super) async fn pull(
                 "--no-auto-maintenance",
                 "--",
             ])
-            .args([url, &refspec])
+            .args([url, refspec])
             .env("PATH", &search)
             .env(SOCKET_ENV, &helper.socket);
         command

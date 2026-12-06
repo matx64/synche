@@ -28,7 +28,7 @@ use async_trait::async_trait;
 use command::GitEnv;
 use fetch::HelperPaths;
 pub use follow::Backoff;
-use follow::Peer;
+use follow::{Failed, Peer};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::future::Future;
@@ -89,6 +89,7 @@ pub struct GitService {
     repos: Mutex<HashMap<RepoKey, Local>>,
     locks: Mutex<HashMap<RepoKey, Arc<TokioMutex<()>>>>,
     peers: Mutex<HashMap<DeviceId, Peer>>,
+    grudges: Mutex<HashMap<(DeviceId, RepoKey), Failed>>,
     sessions: Mutex<u64>,
     tasks: Mutex<Option<JoinSet<()>>>,
 }
@@ -117,6 +118,7 @@ impl GitService {
             repos: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
+            grudges: Mutex::new(HashMap::new()),
             sessions: Mutex::new(0),
             tasks: Mutex::new(Some(JoinSet::new())),
         });
@@ -187,6 +189,7 @@ impl GitService {
             return socket::refuse(stream, "the peer is not connected").await;
         };
         let _permit = outbound.acquire_owned().await.map_err(io::Error::other)?;
+        let _slot = self.fetches.acquire().await.map_err(io::Error::other)?;
         match socket::open_remote(&*link, &target).await {
             Ok((tx, rx)) => socket::relay(stream, tx, rx).await,
             Err(error) => socket::refuse(stream, &error.to_string()).await,
