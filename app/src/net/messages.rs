@@ -195,8 +195,13 @@ fn valid_ref_name(name: &str) -> bool {
         && !name.starts_with(['-', '.', '/'])
         && !name.ends_with(".lock")
         && !name.ends_with('.')
+        && !name.ends_with('/')
         && !name.contains("..")
+        && !name.contains("//")
         && !name.contains("@{")
+        && !name
+            .split('/')
+            .any(|component| component.starts_with('.') || component.ends_with(".lock"))
         && !name.bytes().any(|byte| {
             byte < 0x20
                 || byte == 0x7f

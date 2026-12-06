@@ -250,9 +250,9 @@ impl Drop for Attached {
                 .is_some_and(|peer| peer.serial == self.serial)
             {
                 peers.remove(&self.device);
+                drop(peers);
+                service.forget_peer(&self.device);
             }
-            drop(peers);
-            service.forget_peer(&self.device);
         }
     }
 }

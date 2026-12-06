@@ -294,6 +294,38 @@ fn git_messages() {
             Some("head name"),
         ),
         (
+            "a branch name with a double slash",
+            RepoState {
+                head: Head::Branch("bad//name".to_string(), "a1".repeat(32)),
+                ..state.clone()
+            },
+            Some("head name"),
+        ),
+        (
+            "a branch component starting with a dot",
+            RepoState {
+                head: Head::Branch("bad/.hidden".to_string(), "a1".repeat(32)),
+                ..state.clone()
+            },
+            Some("head name"),
+        ),
+        (
+            "a branch component ending in .lock",
+            RepoState {
+                head: Head::Branch("bad/name.lock".to_string(), "a1".repeat(32)),
+                ..state.clone()
+            },
+            Some("head name"),
+        ),
+        (
+            "a branch name with a trailing slash",
+            RepoState {
+                head: Head::Branch("bad/name/".to_string(), "a1".repeat(32)),
+                ..state.clone()
+            },
+            Some("head name"),
+        ),
+        (
             "too many worktrees",
             RepoState {
                 worktrees: vec![worktree("w"); 257],

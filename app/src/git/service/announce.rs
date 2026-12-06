@@ -160,6 +160,9 @@ impl GitService {
         }
         for (key, git_dir) in &gone {
             watcher.unwatch(git_dir);
+            if let Err(error) = self.store.forget_agreed_repo(key.0, &key.1).await {
+                tracing::warn!("could not forget the agreed refs of a repository: {error}");
+            }
             if let Some(ctx) = self.registry.get(key.0) {
                 ctx.set_git_note(GitNote::Fetch, &key.1, None);
                 ctx.clear_git_divergences(&key.1);
@@ -258,9 +261,12 @@ impl GitService {
             match read {
                 Ok(read) => {
                     let mut repos = self.repos.locked();
-                    if let Some(local) = repos.get_mut(&key)
-                        && local.state.as_ref() != Some(&read)
-                    {
+                    let changed = if let Some(local) = repos.get_mut(&key) {
+                        local.state.as_ref() != Some(&read)
+                    } else {
+                        false
+                    };
+                    if changed && let Some(local) = repos.get_mut(&key) {
                         local.state = Some(read);
                         self.version.send_modify(|version| *version += 1);
                     }

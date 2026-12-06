@@ -35,7 +35,8 @@ enum HeadOutcome {
     Lost,
 }
 
-enum HeadDecision {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum HeadDecision {
     Move,
     AdoptLocal,
     Agreed,
@@ -84,6 +85,10 @@ async fn read_local(tree: &WorkTree, remote: &str) -> Result<LocalState, GitErro
         branches,
         head,
     })
+}
+
+fn head_targets(head: &Head, branch: &str) -> bool {
+    matches!(head, Head::Branch(name, _) | Head::Unborn(name) if name == branch)
 }
 
 async fn read_head(tree: &WorkTree) -> Result<Head, GitError> {
@@ -292,10 +297,17 @@ async fn diverged(tree: &WorkTree, tip: &str, local_tip: &str) -> Result<BranchO
     Ok(BranchOutcome::Diverged(ahead, behind))
 }
 
-fn decide_head(base: Option<&Head>, start: &Head, peer: &Head) -> HeadDecision {
+fn heads_agree(a: &Head, b: &Head) -> bool {
+    match (a, b) {
+        (Head::Branch(x, _), Head::Branch(y, _)) => x == y,
+        _ => a == b,
+    }
+}
+
+pub(super) fn decide_head(base: Option<&Head>, start: &Head, peer: &Head) -> HeadDecision {
     match base {
         None => {
-            if start == peer {
+            if heads_agree(start, peer) {
                 HeadDecision::Agreed
             } else if matches!(start, Head::Unborn(_))
                 || matches!(
@@ -309,13 +321,13 @@ fn decide_head(base: Option<&Head>, start: &Head, peer: &Head) -> HeadDecision {
             }
         }
         Some(base) => {
-            if start == base {
-                if peer == base {
+            if heads_agree(start, base) {
+                if heads_agree(peer, base) {
                     HeadDecision::Agreed
                 } else {
                     HeadDecision::Move
                 }
-            } else if peer == base || peer == start {
+            } else if heads_agree(peer, base) || heads_agree(peer, start) {
                 HeadDecision::AdoptLocal
             } else if matches!(start, Head::Unborn(_))
                 || matches!(
@@ -437,7 +449,7 @@ pub(super) async fn apply(
         let mut at_tip = false;
         let peer_branch = head_branch(state);
         for (branch, tip) in &local.tips {
-            let checked_out = matches!(&local.head, Head::Branch(name, _) if name == branch);
+            let checked_out = head_targets(&local.head, branch);
             let base = base_branches.get(branch).map(String::as_str);
             let outcome = move_branch(
                 tree,
@@ -459,11 +471,7 @@ pub(super) async fn apply(
                     base_branches.insert(branch.clone(), tip.clone());
                     at_tip |= peer_branch == Some(branch.as_str());
                 }
-                BranchOutcome::Adopted => {
-                    if let Some(local_tip) = local.branches.get(branch) {
-                        base_branches.insert(branch.clone(), local_tip.clone());
-                    }
-                }
+                BranchOutcome::Adopted => {}
                 BranchOutcome::Lost => lost = true,
                 BranchOutcome::Diverged(ahead, behind) => {
                     rows.push(BranchDivergence {
@@ -516,7 +524,7 @@ pub(super) async fn apply(
             )
             .await?
         } else {
-            (HeadOutcome::Lost, false)
+            (HeadOutcome::Left, diverged_head)
         };
         match outcome {
             HeadOutcome::Moved => {
@@ -536,6 +544,9 @@ pub(super) async fn apply(
         if !lost {
             break;
         }
+    }
+    if !ctx.shared(&device) {
+        return Ok(());
     }
     ctx.set_git_divergences(repo, device, rows);
     let note =

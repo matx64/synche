@@ -122,4 +122,18 @@ impl Store {
             .await?;
         Ok(())
     }
+
+    pub async fn forget_agreed_repo(
+        &self,
+        folder_id: FolderId,
+        repo: &str,
+    ) -> Result<(), StoreError> {
+        let folder = super::queries::folder_to_blob(folder_id);
+        sqlx::query("DELETE FROM git_agreed WHERE folder_id = ? AND repo = ?")
+            .bind(folder.as_slice())
+            .bind(repo)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
 }

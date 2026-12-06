@@ -831,6 +831,38 @@ async fn transport(dir: &Path) {
         !b.warning().contains("head diverged")
     })
     .await;
+    git(&b.root, &["update-ref", "refs/heads/keep", &second]);
+    eventually("a branch for divergent local work arrives", || {
+        oid(&a.root, "refs/remotes/beta/keep").as_ref() == Some(&second)
+            && oid(&a.root, "refs/heads/keep").as_ref() == Some(&second)
+    })
+    .await;
+    git(&a.root, &["update-ref", "refs/heads/poke", &second]);
+    eventually("the peer agrees on the fresh branch", || {
+        oid(&repo, "refs/remotes/alpha-box/poke").as_ref() == Some(&second)
+            && oid(&repo, "refs/heads/poke").as_ref() == Some(&second)
+    })
+    .await;
+    let keep_work = commit_tree(&a.root, &first, "keep work");
+    git(&a.root, &["update-ref", "refs/heads/keep", &keep_work]);
+    let poke_move = commit_tree(&b.root, &second, "poke move");
+    git(&b.root, &["update-ref", "refs/heads/poke", &poke_move]);
+    eventually("the divergent tips are exchanged", || {
+        oid(&repo, "refs/remotes/alpha-box/keep").as_ref() == Some(&keep_work)
+            && oid(&a.root, "refs/remotes/beta/poke").as_ref() == Some(&poke_move)
+            && oid(&a.root, "refs/heads/poke").as_ref() == Some(&poke_move)
+    })
+    .await;
+    git(&b.root, &["branch", "--quiet", "-D", "keep", "poke"]);
+    eventually("the poke branch goes away there", || {
+        oid(&a.root, "refs/heads/poke").is_none()
+    })
+    .await;
+    assert_eq!(
+        oid(&a.root, "refs/heads/keep").as_ref(),
+        Some(&keep_work),
+        "a divergent branch tip survives the peer deleting the branch"
+    );
 
     git(&a.root, &["checkout", "--quiet", "-b", "topic"]);
     let third = commit(&a.root, "three");
@@ -872,6 +904,10 @@ async fn transport(dir: &Path) {
     )
     .await;
     git(&a.root, &["checkout", "--quiet", "main"]);
+    let landed = repo.join("prep.txt");
+    if landed.is_file() {
+        std::fs::remove_file(&landed).expect("remove the synced file");
+    }
     git(&repo, &["switch", "--quiet", "main"]);
     eventually("both heads settle back on main", || {
         git(&repo, &["symbolic-ref", "HEAD"]) == "refs/heads/main"
@@ -975,6 +1011,24 @@ async fn transport(dir: &Path) {
         git(&repo, &["symbolic-ref", "HEAD"]) == "refs/heads/main"
     })
     .await;
+    assert_eq!(
+        refs::decide_head(
+            Some(&Head::Branch("main".to_string(), "aa".repeat(32))),
+            &Head::Branch("main".to_string(), "bb".repeat(32)),
+            &Head::Branch("main".to_string(), "cc".repeat(32)),
+        ),
+        refs::HeadDecision::Agreed,
+        "three devices on one branch agree by name"
+    );
+    assert_eq!(
+        refs::decide_head(
+            Some(&Head::Detached("dd".repeat(32))),
+            &Head::Detached("dd".repeat(32)),
+            &Head::Detached("ee".repeat(32)),
+        ),
+        refs::HeadDecision::Move,
+        "detached heads still compare oids"
+    );
 
     let lock = repo.join(".git/index.lock");
     let held = refs::holds::open(".");
@@ -1072,6 +1126,13 @@ async fn transport(dir: &Path) {
         },
     )
     .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        git(&two, &["symbolic-ref", "HEAD"]) == "refs/heads/main"
+            && git(&twin, &["symbolic-ref", "HEAD"]) == "refs/heads/mine"
+            && b.warning().contains("head diverged in repo2"),
+        "the placements and the note are stable"
+    );
     git(&twin, &["switch", "--quiet", "main"]);
     let agreed = commit_file(&two, "two.txt", "two");
     eventually("matching heads agree on a base", || {

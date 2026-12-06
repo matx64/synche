@@ -349,35 +349,33 @@ async fn folders(State(state): State<Arc<HttpState>>) -> Response {
             .as_ref()
             .map(|ctx| ctx.git_divergences())
             .unwrap_or_default();
-        if !divergences.is_empty() {
-            let repos: Vec<serde_json::Value> = divergences
-                .into_iter()
-                .map(|(repo, per_device)| {
-                    let diverged: Vec<serde_json::Value> = per_device
-                        .into_iter()
-                        .flat_map(|(device, rows)| {
-                            let name = state.trust.device_name(&device);
-                            rows.into_iter().map(move |entry| {
-                                json!({
-                                    "branch": entry.branch,
-                                    "device": device_id_text(device),
-                                    "name": name.clone(),
-                                    "ahead": entry.ahead,
-                                    "behind": entry.behind,
-                                })
+        let repos: Vec<serde_json::Value> = divergences
+            .into_iter()
+            .map(|(repo, per_device)| {
+                let diverged: Vec<serde_json::Value> = per_device
+                    .into_iter()
+                    .flat_map(|(device, rows)| {
+                        let name = state.trust.device_name(&device);
+                        rows.into_iter().map(move |entry| {
+                            json!({
+                                "branch": entry.branch,
+                                "device": device_id_text(device),
+                                "name": name.clone(),
+                                "ahead": entry.ahead,
+                                "behind": entry.behind,
                             })
                         })
-                        .collect();
-                    let path = if repo.is_empty() {
-                        ".".to_string()
-                    } else {
-                        repo
-                    };
-                    json!({ "path": path, "diverged": diverged })
-                })
-                .collect();
-            view["repos"] = json!(repos);
-        }
+                    })
+                    .collect();
+                let path = if repo.is_empty() {
+                    ".".to_string()
+                } else {
+                    repo
+                };
+                json!({ "path": path, "diverged": diverged })
+            })
+            .collect();
+        view["repos"] = json!(repos);
         view["shares"] = json!(
             state
                 .store

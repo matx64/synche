@@ -622,12 +622,10 @@ async fn store_contract() {
         )
         .await
         .unwrap();
-        let newer = SCHEMA_VERSION + 1;
         sqlx::query(
-            "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
+            "INSERT INTO meta (key, value) VALUES ('schema_version', 2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         )
-        .bind(newer)
         .execute(&pool)
         .await
         .unwrap();
@@ -643,7 +641,7 @@ async fn store_contract() {
         .await
         .unwrap_err();
         assert!(
-            matches!(err, StoreError::NewerSchema { found, .. } if found == newer),
+            matches!(err, StoreError::NewerSchema { found: 2, .. }),
             "newer schema_version is fatal, got {err:?}"
         );
         let on_disk = std::fs::read_to_string(dir.path().join("generation")).unwrap();
