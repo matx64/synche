@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use tokio::sync::{broadcast, mpsc, watch};
 
+pub use sse::RepoDivergence;
 pub use sse::SseEvent;
 pub use sse::channel;
 

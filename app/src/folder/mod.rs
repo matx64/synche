@@ -176,6 +176,7 @@ pub struct FolderCtx {
     hints: StdMutex<HintBuffer>,
     repos: StdRwLock<Vec<Repo>>,
     git_notes: StdMutex<BTreeMap<(GitNote, String), String>>,
+    git_divergences: StdMutex<BTreeMap<String, BTreeMap<DeviceId, Vec<BranchDivergence>>>>,
     watch_limit: AtomicBool,
     changes: std::sync::OnceLock<tokio_watch::Sender<u64>>,
 }
@@ -186,6 +187,13 @@ const HINT_PATH_CAP: usize = 4096;
 pub enum GitNote {
     Removed,
     Fetch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchDivergence {
+    pub branch: String,
+    pub ahead: u32,
+    pub behind: u32,
 }
 
 #[derive(Default)]
@@ -219,6 +227,7 @@ impl FolderCtx {
             hints: StdMutex::new(HintBuffer::default()),
             repos: StdRwLock::new(Vec::new()),
             git_notes: StdMutex::new(BTreeMap::new()),
+            git_divergences: StdMutex::new(BTreeMap::new()),
             watch_limit: AtomicBool::new(false),
             changes: std::sync::OnceLock::new(),
         })
@@ -277,6 +286,37 @@ impl FolderCtx {
                 None => notes.remove(&key).is_some(),
             }
         };
+        if changed {
+            self.notify_changed();
+        }
+    }
+
+    pub fn git_divergences(&self) -> BTreeMap<String, BTreeMap<DeviceId, Vec<BranchDivergence>>> {
+        self.git_divergences.locked().clone()
+    }
+
+    pub fn set_git_divergences(&self, repo: &str, device: DeviceId, rows: Vec<BranchDivergence>) {
+        let changed = {
+            let mut all = self.git_divergences.locked();
+            let mut per_device = all.remove(repo).unwrap_or_default();
+            let changed = per_device.get(&device) != Some(&rows);
+            if rows.is_empty() {
+                per_device.remove(&device);
+            } else {
+                per_device.insert(device, rows);
+            }
+            if !per_device.is_empty() {
+                all.insert(repo.to_string(), per_device);
+            }
+            changed
+        };
+        if changed {
+            self.notify_changed();
+        }
+    }
+
+    pub fn clear_git_divergences(&self, repo: &str) {
+        let changed = self.git_divergences.locked().remove(repo).is_some();
         if changed {
             self.notify_changed();
         }

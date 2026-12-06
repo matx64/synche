@@ -58,7 +58,8 @@ app/src/
                        git_remotes, git_repos (repos seen here)
   git/                 repo detection and boundaries, never-synced predicate, git version probe
   git/service/         unix only. mod (service, GitPeer), announce (repo list, RepoState,
-                       removed repos), follow (fetch scheduling, backoff), serve (upload-pack),
+                       removed repos), follow (fetch scheduling, backoff), refs (post-fetch
+                       ref/HEAD follow policy), serve (upload-pack),
                        fetch (init and fetch), helper (git-remote-synche), socket, pipe (stall
                        limit), command (locks, timeouts, environment), state (RepoState, refs
                        digest), remotes (names), watch (HEAD and refs)
@@ -96,6 +97,9 @@ Dependency rule: `model`/`util` know nothing about the rest; `git` (detect, prob
 - `git-remote-synche` is the synche binary dispatched on argv[0], linked into `<data dir>/bin`; that directory joins `PATH` only for git commands Synche runs. The helper reaches the daemon over a `0600` unix socket (`$XDG_RUNTIME_DIR/synche/`, else `<data dir>/run/`).
 - All git commands for one repo run behind one async mutex. Never delete a git lock file: retry after 250 ms, 500 ms, 1 s, then warn `waiting for git lock`. Commands go through `git::service::command` (cleared `GIT_*` environment, no prompts, `git::NO_REPO_PROGRAMS` so no hook or fsmonitor program runs, 60 s timeout). A fetch is the exception to the timeout: only the 60 s no-progress limit in `git::service::pipe` stops it. Never give it a wall-clock limit.
 - Failed fetches back off (`git::service::follow::Backoff`); local `.git` events only announce state and never retry a fetch. At most 4 fetches transfer at once (the slot is taken in `GitService::relay`, after the per-peer permit); failure counts live per (device, repo) in `GitService::grudges` and survive reconnects.
+- The post-fetch follow (`git::service::refs`) never runs `git checkout`/`switch`/`restore` and never writes the working tree: every branch move is a CAS `update-ref refs/heads/<b> <tip> <old>`, a branch switch moves HEAD with `symref-update HEAD refs/heads/<b> ref <old target>` over `update-ref --stdin` (option `no-deref` first), a detached peer HEAD moves with `update-ref --no-deref HEAD <oid> <old>`, and the only index refresh is `reset --mixed`. It runs under the repo mutex when no file needs are pending under the repo root, or 2 s after the fetch, whichever first; a failed swap is not an error (re-read and re-decide on the next trigger).
+- Divergence never moves anything local and never merges, rebases or resets over a local commit; the rows live in `FolderCtx::git_divergences` (in memory, per repo and device) and reach the GUI through `supervisor::observer` (diffed per tick, `SseEvent::RepoStateChanged`) and `GET /api/folders` (`repos[].diverged`). Announce removes the rows when the repo disappears.
+- Branch deletion is not replicated: a branch a peer still announces is re-created locally at the peer's tip (zero-oid create for a branch only the peer has). A peer-only branch or a deleted-then-re-created one is ordinary replication, not a bug.
 - Tests pass a hermetic git environment through `GitDeps::env`.
 - `<remote_name>` comes from `git::service::remotes` and is stored in `git_remotes`; once chosen it never changes.
 

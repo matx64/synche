@@ -1,10 +1,11 @@
 use super::command::GitError;
 use super::fetch::{self, SyncError};
+use super::refs;
 use super::{GitService, RepoKey, remotes, socket, state, until_stopped};
 use crate::folder::{FolderCtx, FolderStateKind, GitNote};
 use crate::model::{DeviceId, FolderId};
 use crate::net::link::Link;
-use crate::net::messages::RepoState;
+use crate::net::messages::{Head, RepoState};
 use crate::util::sync::MutexExt;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -14,6 +15,8 @@ use tokio::time::{Instant, sleep, timeout};
 
 const SCAN_POLL: Duration = Duration::from_secs(1);
 const MAX_PEER_REPOS: usize = 1024;
+pub(super) const FOLLOW_GRACE: Duration = Duration::from_secs(2);
+const NEEDS_POLL: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Copy)]
 pub struct Backoff {
@@ -316,11 +319,34 @@ impl GitService {
         };
         let remote = remotes::remote_name(&self.store, device, &name).await?;
         let tracked = format!("refs/remotes/{remote}/");
-        if !job.fresh && state::refs_digest(&tree, &tracked).await? == job.state.refs {
-            return Ok(());
+        let stale = job.fresh || state::refs_digest(&tree, &tracked).await? != job.state.refs;
+        if stale {
+            let url = socket::url(device, key.0, &key.1);
+            fetch::fetch(&tree, &url, &remote, &self.helper).await?;
         }
-        let url = socket::url(device, key.0, &key.1);
-        fetch::fetch(&tree, &url, &remote, &self.helper).await
+        if !matches!(job.state.head, Head::Unborn(_)) {
+            self.wait_for_files(key).await;
+            refs::apply(&tree, &ctx, *device, &remote, &job.state).await?;
+        }
+        Ok(())
+    }
+
+    async fn wait_for_files(&self, key: &RepoKey) {
+        let mut stop = self.stop.subscribe();
+        let deadline = Instant::now() + FOLLOW_GRACE;
+        loop {
+            let pending = match self.store.needs_for_folder(key.0).await {
+                Ok(rows) => rows.iter().any(|row| under(&key.1, row.path.as_str())),
+                Err(_) => return,
+            };
+            if !pending || Instant::now() >= deadline {
+                return;
+            }
+            tokio::select! {
+                () = sleep(NEEDS_POLL) => {}
+                () = until_stopped(&mut stop) => return,
+            }
+        }
     }
 
     fn report(&self, key: &RepoKey, outcome: &Result<(), SyncError>) {
@@ -344,4 +370,11 @@ impl GitService {
             ctx.set_git_note(GitNote::Fetch, &key.1, note);
         }
     }
+}
+
+fn under(repo: &str, path: &str) -> bool {
+    repo.is_empty()
+        || path
+            .strip_prefix(repo)
+            .is_some_and(|rest| rest.starts_with('/'))
 }

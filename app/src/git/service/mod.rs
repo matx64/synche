@@ -4,6 +4,7 @@ mod fetch;
 mod follow;
 pub mod helper;
 mod pipe;
+mod refs;
 pub mod remotes;
 mod serve;
 mod socket;

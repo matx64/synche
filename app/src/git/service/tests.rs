@@ -1,5 +1,6 @@
 use super::command::{GitEnv, GitError, WorkTree};
 use super::fetch::{self, HelperPaths, SyncError};
+use super::refs;
 use super::{Backoff, GitDeps, GitService, helper, pipe, remotes, socket};
 use crate::folder::pull_worker::PullWorker;
 use crate::folder::serve::{FolderFileServer, LocalFolderExchange, Offers};
@@ -338,12 +339,16 @@ fn oid(dir: &Path, name: &str) -> Option<String> {
 }
 
 fn commit(repo: &Path, content: &str) -> String {
+    commit_file(repo, "notes.txt", content)
+}
+
+fn commit_file(repo: &Path, name: &str, content: &str) -> String {
     std::fs::create_dir_all(repo).expect("repo dir");
     if !repo.join(".git").exists() {
         git(repo, &["init", "--quiet", "--initial-branch=main"]);
     }
-    std::fs::write(repo.join("notes.txt"), content).expect("file");
-    git(repo, &["add", "notes.txt"]);
+    std::fs::write(repo.join(name), content).expect("file");
+    git(repo, &["add", name]);
     git(repo, &["commit", "--quiet", "-m", content]);
     git(repo, &["rev-parse", "HEAD"])
 }
@@ -357,6 +362,31 @@ fn heads(repo: &Path) -> String {
             "refs/heads",
         ],
     )
+}
+
+fn detached(repo: &Path) -> bool {
+    !std::fs::read_to_string(repo.join(".git/HEAD"))
+        .expect("HEAD")
+        .starts_with("ref:")
+}
+
+fn clean(repo: &Path) -> bool {
+    git(repo, &["status", "--porcelain", "--untracked-files=no"]).is_empty()
+}
+
+fn divergences(b: &Device) -> Vec<(String, String, u32, u32)> {
+    let mut rows = Vec::new();
+    for per_device in b.folders[0].ctx.git_divergences().values() {
+        for (device, entries) in per_device {
+            let device = crate::util::paths::device_id_text(*device);
+            rows.extend(
+                entries
+                    .iter()
+                    .map(|row| (row.branch.clone(), device.clone(), row.ahead, row.behind)),
+            );
+        }
+    }
+    rows
 }
 
 async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
@@ -681,8 +711,17 @@ async fn transport(dir: &Path) {
         tracked("main").as_ref() == Some(&first) && tracked("side").as_ref() == Some(&first)
     })
     .await;
-    assert_eq!(heads(&repo), "", "a fetch creates no local branch");
-    assert_eq!(oid(&repo, "HEAD"), None, "a fetch does not move HEAD");
+    assert_eq!(heads(&repo), "", "a fetch creates no local branch yet");
+    eventually("branches, HEAD and the index follow the peer", || {
+        heads(&repo)
+            == format!(
+                "refs/heads/linked {first}\nrefs/heads/main {first}\nrefs/heads/side {first}"
+            )
+            && git(&repo, &["symbolic-ref", "HEAD"]) == "refs/heads/main"
+            && clean(&repo)
+            && std::fs::read_to_string(repo.join("notes.txt")).is_ok_and(|c| c == "one")
+    })
+    .await;
     assert_eq!(git(&repo, &["remote"]), "", "no remote is configured");
     assert_eq!(git(&repo, &["tag"]), "", "tags are not fetched");
     assert!(
@@ -692,15 +731,21 @@ async fn transport(dir: &Path) {
     let exclude = std::fs::read_to_string(repo.join(".git/info/exclude")).expect("exclude");
     assert!(exclude.lines().any(|line| line == "/.synche/"));
 
-    git(&repo, &["update-ref", "refs/heads/main", &first]);
-    git(&repo, &["symbolic-ref", "HEAD", "refs/heads/main"]);
     let second = commit(&a.root, "two");
-    eventually("a new commit arrives", || {
-        tracked("main").as_ref() == Some(&second)
-    })
+    eventually(
+        "a new commit arrives and the worktree is clean at it",
+        || {
+            tracked("main").as_ref() == Some(&second)
+                && oid(&repo, "refs/heads/main").as_ref() == Some(&second)
+                && clean(&repo)
+        },
+    )
     .await;
-    assert_eq!(heads(&repo), format!("refs/heads/main {first}"));
     assert_eq!(git(&repo, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+    assert_eq!(
+        std::fs::read_to_string(repo.join("notes.txt")).expect("file"),
+        "two"
+    );
     assert_eq!(
         oid(&a.root, "refs/heads/main"),
         Some(second.clone()),
@@ -710,41 +755,171 @@ async fn transport(dir: &Path) {
     git(&a.root, &["update-ref", "refs/heads/side", &second]);
     eventually("a branch that is not checked out arrives", || {
         tracked("side").as_ref() == Some(&second)
+            && oid(&repo, "refs/heads/side").as_ref() == Some(&second)
+            && git(&repo, &["symbolic-ref", "HEAD"]) == "refs/heads/main"
     })
     .await;
     git(&a.root, &["branch", "--quiet", "-D", "side"]);
-    eventually("a deleted branch is pruned", || tracked("side").is_none()).await;
+    eventually(
+        "a branch deleted locally is re-created from the peer",
+        || oid(&a.root, "refs/heads/side").as_ref() == Some(&second),
+    )
+    .await;
+
+    git(&a.root, &["checkout", "--quiet", "-b", "topic"]);
+    let third = commit(&a.root, "three");
+    eventually("a branch switch on the peer is followed", || {
+        git(&repo, &["symbolic-ref", "HEAD"]) == "refs/heads/topic"
+            && oid(&repo, "refs/heads/topic").as_ref() == Some(&third)
+            && oid(&repo, "refs/heads/main").as_ref() == Some(&second)
+            && clean(&repo)
+    })
+    .await;
+    assert_eq!(
+        std::fs::read_to_string(repo.join("notes.txt")).expect("file"),
+        "three"
+    );
+    git(&a.root, &["checkout", "--quiet", "main"]);
+    let fourth = commit(&a.root, "four");
+    eventually("the switch back is followed", || {
+        git(&repo, &["symbolic-ref", "HEAD"]) == "refs/heads/main"
+            && oid(&repo, "refs/heads/main").as_ref() == Some(&fourth)
+            && oid(&repo, "refs/heads/topic").as_ref() == Some(&third)
+            && clean(&repo)
+    })
+    .await;
+
+    let gate = refs::holds::open("refs-read");
+    let fifth = commit(&a.root, "five");
+    eventually("the follow is held", || {
+        refs::holds::HELD.load(std::sync::atomic::Ordering::Acquire)
+    })
+    .await;
+    let local_tip = commit_file(&b.root, "local.txt", "local");
+    refs::holds::release(&gate);
+    eventually("a concurrent commit diverges and keeps both tips", || {
+        oid(&repo, "refs/heads/main").as_ref() == Some(&local_tip)
+            && tracked("main").as_ref() == Some(&fifth)
+            && clean(&repo)
+            && divergences(&b)
+                == vec![(
+                    "main".to_string(),
+                    crate::util::paths::device_id_text(a_id),
+                    1,
+                    1,
+                )]
+    })
+    .await;
+    assert_eq!(
+        divergences(&b),
+        vec![(
+            "main".to_string(),
+            crate::util::paths::device_id_text(a_id),
+            1,
+            1
+        )],
+        "the divergence is recorded with ahead and behind: {:?}",
+        divergences(&b)
+    );
+    git(
+        &repo,
+        &[
+            "merge",
+            "--quiet",
+            "--no-edit",
+            "refs/remotes/alpha-box/main",
+        ],
+    );
+    let merged = oid(&repo, "refs/heads/main").expect("merge");
+    eventually("the resolution fast-forwards the peer", || {
+        oid(&a.root, "refs/heads/main").as_ref() == Some(&merged)
+    })
+    .await;
+    assert_eq!(
+        git(&repo, &["merge-base", "--is-ancestor", &fifth, &merged]),
+        "",
+        "nothing is lost"
+    );
+    assert_eq!(
+        git(&repo, &["merge-base", "--is-ancestor", &local_tip, &merged]),
+        "",
+        "nothing is lost"
+    );
+    eventually("the divergence clears", || divergences(&b).is_empty()).await;
+
+    let sixth = commit(&a.root, "six");
+    eventually("main reaches six on both sides", || {
+        oid(&repo, "refs/heads/main").as_ref() == Some(&sixth)
+            && git(&repo, &["symbolic-ref", "HEAD"]) == "refs/heads/main"
+    })
+    .await;
+    git(&a.root, &["checkout", "--quiet", "--detach"]);
+    eventually("a detached head on the peer is followed", || {
+        oid(&repo, "HEAD").as_ref() == Some(&sixth)
+            && detached(&repo)
+            && oid(&repo, "refs/heads/main").as_ref() == Some(&sixth)
+            && clean(&repo)
+    })
+    .await;
+    git(&a.root, &["checkout", "--quiet", "main"]);
+    eventually(
+        "a local detached head stays detached while the peer is on a branch",
+        || {
+            oid(&repo, "HEAD").as_ref() == Some(&sixth)
+                && detached(&repo)
+                && oid(&repo, "refs/heads/main").as_ref() == Some(&sixth)
+        },
+    )
+    .await;
 
     let lock = repo.join(".git/index.lock");
+    let held = refs::holds::open("refs-read");
+    let seventh = commit(&a.root, "seven");
+    eventually("the follow is held again", || {
+        refs::holds::HELD.load(std::sync::atomic::Ordering::Acquire)
+    })
+    .await;
     std::fs::write(&lock, "").expect("lock");
-    let third = commit(&a.root, "three");
-    eventually("the lock is surfaced", || {
+    refs::holds::release(&held);
+    eventually("the lock is surfaced by the follow", || {
         b.warning() == "waiting for git lock in ."
     })
     .await;
+    assert_eq!(
+        oid(&repo, "refs/heads/main"),
+        Some(sixth.clone()),
+        "nothing moved"
+    );
     assert!(lock.exists(), "the lock is never removed");
-    assert_eq!(tracked("main"), Some(second));
+    assert!(detached(&repo));
     std::fs::remove_file(&lock).expect("unlock");
-    eventually("the fetch follows the unlock", || {
-        tracked("main").as_ref() == Some(&third) && b.warning().is_empty()
+    eventually("the follow resumes after the lock", || {
+        oid(&repo, "refs/heads/main").as_ref() == Some(&seventh) && b.warning().is_empty()
     })
     .await;
+    let eighth = commit(&a.root, "eight");
+    eventually("the follow keeps going after the lock", || {
+        tracked("main").as_ref() == Some(&eighth)
+    })
+    .await;
+    assert!(detached(&repo), "the head is still detached");
 
     git(&repo, &["remote", "add", "alpha-box", "/nowhere"]);
     git(
         &repo,
         &["update-ref", "refs/remotes/alpha-box/mine", &first],
     );
-    let fourth = commit(&a.root, "four");
+    let ninth = commit(&a.root, "nine");
     eventually("a configured remote is left alone", || {
         b.warning().contains("already configured")
     })
     .await;
     assert_eq!(tracked("mine"), Some(first));
-    assert_eq!(tracked("main"), Some(third));
+    assert_eq!(tracked("main"), Some(eighth));
     git(&repo, &["remote", "remove", "alpha-box"]);
     eventually("the fetch resumes", || {
-        tracked("main").as_ref() == Some(&fourth)
+        tracked("main").as_ref() == Some(&ninth)
+            && oid(&repo, "refs/heads/main").as_ref() == Some(&ninth)
     })
     .await;
 
@@ -755,6 +930,13 @@ async fn transport(dir: &Path) {
     let later = commit(&a.root.join("later"), "later");
     eventually("a .git created in a synced directory is noticed", || {
         oid(&b.root.join("later"), "refs/remotes/alpha-box/main").as_ref() == Some(&later)
+    })
+    .await;
+    let nested = b.root.join("later");
+    eventually("the nested repository bootstraps and follows", || {
+        git(&nested, &["symbolic-ref", "HEAD"]) == "refs/heads/main"
+            && oid(&nested, "refs/heads/main").as_ref() == Some(&later)
+            && clean(&nested)
     })
     .await;
 
@@ -825,7 +1007,11 @@ async fn transport(dir: &Path) {
     assert_eq!(b.warning(), note);
     git(&copy, &["init", "--quiet", "--initial-branch=main"]);
     eventually("a repository the user recreates is fetched again", || {
-        oid(&copy, "refs/remotes/alpha-box/main").as_ref() == Some(&newer) && b.warning().is_empty()
+        oid(&copy, "refs/remotes/alpha-box/main").as_ref() == Some(&newer)
+            && git(&copy, &["symbolic-ref", "HEAD"]) == "refs/heads/main"
+            && oid(&copy, "refs/heads/main").as_ref() == Some(&newer)
+            && clean(&copy)
+            && b.warning().is_empty()
     })
     .await;
     assert!(!hook_ran.exists(), "no configured hook runs");

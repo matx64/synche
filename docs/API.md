@@ -30,7 +30,7 @@ A request with a valid `X-Synche-Token` header may skip the cookie (used by the 
 | POST | `/api/devices/{id}/accept` | yes | accept a pending pairing request |
 | POST | `/api/devices/{id}/reject` | yes | reject a pending pairing request |
 | DELETE | `/api/devices/{id}` | yes | revoke a device |
-| GET | `/api/folders` | | folders (state, counts, shares, warnings) and pending folder offers. With no other warning, `warning` carries git problems, for example `waiting for git lock in <repo>` or `git repository removed here, not recreated: <repo>` (`.` is the folder root) |
+| GET | `/api/folders` | | folders (state, counts, shares, warnings) and pending folder offers. With no other warning, `warning` carries git problems, for example `waiting for git lock in <repo>` or `git repository removed here, not recreated: <repo>` (`.` is the folder root). Each folder carries `repos: [{path, diverged: [{branch, device, name, ahead, behind}]}]`, listing every git repository that diverged from a peer on some branch; `path` is `"."` for the folder root |
 | POST | `/api/folders` | yes | create a folder `{name}` → `201 {id}` |
 | DELETE | `/api/folders/{id}` | yes | stop syncing; rows purged, no disk change |
 | POST | `/api/folders/{id}/share` | yes | share with a paired device `{device}` |
@@ -61,6 +61,7 @@ Named events; each `data` payload is JSON. The GUI refetches the affected list i
 | `FolderActivity` | `{folder, pulls, paths, bytes_done, bytes_total}` (throttled) |
 | `ItemFailed` | `{folder, path, error}` |
 | `ConflictDetected` / `ConflictResolved` | `{folder, copy_path, origin_path}` |
+| `RepoStateChanged` | `{folder, repo, diverged: [{branch, device, name, ahead, behind}]}` — repo is `"."` for the folder root |
 | `SettingsChanged` | `{keys}` |
 
 ## Security headers and guard
