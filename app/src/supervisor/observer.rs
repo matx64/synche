@@ -37,7 +37,7 @@ pub(super) async fn observe(
     let mut errors: HashMap<DeviceId, String> = HashMap::new();
     let mut pending: HashSet<DeviceId> = HashSet::new();
     let mut offered: HashSet<u128> = HashSet::new();
-    let mut folder_state: HashMap<u128, (String, u64)> = HashMap::new();
+    let mut folder_state: HashMap<u128, (String, u64, Option<String>)> = HashMap::new();
     let mut folder_errors: HashMap<u128, Vec<String>> = HashMap::new();
     let mut conflicts: HashMap<u128, Vec<String>> = HashMap::new();
     let mut tick: u32 = 0;
@@ -126,7 +126,12 @@ pub(super) async fn observe(
         for ctx in deps.registry.all() {
             let id = ctx.spec.folder_id;
             let status = ctx.status();
-            let key = (status.state.kind_text().to_string(), status.epoch);
+            let warning = ctx.warning();
+            let key = (
+                status.state.kind_text().to_string(),
+                status.epoch,
+                warning.clone(),
+            );
             if folder_state.get(&id) != Some(&key) {
                 let counts = deps.store.folder_counts(id).await.unwrap_or_default();
                 let reason = status.state.paused_reason().map(str::to_string);
@@ -138,7 +143,7 @@ pub(super) async fn observe(
                         needs: counts.needs,
                         errors: counts.errors,
                         reason,
-                        warning: status.warning.clone(),
+                        warning,
                     })
                     .ok();
                 folder_state.insert(id, key);

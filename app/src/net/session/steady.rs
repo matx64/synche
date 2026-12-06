@@ -5,6 +5,7 @@ use super::{
 use crate::model::{DeviceId, FolderId};
 use crate::net::codec::{self, CodecError, TAG_CLOSE};
 use crate::net::exchange::Exchange;
+use crate::net::git_port::GitPeer;
 use crate::net::link::BoxRecv;
 use crate::net::messages::{Close, ControlMsg, FolderState};
 use crate::net::registry::ClaimHandle;
@@ -18,6 +19,7 @@ use tokio::time::{Instant, timeout_at};
 pub(super) struct PeerSide {
     pub(super) exchange: Arc<Exchange>,
     pub(super) ever_shared: HashSet<FolderId>,
+    pub(super) git: Option<Arc<dyn GitPeer>>,
 }
 
 pub(super) struct SteadyWatches {
@@ -131,6 +133,23 @@ pub(super) async fn steady_loop(
                         } else if peer.ever_shared.contains(&batch.folder_id) {
                             tracing::debug!("dropped a batch left in flight for folder {}", batch.folder_id);
                         } else if rt.violations.record("batch for an unshared folder").await {
+                            end.sent = close_after_cancel(&writer, &peer, rt, Close::ProtocolError).await;
+                            break;
+                        }
+                    }
+                    ControlMsg::RepoState(state) => {
+                        let violation = match &peer.git {
+                            None => Some("repo state without the capability"),
+                            Some(git) if deps.folders.shared(&remote, state.folder_id) => {
+                                git.received(&remote, state);
+                                None
+                            }
+                            Some(_) if peer.ever_shared.contains(&state.folder_id) => None,
+                            Some(_) => Some("repo state for an unshared folder"),
+                        };
+                        if let Some(why) = violation
+                            && rt.violations.record(why).await
+                        {
                             end.sent = close_after_cancel(&writer, &peer, rt, Close::ProtocolError).await;
                             break;
                         }

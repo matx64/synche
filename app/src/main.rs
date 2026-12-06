@@ -2,8 +2,22 @@ mod cli;
 
 use clap::Parser;
 
+fn main() {
+    #[cfg(unix)]
+    {
+        use synche::git::service::helper;
+        if std::env::args_os()
+            .next()
+            .is_some_and(|argv0| helper::invoked_as_helper(argv0.as_ref()))
+        {
+            std::process::exit(helper::main());
+        }
+    }
+    run();
+}
+
 #[tokio::main]
-async fn main() {
+async fn run() {
     let args = cli::Cli::parse();
     let outcome = match &args.command {
         Some(cli::Command::Open { paste }) => cli::run_open(&args, *paste).await,

@@ -1,0 +1,269 @@
+use super::command::WorkTree;
+use super::watch::RepoWatcher;
+use super::{GitService, RepoKey, state, until_stopped};
+use crate::folder::{FolderCtx, FolderStateKind, GitNote};
+use crate::git::RepoKind;
+use crate::net::messages::RepoState;
+use crate::util::sync::MutexExt;
+use std::collections::{BTreeMap, HashMap};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::time::MissedTickBehavior;
+
+const RECHECK_INTERVAL: Duration = Duration::from_secs(60);
+
+pub(super) struct Local {
+    pub tree: WorkTree,
+    pub state: Option<RepoState>,
+    dirty: bool,
+    refreshing: bool,
+}
+
+fn place(repo: &str) -> &str {
+    if repo.is_empty() { "." } else { repo }
+}
+
+fn directory(ctx: &FolderCtx, repo: &str) -> PathBuf {
+    if repo.is_empty() {
+        ctx.root.clone()
+    } else {
+        ctx.root.join(repo)
+    }
+}
+
+fn has_git_entry(directory: &Path) -> Option<bool> {
+    match std::fs::symlink_metadata(directory.join(".git")) {
+        Ok(_) => Some(true),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Some(false)
+        }
+        Err(_) => None,
+    }
+}
+
+impl GitService {
+    pub(super) async fn follow_repos(
+        self: Arc<Self>,
+        mut watcher: RepoWatcher,
+        mut changed: mpsc::UnboundedReceiver<Vec<PathBuf>>,
+    ) {
+        let mut stop = self.stop.subscribe();
+        let mut folders = self.registry.changes();
+        let mut recheck = tokio::time::interval(RECHECK_INTERVAL);
+        recheck.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = until_stopped(&mut stop) => return,
+                result = folders.changed() => {
+                    if result.is_err() {
+                        return;
+                    }
+                    folders.borrow_and_update();
+                    self.reconcile(&mut watcher).await;
+                    self.retry_waiting();
+                }
+                Some(paths) = changed.recv() => {
+                    let touched: Vec<RepoKey> = self
+                        .repos
+                        .locked()
+                        .iter()
+                        .filter(|(_, local)| {
+                            let git_dir = local.tree.git_dir();
+                            paths.iter().any(|path| path.starts_with(&git_dir))
+                        })
+                        .map(|(key, _)| key.clone())
+                        .collect();
+                    for key in touched {
+                        self.refresh(key);
+                    }
+                }
+                _ = recheck.tick() => {
+                    self.reconcile(&mut watcher).await;
+                    let known: Vec<(RepoKey, PathBuf)> = self
+                        .repos
+                        .locked()
+                        .iter()
+                        .map(|(key, local)| (key.clone(), local.tree.git_dir()))
+                        .collect();
+                    for (key, git_dir) in known {
+                        watcher.watch(&git_dir);
+                        self.refresh(key);
+                    }
+                    self.retry_waiting();
+                }
+            }
+        }
+    }
+
+    async fn reconcile(&self, watcher: &mut RepoWatcher) {
+        let mut found: HashMap<RepoKey, WorkTree> = HashMap::new();
+        for ctx in self.registry.all() {
+            for repo in ctx.repos() {
+                if repo.kind != RepoKind::Repository {
+                    continue;
+                }
+                let (name, directory) = match &repo.path {
+                    None => (String::new(), ctx.root.clone()),
+                    Some(path) => (path.as_str().to_string(), ctx.abs(path)),
+                };
+                found.insert(
+                    (ctx.spec.folder_id, name),
+                    WorkTree(directory, self.env.clone()),
+                );
+            }
+        }
+        for ctx in self.registry.all() {
+            if let Err(error) = self.remember(&ctx, &found).await {
+                tracing::warn!("could not record the repositories of a folder: {error}");
+            }
+        }
+        let mut gone = Vec::new();
+        let mut added = Vec::new();
+        {
+            let mut repos = self.repos.locked();
+            repos.retain(|key, local| {
+                let keep = found.get(key).is_some_and(|tree| tree.0 == local.tree.0);
+                if !keep {
+                    gone.push((key.clone(), local.tree.git_dir()));
+                }
+                keep
+            });
+            for (key, tree) in found {
+                repos.entry(key.clone()).or_insert_with(|| {
+                    added.push((key, tree.git_dir()));
+                    Local {
+                        tree,
+                        state: None,
+                        dirty: false,
+                        refreshing: false,
+                    }
+                });
+            }
+            self.locks
+                .locked()
+                .retain(|key, lock| repos.contains_key(key) || Arc::strong_count(lock) > 1);
+        }
+        for (key, git_dir) in &gone {
+            watcher.unwatch(git_dir);
+            if let Some(ctx) = self.registry.get(key.0) {
+                ctx.set_git_note(GitNote::Fetch, &key.1, None);
+            }
+        }
+        if !gone.is_empty() {
+            self.version.send_modify(|version| *version += 1);
+        }
+        for (key, git_dir) in added {
+            watcher.watch(&git_dir);
+            self.refresh(key);
+        }
+    }
+
+    async fn remember(
+        &self,
+        ctx: &FolderCtx,
+        found: &HashMap<RepoKey, WorkTree>,
+    ) -> Result<(), crate::store::StoreError> {
+        if !matches!(ctx.status().state, FolderStateKind::Active) {
+            return Ok(());
+        }
+        let folder_id = ctx.spec.folder_id;
+        let mut seen: BTreeMap<String, Option<bool>> = self
+            .store
+            .git_repos(folder_id)
+            .await?
+            .into_iter()
+            .map(|(path, removed)| (path, Some(removed)))
+            .collect();
+        for (_, path) in found.keys().filter(|key| key.0 == folder_id) {
+            seen.entry(path.clone()).or_default();
+        }
+        for (path, recorded) in seen {
+            let Some(present) = has_git_entry(&directory(ctx, &path)) else {
+                continue;
+            };
+            let removed = !present;
+            if recorded.is_none() && removed {
+                continue;
+            }
+            if recorded != Some(removed) {
+                self.store.save_git_repo(folder_id, &path, removed).await?;
+            }
+            let visible = removed
+                && (std::fs::symlink_metadata(directory(ctx, &path)).is_ok()
+                    || self.announced(&(folder_id, path.clone())));
+            let note = visible.then(|| {
+                format!(
+                    "git repository removed here, not recreated: {}",
+                    place(&path)
+                )
+            });
+            ctx.set_git_note(GitNote::Removed, &path, note);
+        }
+        Ok(())
+    }
+
+    fn refresh(&self, key: RepoKey) {
+        {
+            let mut repos = self.repos.locked();
+            let Some(local) = repos.get_mut(&key) else {
+                return;
+            };
+            local.dirty = true;
+            if local.refreshing {
+                return;
+            }
+            local.refreshing = true;
+        }
+        let Some(service) = self.me.upgrade() else {
+            return;
+        };
+        self.spawn(async move { service.read_until_clean(key).await });
+    }
+
+    async fn read_until_clean(&self, key: RepoKey) {
+        loop {
+            let tree = {
+                let mut repos = self.repos.locked();
+                let Some(local) = repos.get_mut(&key) else {
+                    return;
+                };
+                if !local.dirty || self.stopped() {
+                    local.refreshing = false;
+                    return;
+                }
+                local.dirty = false;
+                local.tree.clone()
+            };
+            let read = {
+                let lock = self.repo_lock(&key);
+                let _guard = lock.lock().await;
+                state::read_state(&tree, key.0, &key.1).await
+            };
+            match read {
+                Ok(read) => {
+                    let mut repos = self.repos.locked();
+                    if let Some(local) = repos.get_mut(&key)
+                        && local.state.as_ref() != Some(&read)
+                    {
+                        local.state = Some(read);
+                        self.version.send_modify(|version| *version += 1);
+                    }
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        "could not read the repository state of {:?}: {error}",
+                        key.1
+                    );
+                }
+            }
+        }
+    }
+}

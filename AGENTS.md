@@ -32,7 +32,7 @@ just ci
 
 ### Test budget
 
-`.config/test-budget` caps `#[test]`/`#[tokio::test]` attributes per source area (`scripts/test-budget.sh`, wired into `just ci` and CI). It is a ratchet pinned to exact counts with no slack: to add a test, delete or merge one first. Only the maintainer raises the budget — agents never raise it. Current areas per design §18.5: model 2, util 1, folder 3, store 1, config 1, net 2, identity 1, discovery 1, sim 2, http 3, git 1 (total 18; `app/src/git` grows to 3 and `app/tests` 3 land with later milestones). Test tables live in the design doc (§18): each table is one function, one row per scenario.
+`.config/test-budget` caps `#[test]`/`#[tokio::test]` attributes per source area (`scripts/test-budget.sh`, wired into `just ci` and CI). It is a ratchet pinned to exact counts with no slack: to add a test, delete or merge one first. Only the maintainer raises the budget — agents never raise it. Current areas per design §18.5: model 2, util 1, folder 3, store 1, config 1, net 2, identity 1, discovery 1, sim 2, http 3, git 2 (total 19; `app/src/git` grows to 3 and `app/tests` 3 land with later milestones). Test tables live in the design doc (§18): each table is one function, one row per scenario.
 
 ## Architecture
 
@@ -42,18 +42,26 @@ Core v1 design: `docs/design/0001-core-v1.md` is the source of truth for behavio
 app/src/
   main.rs, cli.rs      binary: arg parsing, logging, supervisor start, open/reset-identity
   supervisor/          the wiring (mod: startup/shutdown order), fleet (folder actors), links
-                       (accept/dial), observer (SSE), tasks (revocation, health, signals)
+                       (accept/dial), observer (SSE), tasks (revocation, health, signals), git
+                       (starts the git service)
   config/              toml_edit load/save (comments preserved), 0.0.x upgrade
   identity/            device key (ed25519, 0600), API token, TrustStore, pairing, vouches,
                        TailscaleWhois port
   net/                 iroh endpoint (ALPN synche/1), postcard codec, sessions (session/steady:
-                       the post-handshake loop), transfer, SessionSet registry, exchange
+                       the post-handshake loop, session/repo_states: RepoState publisher),
+                       transfer (file and git streams), git_port, SessionSet registry, exchange
   discovery/           address book, dialer, LAN (iroh-mdns-address-lookup), Tailscale LocalAPI
   folder/              one actor per folder: scan/walk/apply/apply_remote/author/pull/commit/
                        marker/ignore/watch/serve/resets + pull_worker
   store/               sqlx SQLite, schema v1: records (verified replica records), peers, folders,
-                       folder_tx (transactions), folder_ops (rows, sent-progress, tombstones)
+                       folder_tx (transactions), folder_ops (rows, sent-progress, tombstones),
+                       git_remotes, git_repos (repos seen here)
   git/                 repo detection and boundaries, never-synced predicate, git version probe
+  git/service/         unix only. mod (service, GitPeer), announce (repo list, RepoState,
+                       removed repos), follow (fetch scheduling, backoff), serve (upload-pack),
+                       fetch (init and fetch), helper (git-remote-synche), socket, pipe (stall
+                       limit), command (locks, timeouts, environment), state (RepoState, refs
+                       digest), remotes (names), watch (HEAD and refs)
   model/               FileInfo, Version, ReplicaRecord, compare/merge, hostile-peer rules
   util/                paths (RelativePath, conflict names, z-base-32 ids), hash (BLAKE3),
                        dirs (SyncheDirs), logging, sync (std lock accessors)
@@ -61,14 +69,14 @@ app/src/
   sim/                 in-memory link + harness + T9 table (cfg(test))
 ```
 
-Dependency rule: `model`/`util` know nothing about the rest; `git` knows `util`; `store`/`config` know `model`/`util`; `net`/`discovery`/`folder`/`identity` know store + model; `http` and `supervisor` sit on top. Ports: `net::link::Link` (IrohLink real, SimLink tests), `identity::TailscaleWhois` (LocalWhois real, NoWhois stub), `folder::Puller` (PullWorker real), `folder::WallClock`.
+Dependency rule: `model`/`util` know nothing about the rest; `git` (detect, probe) knows `util`; `store`/`config` know `model`/`util`; `net`/`discovery`/`folder`/`identity` know store + model; `git::service`, `http` and `supervisor` sit on top, and `net` reaches the git service only through `net::git_port`. Ports: `net::link::Link` (IrohLink real, SimLink tests), `net::git_port::GitPeer` (GitService real, StubGit tests), `identity::TailscaleWhois` (LocalWhois real, NoWhois stub), `folder::Puller` (PullWorker real), `folder::WallClock`.
 
 ### Startup and shutdown (supervisor)
 
-- Order: config load → git probe → device key + API token → store open → address book → TrustStore → SessionSet/registry/pull worker → iroh endpoint (`NetEndpoint::bind_with`, LAN name only when `lan_discovery`) → static addresses → `load_seen` → Tailscale session → dialer task → HTTP listener → folder fleet → accept loop → dialed-link loop → SSE observer → signal watcher.
+- Order: config load → git probe → device key + API token → store open → address book → TrustStore → SessionSet/registry/pull worker → git service (only when the probe passed; a start failure logs and leaves git off) → iroh endpoint (`NetEndpoint::bind_with`, LAN name only when `lan_discovery`) → static addresses → `load_seen` → Tailscale session → dialer task → HTTP listener → folder fleet → accept loop → dialed-link loop → SSE observer → signal watcher.
 - The `Hello` instance id is drawn once per process (`SupDeps::instance`); accepted and dialed sessions both send it. Two ids make an honest device look duplicated when both sides dial at once.
 - Authoring holdoff comes from `store.authoring_hold_off()` (unclean-open count); `health_task` releases it when the holdoff ends and marks the store healthy 10 minutes past that point.
-- Shutdown: `CloseSignal` fires `Close::Shutdown`, endpoint closes, dialer aborts, sessions drain (15 s cap), folder actors shut down, puller drains, `store.shutdown_clean()` + `store.close()`.
+- Shutdown: `CloseSignal` fires `Close::Shutdown`, endpoint closes, dialer aborts, sessions drain (15 s cap), git service stops (5 s cap), folder actors shut down, puller drains, `store.shutdown_clean()` + `store.close()`.
 - Home-path change (PUT /api/settings) goes through `SupCommand::ReloadHome`: fleet shuts down and respawns actors under the new root; sessions stay up.
 - Folder actors crash-restart with 1 s doubling to 60 s backoff (`Fleet::reap_and_restart`); `Fleet::sync` reconciles the store's folder rows against live handles; `DELETE /api/folders/{id}` purges rows (no tombstones, no disk change).
 
@@ -77,7 +85,19 @@ Dependency rule: `model`/`util` know nothing about the rest; `git` knows `util`;
 - `git::is_never_synced` (a `.git` path component) is the only lexical `.git` rule. `git::resolves_to` is the only reserved-name comparison, for `.git` (`git::is_dot_git`) and `.synche`: ASCII case-insensitive, folding U+017F to `s` and U+212A to `k`, and blind to the code points HFS+ ignores, on every platform. Never compare a peer or disk name to `".git"` or `".synche"` directly. `folder::is_permanently_excluded` adds `.synche/` at the folder root. A peer row it matches is a violation.
 - `git::within_boundary` / `git::boundary_kind`: a directory below the folder root whose `.git` file points at a linked worktree or a submodule is excluded as a whole, itself included. It is a device-local rule: `IgnoreRules::decide` applies it (rows are flagged, remote rows become `ignored` needs, never tombstones or violations, while the boundary stands; once it is gone the path rejoins sync like an un-ignored one), and `commit::check_ancestors` refuses to write or serve through it. The folder root is never a boundary, and a `.git` file pointing anywhere else (separate git dir) marks an ordinary repo.
 - `git::probe` runs once at startup (git >= 2.48, 5 s timeout, any failure is `Missing` with a reason); the result reaches folder actors through `SupDeps::git` / `FolderOptions::git` (default: missing) and `/api/info`. Nothing is written under `.git` unless it is `Ready`, including the §9.4 `info/exclude` line.
-- Scans record the repo roots, worktrees and submodules they meet in `FolderCtx::repos()`.
+- Scans record the repo roots, worktrees and submodules they meet in `FolderCtx::repos()`. The watcher turns a `.git` entry appearing or disappearing into a hint for its parent directory.
+
+### Git data transport (design §15.4)
+
+- The service runs only when the probe passed. Without it nothing is written under `.git`, `Hello` does not advertise `git`, and a git stream or `RepoState` is a violation.
+- Serving is read-only: `git upload-pack` only, never `receive-pack`, in protocol v0 with `allow*SHA1InWant` off and only `HEAD` and `refs/heads/*` advertised (protocol v2 would serve any object a peer names; never set `GIT_PROTOCOL` for it), and only for a repo root in `FolderCtx::repos()` that is still an ordinary repo reached through real directories. A peer-supplied path never reaches git otherwise. The folder share check for git streams lives in `net::transfer` alone.
+- A fetch writes only `refs/remotes/<remote_name>/*` (plus objects) and checks objects (`fetch.fsckObjects`). It never moves HEAD or a local branch and never adds a `[remote]` entry; a configured git remote with the same name means no fetch and a folder warning. A repo only the peer has is created with `git init --template=`, and only in a directory that already exists and is spelled exactly as announced (`fetch::spelled_as_on_disk`); `init` runs inside it.
+- A repo this device has had (store `repos` table) is never created again: a missing `.git` means a folder note (shown while the directory exists or a peer announces the path) until the user recreates it. `fetch::prepare` and the `announce` reconcile are the two places that decide this.
+- `git-remote-synche` is the synche binary dispatched on argv[0], linked into `<data dir>/bin`; that directory joins `PATH` only for git commands Synche runs. The helper reaches the daemon over a `0600` unix socket (`$XDG_RUNTIME_DIR/synche/`, else `<data dir>/run/`).
+- All git commands for one repo run behind one async mutex. Never delete a git lock file: retry after 250 ms, 500 ms, 1 s, then warn `waiting for git lock`. Commands go through `git::service::command` (cleared `GIT_*` environment, no prompts, `git::NO_REPO_PROGRAMS` so no hook or fsmonitor program runs, 60 s timeout). A fetch is the exception to the timeout: only the 60 s no-progress limit in `git::service::pipe` stops it. Never give it a wall-clock limit.
+- Failed fetches back off (`git::service::follow::Backoff`); local `.git` events only announce state and never retry a fetch. At most 4 fetches transfer at once (the slot is taken in `GitService::relay`, after the per-peer permit); failure counts live per (device, repo) in `GitService::grudges` and survive reconnects.
+- Tests pass a hermetic git environment through `GitDeps::env`.
+- `<remote_name>` comes from `git::service::remotes` and is stored in `git_remotes`; once chosen it never changes.
 
 ### Sharing
 
@@ -102,6 +122,7 @@ Folder shares live in the store (`shares` table) and in each folder ctx (`set_sh
 - Conflict copy names: `util::paths::conflict_file_name` / `is_conflict_file` / `conflict_origin`.
 - Content hash + signature retry: `util::hash`.
 - `.git` rules, `gitdir:` parsing, bare-repo detection and the git version: `git`.
+- Running git and its lock retries: `git::service::command`. Remote names: `git::service::remotes`.
 - Version compare/merge and the hostile-peer rules: `model`.
 - Replica record signatures: checked once, where a record enters (`store::VerifiedRecord::verify`). Stored records re-enter `model::Records` through `Store::stored_record` and `admit_attested`; only a `store` type implements `model::Attested`. `folder::apply` keeps one `Records` per batch and never verifies per row.
 - Version axis cap: `model::MAX_AXES` / `WARN_AXES`. `Version::author` and `pointwise_max` return `VersionFull` rather than build a wider vector; folder authoring checks `Version::has_room_for` before it draws a counter, and a conflict copy it cannot author gets a scan hint; a received over-cap row is a per-row H4 rejection in `folder::apply`, never a codec field cap.

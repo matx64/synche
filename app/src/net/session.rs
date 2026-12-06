@@ -1,7 +1,9 @@
+mod repo_states;
 mod steady;
 
 use super::codec::{self, CodecError, TAG_CLOSE, TAG_FOLDERS, TAG_HELLO, TAG_REPLICAS};
 use super::exchange::{Exchange, ExchangeArgs};
+use super::git_port::{GitPeer, MAX_INBOUND_GIT};
 use super::link::{BoxRecv, BoxSend, Link};
 use super::messages::{
     CAP_GIT, Close, ControlMsg, FOLDERS_SPLIT_BYTES, FolderState, Folders, Hello, IndexBatch,
@@ -18,6 +20,7 @@ use crate::model::{DeviceId, FolderId};
 use crate::store::{Store, VerifiedRecord};
 use crate::util::sync::MutexExt;
 use async_trait::async_trait;
+use repo_states::spawn_repo_states;
 use std::collections::HashSet;
 use std::io;
 use std::sync::atomic::AtomicUsize;
@@ -37,7 +40,6 @@ const MAX_PEER_FOLDERS: usize = 4096;
 pub struct SessionConfig {
     pub device_name: String,
     pub app_version: String,
-    pub capabilities: u64,
     pub instance: [u8; 16],
     pub path: ConnPath,
 }
@@ -47,7 +49,6 @@ impl SessionConfig {
         Self {
             device_name: String::new(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
-            capabilities: 0,
             instance,
             path: ConnPath::Unknown,
         }
@@ -63,6 +64,7 @@ pub struct SessionDeps {
     pub close_signal: CloseSignal,
     pub config: SessionConfig,
     pub admitted: Option<tokio::sync::mpsc::Sender<()>>,
+    pub git: Option<Arc<dyn GitPeer>>,
 }
 
 pub struct SessionRuntime {
@@ -70,6 +72,7 @@ pub struct SessionRuntime {
     pub violations: Violations,
     pub permits: Arc<Semaphore>,
     pub ping_permits: Arc<Semaphore>,
+    pub git_permits: Arc<Semaphore>,
     pub close_signal: CloseSignal,
     pub sender_live: Arc<AtomicUsize>,
     pub records_pending: Arc<RecordsPending>,
@@ -266,6 +269,7 @@ pub async fn run(
         violations: Violations::default(),
         permits: Arc::new(Semaphore::new(MAX_INBOUND_TRANSFERS)),
         ping_permits: Arc::new(Semaphore::new(super::transfer::PING_PERMITS)),
+        git_permits: Arc::new(Semaphore::new(MAX_INBOUND_GIT)),
         close_signal: CloseSignal::default(),
         sender_live: Arc::new(AtomicUsize::new(0)),
         records_pending: Arc::new(RecordsPending::new()),
@@ -273,7 +277,7 @@ pub async fn run(
     };
     spawn_records_worker(&rt, &deps);
     let resyncs = deps.folders.resync_requests();
-    let (admitted_tx, admitted_rx) = watch::channel(false);
+    let (admitted_tx, admitted_rx) = watch::channel(None);
     let acceptor = spawn_stream_acceptor(&link, &deps, &rt, admitted_rx);
     let admit_deadline = Instant::now() + HELLO_DEADLINE;
     let admission = timeout_at(
@@ -288,10 +292,10 @@ pub async fn run(
         ),
     )
     .await;
-    let (claim, greeting) = match admission {
-        Ok(Ok(pair)) => {
-            let _ = admitted_tx.send(true);
-            pair
+    let (claim, greeting, peer_hello) = match admission {
+        Ok(Ok(ready)) => {
+            let _ = admitted_tx.send(Some(ready.2.capabilities));
+            ready
         }
         Ok(Err(failed)) => {
             acceptor.abort();
@@ -306,10 +310,18 @@ pub async fn run(
         }
     };
     let done = control.writer.done.clone();
-    end = exchange(control, &remote, &deps, claim, greeting, &rt, resyncs).await;
+    let git = deps
+        .git
+        .clone()
+        .filter(|_| peer_hello.capabilities & CAP_GIT != 0);
+    let _attached = git
+        .as_ref()
+        .map(|git| git.attach(&remote, &peer_hello.device_name, link.clone()));
+    end = exchange(control, &deps, claim, greeting, &rt, resyncs, git).await;
     acceptor.abort();
     let deadline = *rt.closing_at.get_or_init(|| Instant::now() + CLOSE_DRAIN);
     let _ = timeout_at(deadline, wait_writer_done(&done)).await;
+    rt.close_signal.signal(Close::Normal);
     link.close();
     end
 }
@@ -318,7 +330,7 @@ fn spawn_stream_acceptor(
     link: &Arc<dyn Link>,
     deps: &SessionDeps,
     rt: &SessionRuntime,
-    admitted: watch::Receiver<bool>,
+    admitted: watch::Receiver<Option<u64>>,
 ) -> tokio::task::JoinHandle<()> {
     let stream_deps = DepsForStreams {
         folders: deps.folders.clone(),
@@ -326,6 +338,8 @@ fn spawn_stream_acceptor(
         close_signal: rt.close_signal.clone(),
         permits: rt.permits.clone(),
         ping_permits: rt.ping_permits.clone(),
+        git_permits: rt.git_permits.clone(),
+        git: deps.git.clone(),
         admitted,
     };
     let link = link.clone();
@@ -382,7 +396,7 @@ struct Greeting {
     peer_claim: Option<(u64, u64)>,
 }
 
-type Handshake = (ClaimHandle, Greeting);
+type Handshake = (ClaimHandle, Greeting, Hello);
 
 async fn handshake(
     control: &mut Control,
@@ -403,7 +417,7 @@ async fn handshake(
         protocol: PROTOCOL_VERSION,
         app_version: deps.config.app_version.clone(),
         device_name: deps.config.device_name.clone(),
-        capabilities: deps.config.capabilities,
+        capabilities: if deps.git.is_some() { CAP_GIT } else { 0 },
         instance: deps.config.instance,
         replicas_have: our_claim,
     };
@@ -472,14 +486,11 @@ async fn handshake(
             if resync_pending && let Err(e) = deps.store.clear_resync_pending(remote).await {
                 tracing::warn!("could not clear the resync mark for {remote}: {e}");
             }
-            if peer_hello.capabilities & CAP_GIT != 0 {
-                tracing::debug!("peer {remote} advertises the git capability");
-            }
             let greeting = Greeting {
                 our_claim,
                 peer_claim: peer_hello.replicas_have,
             };
-            Ok((handle, greeting))
+            Ok((handle, greeting, peer_hello))
         }
         Claim::Loser(close) => {
             failed.sent = send_close(control, close).await;
@@ -582,13 +593,14 @@ async fn pre_steady(
 
 async fn exchange(
     mut control: Control,
-    remote: &DeviceId,
     deps: &SessionDeps,
     claim: ClaimHandle,
     greeting: Greeting,
     rt: &SessionRuntime,
     resyncs: Option<broadcast::Receiver<DeviceId>>,
+    git: Option<Arc<dyn GitPeer>>,
 ) -> SessionEnd {
+    let remote = &rt.remote;
     let pre = tokio::select! {
         result = pre_steady(&mut control, remote, deps, rt, greeting) => Ok(result),
         close = rt.close_signal.wait() => Err(close),
@@ -624,6 +636,7 @@ async fn exchange(
     let mut peer = PeerSide {
         exchange: state,
         ever_shared: HashSet::new(),
+        git: git.clone(),
     };
     let folder_changes = deps.folders.changes();
     if let Some(close) = apply_folder_entries(deps, &mut peer, incoming, rt, &claim).await {
@@ -633,6 +646,7 @@ async fn exchange(
         };
     }
     let publisher = tokio::spawn(peer.exchange.clone().run());
+    let repo_states = git.map(|git| spawn_repo_states(git, peer.exchange.clone(), writer.clone()));
     let end = steady_loop(
         writer,
         rx,
@@ -647,6 +661,9 @@ async fn exchange(
     )
     .await;
     publisher.abort();
+    if let Some(repo_states) = repo_states {
+        repo_states.abort();
+    }
     end
 }
 

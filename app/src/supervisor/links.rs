@@ -28,10 +28,10 @@ fn session_deps(
         sessions: sessions.clone(),
         close_signal: close_signal.clone(),
         admitted: None,
+        git: deps.git_peer.clone(),
         config: SessionConfig {
             device_name: deps.device_name.clone(),
             app_version: env!("CARGO_PKG_VERSION").to_string(),
-            capabilities: 0,
             instance: deps.instance,
             path,
         },

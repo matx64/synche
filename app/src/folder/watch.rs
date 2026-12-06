@@ -1,4 +1,5 @@
 use super::{FolderCtx, FolderMsg};
+use crate::util::paths::RelativePath;
 use crate::util::sync::MutexExt;
 use notify_debouncer_full::{DebounceEventResult, Debouncer, RecommendedCache};
 use std::collections::HashSet;
@@ -94,7 +95,29 @@ pub(crate) fn note_watch_limit(ctx: &FolderCtx, error: &notify::Error) -> bool {
     limited
 }
 
-fn is_ignore_file(rel: &crate::util::paths::RelativePath) -> bool {
+fn repo_marker_parent(
+    ctx: &FolderCtx,
+    raw: &std::path::Path,
+    kind: &notify::EventKind,
+) -> Option<Option<RelativePath>> {
+    if !matches!(
+        kind,
+        notify::EventKind::Any
+            | notify::EventKind::Create(_)
+            | notify::EventKind::Remove(_)
+            | notify::EventKind::Modify(notify::event::ModifyKind::Name(_))
+    ) || !raw.file_name().is_some_and(crate::git::is_dot_git)
+    {
+        return None;
+    }
+    let parent = ctx.strip_root(raw.parent()?)?;
+    if parent.as_ref().is_some_and(super::is_permanently_excluded) {
+        return None;
+    }
+    Some(parent)
+}
+
+fn is_ignore_file(rel: &RelativePath) -> bool {
     let name = rel.as_str().rsplit('/').next().unwrap_or(rel.as_str());
     name == super::ignore::SYNCHENAME || name == super::ignore::GITNAME
 }
@@ -104,9 +127,15 @@ impl notify_debouncer_full::DebounceEventHandler for HintRelay {
         match result {
             Ok(events) => {
                 let mut rescan = events.iter().any(|event| event.need_rescan());
-                let mut paths: Vec<crate::util::paths::RelativePath> = Vec::new();
+                let mut paths: Vec<RelativePath> = Vec::new();
                 for event in &events {
                     for raw in &event.paths {
+                        if let Some(parent) = repo_marker_parent(&self.ctx, raw, &event.kind) {
+                            match parent {
+                                Some(parent) => paths.push(parent),
+                                None => rescan = true,
+                            }
+                        }
                         match self.ctx.strip_root(raw) {
                             Some(Some(rel)) if !super::is_permanently_excluded(&rel) => {
                                 rescan |= is_ignore_file(&rel);

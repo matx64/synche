@@ -50,6 +50,7 @@ pub(super) struct Exchange {
     theirs: StdMutex<HashMap<FolderId, Theirs>>,
     slots: StdMutex<Slots>,
     wake: Notify,
+    peer_updates: watch::Sender<u64>,
     senders_live: Arc<AtomicUsize>,
 }
 
@@ -93,6 +94,7 @@ impl Exchange {
             theirs: StdMutex::new(HashMap::new()),
             slots: StdMutex::new(Slots::default()),
             wake: Notify::new(),
+            peer_updates: watch::channel(0).0,
             senders_live: args.senders_live,
         })
     }
@@ -123,7 +125,20 @@ impl Exchange {
             slot.cancel.send_replace(true);
         }
         self.wake.notify_one();
+        self.peer_updates.send_modify(|version| *version += 1);
         first
+    }
+
+    pub(super) fn peer_updates(&self) -> watch::Receiver<u64> {
+        self.peer_updates.subscribe()
+    }
+
+    pub(super) fn peer_active(&self, folder: FolderId) -> Option<u64> {
+        self.theirs
+            .locked()
+            .get(&folder)
+            .filter(|theirs| active(&theirs.entry))
+            .map(|theirs| theirs.serial)
     }
 
     pub(super) fn theirs_entries(&self) -> Vec<(FolderId, FolderState)> {

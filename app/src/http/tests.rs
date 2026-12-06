@@ -89,6 +89,7 @@ async fn test_http() -> TestHttp {
         holdoff: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         clock: clock.clone(),
         git: Default::default(),
+        git_peer: None,
         start_watcher: false,
         mailbox: 64,
         crashed: Arc::new(StdMutex::new(Default::default())),

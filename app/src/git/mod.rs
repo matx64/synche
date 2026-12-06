@@ -1,5 +1,7 @@
 mod detect;
 mod probe;
+#[cfg(unix)]
+pub mod service;
 
 #[cfg(test)]
 mod tests;
@@ -9,3 +11,10 @@ pub use detect::{
     is_never_synced, repo_kind, resolves_to, within_boundary,
 };
 pub use probe::{GitCapability, GitVersion, MIN_VERSION, probe};
+
+pub const NO_REPO_PROGRAMS: [&str; 4] = [
+    "-c",
+    "core.fsmonitor=false",
+    "-c",
+    "core.hooksPath=/dev/null",
+];

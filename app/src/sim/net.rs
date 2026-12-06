@@ -38,6 +38,7 @@ impl Endpoint {
                 ..SessionConfig::new(self.instance)
             },
             admitted: None,
+            git: None,
         }
     }
 }

@@ -308,6 +308,7 @@ pub fn write_exclude_line(root: &Path, git: GitCapability) {
 
 fn git_layout(root: &Path) -> Option<(PathBuf, PathBuf)> {
     let output = std::process::Command::new("git")
+        .args(crate::git::NO_REPO_PROGRAMS)
         .args([
             "rev-parse",
             "--path-format=absolute",

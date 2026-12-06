@@ -1,6 +1,6 @@
 use crate::identity::{MAX_VOUCHES, Vouch};
 use crate::model::{FileInfo, ReplicaRecord};
-use crate::util::paths::MAX_PATH_BYTES;
+use crate::util::paths::{MAX_COMPONENT_BYTES, MAX_PATH_BYTES};
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -13,6 +13,8 @@ pub const MAX_SYMLINK_TARGET_BYTES: usize = crate::util::paths::MAX_PATH_BYTES;
 pub const MAX_RECORDS_PER_FRAME: usize = 8192;
 pub const REPLICAS_FRAME_BYTES: usize = 1024 * 1024;
 pub const FOLDERS_SPLIT_BYTES: usize = 512 * 1024;
+pub const MAX_REF_NAME_BYTES: usize = 4096;
+pub const MAX_WORKTREES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
@@ -130,6 +132,132 @@ pub enum Close {
     Resync,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ObjectFormat {
+    Sha1,
+    Sha256,
+}
+
+impl ObjectFormat {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "sha1" => Some(Self::Sha1),
+            "sha256" => Some(Self::Sha256),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Sha1 => "sha1",
+            Self::Sha256 => "sha256",
+        }
+    }
+
+    pub fn is_oid(self, oid: &str) -> bool {
+        let len = match self {
+            Self::Sha1 => 40,
+            Self::Sha256 => 64,
+        };
+        oid.len() == len && oid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Head {
+    Branch(String, String),
+    Detached(String),
+    Unborn(String),
+}
+
+impl Head {
+    fn validate(&self, format: ObjectFormat) -> Result<(), &'static str> {
+        let (name, oid) = match self {
+            Head::Branch(name, oid) => (Some(name), Some(oid)),
+            Head::Detached(oid) => (None, Some(oid)),
+            Head::Unborn(name) => (Some(name), None),
+        };
+        if name.is_some_and(|name| name.len() > MAX_REF_NAME_BYTES) {
+            return Err("head name");
+        }
+        if oid.is_some_and(|oid| !format.is_oid(oid)) {
+            return Err("head oid");
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeInfo {
+    pub path: String,
+    pub head: Head,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoState {
+    pub folder_id: crate::model::FolderId,
+    pub repo: String,
+    pub object_format: ObjectFormat,
+    pub head: Head,
+    pub worktrees: Vec<WorktreeInfo>,
+    pub refs: [u8; 32],
+}
+
+impl RepoState {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        validate_repo_path(&self.repo)?;
+        self.head.validate(self.object_format)?;
+        if self.worktrees.len() > MAX_WORKTREES {
+            return Err("worktrees");
+        }
+        for worktree in &self.worktrees {
+            validate_repo_path(&worktree.path)?;
+            worktree.head.validate(self.object_format)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GitService {
+    UploadPack,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GitOpen {
+    pub folder_id: crate::model::FolderId,
+    pub repo: String,
+    pub service: GitService,
+}
+
+impl GitOpen {
+    pub fn decode(payload: &[u8]) -> Result<Self, crate::net::codec::CodecError> {
+        use crate::net::codec::{CodecError, TAG_GIT_OPEN};
+        let open = decode_inner::<Self>(TAG_GIT_OPEN, payload)?;
+        validate_repo_path(&open.repo).map_err(CodecError::FieldCap)?;
+        Ok(open)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GitReply {
+    Accepted,
+    NotARepo,
+    Unshared,
+    Busy,
+}
+
+fn validate_repo_path(path: &str) -> Result<(), &'static str> {
+    if path.len() > MAX_PATH_BYTES
+        || path
+            .split('/')
+            .any(|component| component.len() > MAX_COMPONENT_BYTES)
+    {
+        return Err("repo path");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ControlMsg {
     Hello(Hello),
@@ -137,6 +265,7 @@ pub enum ControlMsg {
     Folders(Folders),
     Index(IndexBatch),
     IndexUpdate(IndexBatch),
+    RepoState(RepoState),
     Close(Close),
 }
 
@@ -149,6 +278,7 @@ impl ControlMsg {
             ControlMsg::Folders(_) => TAG_FOLDERS,
             ControlMsg::Index(_) => TAG_INDEX,
             ControlMsg::IndexUpdate(_) => TAG_INDEX_UPDATE,
+            ControlMsg::RepoState(_) => TAG_REPO_STATE,
             ControlMsg::Close(_) => TAG_CLOSE,
         }
     }
@@ -167,6 +297,7 @@ impl ControlMsg {
             }
             TAG_INDEX => ControlMsg::Index(decode_inner::<IndexBatch>(tag, payload)?),
             TAG_INDEX_UPDATE => ControlMsg::IndexUpdate(decode_inner::<IndexBatch>(tag, payload)?),
+            TAG_REPO_STATE => ControlMsg::RepoState(decode_inner::<RepoState>(tag, payload)?),
             TAG_CLOSE => ControlMsg::Close(decode_inner::<Close>(tag, payload)?),
             _ => return Err(CodecError::UnknownTag(tag)),
         };
@@ -176,6 +307,7 @@ impl ControlMsg {
             ControlMsg::Index(b) | ControlMsg::IndexUpdate(b) => {
                 b.validate().map_err(CodecError::FieldCap)?
             }
+            ControlMsg::RepoState(r) => r.validate().map_err(CodecError::FieldCap)?,
             _ => {}
         }
         Ok(msg)

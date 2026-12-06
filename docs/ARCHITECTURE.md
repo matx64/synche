@@ -5,15 +5,16 @@ Synche is a peer-to-peer folder sync tool. Devices find each other over LAN (mDN
 ```
 app/src/
 ├── main.rs / cli.rs   binary entry: CLI, logging, supervisor start, open / reset-identity
-├── supervisor.rs      wiring: one task graph owning everything below
+├── supervisor/        wiring: one task graph owning everything below
 ├── config/            config.toml via toml_edit (comments preserved), 0.0.x upgrade
 ├── identity/          device key, API token, TrustStore (pairing, vouches, revocation)
 ├── net/               iroh endpoint, postcard codec, sessions, file transfer, registry
 ├── discovery/         address book, dialer, LAN mDNS, Tailscale LocalAPI client
 ├── folder/            one actor per folder: scan, apply, author, pull, commit, marker,
 │                      ignore, watch, serve, resets, pull worker
-├── store/             SQLite (sqlx): files, needs, progress, replica records, sent progress
-├── git/               repo detection and boundaries, git version probe
+├── store/             SQLite (sqlx): files, needs, progress, replica records, sent progress,
+│                      git remote names, repos seen here
+├── git/               repo detection and boundaries, git version probe, git data transport
 ├── model/             FileInfo, Version vectors, replica records, hostile-peer rules
 ├── util/              paths (conflict names, z-base-32 ids), BLAKE3 hashing, dirs, logging
 ├── http/              axum server: Host/Origin guard, token gate, JSON API, SSE, GUI
@@ -25,7 +26,7 @@ app/src/
 `supervisor::run` builds the graph once:
 
 1. Load `config.toml`, load or create the device key and API token, open the store.
-2. Build the address book, TrustStore, session registry, folder registry, pull worker.
+2. Build the address book, TrustStore, session registry, folder registry, pull worker, and the git service when git is 2.48 or newer.
 3. Bind the iroh endpoint on the sync port (UDP/QUIC); register the LAN lookup when LAN discovery is on.
 4. Feed static peer addresses, reload last-seen addresses, start the Tailscale bus session and the dialer.
 5. Bind the HTTP listener, start the folder actors, the accept loop (inbound connections → sessions), the dialed-link loop, the SSE observer, and the signal watcher.
@@ -35,7 +36,9 @@ Folder actors own their folder's disk and store rows. Sessions, the HTTP layer, 
 
 ## Git repositories
 
-Nothing under a `.git` directory, and no `.git` file, is ever file-synced; the name matches in any letter case, through the Unicode case-fold aliases of ASCII letters and through the code points HFS+ ignores, as does `.synche/` at the folder root. A directory with a `.git` directory is an ordinary repo: its working tree syncs. A linked worktree or a submodule inside a folder (a `.git` file pointing into `worktrees/` or `modules/`) is a boundary that this device does not sync. Rows that synced before are frozen while the boundary stands. When it disappears (`git worktree remove` or `move`, `git submodule deinit`), the path rejoins sync as an un-ignored path does: a file now missing is a delete that reaches peers, and a concurrent peer edit still wins through the conflict policy. Bare repositories are excluded with a folder warning. At startup Synche probes for git 2.48 or newer; without it nothing is written under `.git` and `/api/info` carries a warning. Git data transport is not implemented yet ([design §15](design/0001-core-v1.md#15-git-model-phase-3)).
+Nothing under a `.git` directory, and no `.git` file, is ever file-synced; the name matches in any letter case, through the Unicode case-fold aliases of ASCII letters and through the code points HFS+ ignores, as does `.synche/` at the folder root. A directory with a `.git` directory is an ordinary repo: its working tree syncs. A linked worktree or a submodule inside a folder (a `.git` file pointing into `worktrees/` or `modules/`) is a boundary that this device does not sync. Rows that synced before are frozen while the boundary stands. When it disappears (`git worktree remove` or `move`, `git submodule deinit`), the path rejoins sync as an un-ignored path does: a file now missing is a delete that reaches peers, and a concurrent peer edit still wins through the conflict policy. Bare repositories are excluded with a folder warning. At startup Synche probes for git 2.48 or newer; without it nothing is written under `.git` and `/api/info` carries a warning.
+
+Objects and refs travel by `git fetch` over a git stream on the same `synche/1` connection ([design §15](design/0001-core-v1.md#15-git-model-phase-3)). Each device watches HEAD and refs and announces changes as `RepoState`. A peer whose `refs/remotes/<device name>/*` differ then runs `git fetch`, which reaches Synche through the `git-remote-synche` helper (the `synche` binary under another name) and a `0600` local socket; the other side answers with `git upload-pack`, which advertises and serves only `HEAD` and branches (no stash, remote-tracking refs, notes or tags). Serving is read-only and limited to repos the scan found in folders shared with the asking device. A repo that only the peer has is created with `git init` once its directory exists here, then fetched. A repo whose `.git` was removed on this device is not created again; the folder warns until you recreate it. A fetch may run as long as it makes progress (60 s without any ends it), failed fetches back off up to 15 minutes, and Synche's own git commands run no hooks or fsmonitor programs. Local branches and HEAD are not moved yet, tags are not fetched, and worktrees are not synced. A held `index.lock` shows up as a folder warning, and Synche never deletes it. The transport runs on Linux and macOS.
 
 ## Trust model
 
@@ -61,4 +64,4 @@ The API is documented in [`docs/API.md`](API.md). Security posture: loopback bin
 
 ## Persistence
 
-`<config dir>/config.toml` (settings, peers, revocations), `<data dir>/data.db` (SQLite, WAL + `synchronous=FULL`), `<data dir>/device.key` (0600), `<data dir>/api.token` (0600), logs under the state dir. All paths resolve through `SyncheDirs`; `--config-dir` relocates everything, which is what lets two instances run side-by-side on one host.
+`<config dir>/config.toml` (settings, peers, revocations), `<data dir>/data.db` (SQLite, WAL + `synchronous=FULL`), `<data dir>/device.key` (0600), `<data dir>/api.token` (0600), `<data dir>/bin/git-remote-synche` (a link to the binary, used only by git commands Synche runs), logs under the state dir. All paths resolve through `SyncheDirs`; `--config-dir` relocates everything, which is what lets two instances run side-by-side on one host.
