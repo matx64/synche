@@ -151,8 +151,8 @@ pub fn stat_fd(fd: libc::c_int) -> io::Result<StatInfo> {
         return Err(io::Error::last_os_error());
     }
     Ok(StatInfo {
-        dev: stat.st_dev as u64,
-        ino: stat.st_ino as u64,
+        dev: stat.st_dev,
+        ino: stat.st_ino,
         size: stat.st_size as u64,
         mtime_ns: time_ns(stat.st_mtime, stat.st_mtime_nsec),
         ctime_ns: time_ns(stat.st_ctime, stat.st_ctime_nsec),
@@ -378,8 +378,8 @@ impl DirHandle {
             unsafe { libc::fstatat(self.fd, c.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) };
         if rc == 0 {
             return Ok(Some(StatInfo {
-                dev: stat.st_dev as u64,
-                ino: stat.st_ino as u64,
+                dev: stat.st_dev,
+                ino: stat.st_ino,
                 size: stat.st_size as u64,
                 mtime_ns: time_ns(stat.st_mtime, stat.st_mtime_nsec),
                 ctime_ns: time_ns(stat.st_ctime, stat.st_ctime_nsec),

@@ -43,9 +43,7 @@ impl RepoWatcher {
             (git_dir.join("reftable"), notify::RecursiveMode::Recursive),
         ];
         for (path, mode) in targets {
-            if path.is_dir()
-                && let Err(error) = self.0.watch(&path, mode)
-            {
+            if let Err(error) = path.is_dir().then(|| self.0.watch(&path, mode)).transpose() {
                 tracing::warn!("could not watch {}: {error}", path.display());
             }
         }
