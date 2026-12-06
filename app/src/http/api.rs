@@ -501,6 +501,9 @@ async fn share_unshare(state: Arc<HttpState>, id: &str, body: DeviceBody, on: bo
         return error(StatusCode::INTERNAL_SERVER_ERROR, "store", &e.to_string());
     }
     ctx.set_shared(device, on);
+    if !on {
+        ctx.clear_device_git(device);
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 

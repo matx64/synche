@@ -187,6 +187,7 @@ const HINT_PATH_CAP: usize = 4096;
 pub enum GitNote {
     Removed,
     Fetch,
+    Head,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -317,6 +318,32 @@ impl FolderCtx {
 
     pub fn clear_git_divergences(&self, repo: &str) {
         let changed = self.git_divergences.locked().remove(repo).is_some();
+        if changed {
+            self.notify_changed();
+        }
+    }
+
+    pub fn clear_device_git(&self, device: DeviceId) {
+        let marker = format!("\u{1}{}", crate::util::paths::device_id_text(device));
+        let mut changed = false;
+        {
+            let mut all = self.git_divergences.locked();
+            for per_device in all.values_mut() {
+                changed |= per_device.remove(&device).is_some();
+            }
+            all.retain(|_, per_device| !per_device.is_empty());
+        }
+        {
+            let mut notes = self.git_notes.locked();
+            let drop = notes
+                .keys()
+                .filter(|(kind, key)| kind == &GitNote::Head && key.ends_with(&marker))
+                .cloned()
+                .collect::<Vec<_>>();
+            for key in drop {
+                changed |= notes.remove(&key).is_some();
+            }
+        }
         if changed {
             self.notify_changed();
         }

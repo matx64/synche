@@ -5,7 +5,7 @@ use super::{GitService, RepoKey, remotes, socket, state, until_stopped};
 use crate::folder::{FolderCtx, FolderStateKind, GitNote};
 use crate::model::{DeviceId, FolderId};
 use crate::net::link::Link;
-use crate::net::messages::{Head, RepoState};
+use crate::net::messages::RepoState;
 use crate::util::sync::MutexExt;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -15,8 +15,6 @@ use tokio::time::{Instant, sleep, timeout};
 
 const SCAN_POLL: Duration = Duration::from_secs(1);
 const MAX_PEER_REPOS: usize = 1024;
-pub(super) const FOLLOW_GRACE: Duration = Duration::from_secs(2);
-const NEEDS_POLL: Duration = Duration::from_millis(200);
 
 #[derive(Debug, Clone, Copy)]
 pub struct Backoff {
@@ -80,7 +78,6 @@ struct Job {
     state: RepoState,
     name: String,
     revision: u64,
-    fresh: bool,
 }
 
 enum Next {
@@ -165,7 +162,6 @@ impl GitService {
             state: heard.state.clone(),
             name,
             revision: heard.revision,
-            fresh: heard.fresh,
         })
     }
 
@@ -259,7 +255,7 @@ impl GitService {
             let Some(job) = self.job(&device, serial, &key) else {
                 return;
             };
-            let outcome = self.follow(&device, &key, &job).await;
+            let outcome = self.follow(&device, serial, &key, &job).await;
             self.report(&key, &outcome);
             match self.settle(&device, serial, &key, job.revision, &outcome) {
                 Next::Again => {}
@@ -292,11 +288,30 @@ impl GitService {
         }
     }
 
-    async fn follow(&self, device: &DeviceId, key: &RepoKey, job: &Job) -> Result<(), SyncError> {
+    fn job_state(
+        &self,
+        device: &DeviceId,
+        serial: u64,
+        key: &RepoKey,
+    ) -> Option<(RepoState, u64, bool)> {
+        let mut peers = self.peers.locked();
+        let peer = peers.get_mut(device).filter(|peer| peer.serial == serial)?;
+        let heard = peer.heard.get_mut(key)?;
+        Some((heard.state.clone(), heard.revision, heard.fresh))
+    }
+
+    async fn follow(
+        &self,
+        device: &DeviceId,
+        serial: u64,
+        key: &RepoKey,
+        job: &Job,
+    ) -> Result<(), SyncError> {
         let ctx = self.scanned(key.0).await?;
         if !ctx.shared(device) {
             return Err(SyncError::Skipped("the folder is not shared with the peer"));
         }
+        self.wait_for_files(key).await;
         let lock = self.repo_lock(key);
         let _guard = lock.lock().await;
         let tree = fetch::prepare(
@@ -306,6 +321,7 @@ impl GitService {
             &job.state,
             self.capability,
             &self.env,
+            &self.lock_retries,
         )
         .await?;
         let name = self
@@ -319,31 +335,31 @@ impl GitService {
         };
         let remote = remotes::remote_name(&self.store, device, &name).await?;
         let tracked = format!("refs/remotes/{remote}/");
-        let stale = job.fresh || state::refs_digest(&tree, &tracked).await? != job.state.refs;
+        let Some((state, _, fresh)) = self.job_state(device, serial, key) else {
+            return Ok(());
+        };
+        let stale = fresh || state::refs_digest(&tree, &tracked).await? != state.refs;
         if stale {
             let url = socket::url(device, key.0, &key.1);
             fetch::fetch(&tree, &url, &remote, &self.helper).await?;
         }
-        if !matches!(job.state.head, Head::Unborn(_)) {
-            self.wait_for_files(key).await;
-            refs::apply(&tree, &ctx, *device, &remote, &job.state).await?;
-        }
+        refs::apply(&tree, &ctx, &self.store, *device, &remote, &state).await?;
         Ok(())
     }
 
     async fn wait_for_files(&self, key: &RepoKey) {
         let mut stop = self.stop.subscribe();
-        let deadline = Instant::now() + FOLLOW_GRACE;
+        let deadline = Instant::now() + self.grace;
         loop {
-            let pending = match self.store.needs_for_folder(key.0).await {
-                Ok(rows) => rows.iter().any(|row| under(&key.1, row.path.as_str())),
+            let pending = match self.store.pending_need_under(key.0, &key.1).await {
+                Ok(pending) => pending,
                 Err(_) => return,
             };
             if !pending || Instant::now() >= deadline {
                 return;
             }
             tokio::select! {
-                () = sleep(NEEDS_POLL) => {}
+                () = sleep(self.needs_poll) => {}
                 () = until_stopped(&mut stop) => return,
             }
         }
@@ -370,11 +386,4 @@ impl GitService {
             ctx.set_git_note(GitNote::Fetch, &key.1, note);
         }
     }
-}
-
-fn under(repo: &str, path: &str) -> bool {
-    repo.is_empty()
-        || path
-            .strip_prefix(repo)
-            .is_some_and(|rest| rest.starts_with('/'))
 }

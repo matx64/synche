@@ -12,11 +12,6 @@ use tokio::time::{sleep, timeout};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const TERMINATE_GRACE: Duration = Duration::from_secs(5);
-const LOCK_RETRY_DELAYS: [Duration; 3] = [
-    Duration::from_millis(250),
-    Duration::from_millis(500),
-    Duration::from_secs(1),
-];
 const INDEX_LOCK: &str = "index.lock";
 const MAX_ERROR_CHARS: usize = 400;
 const INHERITED: [&str; 12] = [
@@ -94,9 +89,13 @@ pub(super) fn git(env: &GitEnv) -> Command {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct WorkTree(pub PathBuf, pub GitEnv);
+pub(crate) struct WorkTree(pub PathBuf, pub GitEnv, pub Arc<[Duration]>);
 
 impl WorkTree {
+    pub(crate) fn with_retries(root: PathBuf, env: GitEnv, retries: Arc<[Duration]>) -> Self {
+        Self(root, env, retries)
+    }
+
     pub(super) fn git_dir(&self) -> PathBuf {
         gitdir_target(&self.0).unwrap_or_else(|| self.0.join(".git"))
     }
@@ -158,7 +157,7 @@ impl WorkTree {
         input: Option<&str>,
     ) -> Result<Finished, GitError> {
         let index_lock = self.git_dir().join(INDEX_LOCK);
-        let mut delays = LOCK_RETRY_DELAYS.iter();
+        let mut delays = self.2.iter();
         let mut ran = false;
         loop {
             if std::fs::symlink_metadata(&index_lock).is_err() {

@@ -10,6 +10,8 @@ use crate::net::messages::{ObjectFormat, RepoState};
 use crate::store::{Store, StoreError};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -30,7 +32,12 @@ pub(super) struct HelperPaths {
     pub socket: PathBuf,
 }
 
-fn work_tree(ctx: &FolderCtx, repo: &str, env: &GitEnv) -> Result<WorkTree, SyncError> {
+fn work_tree(
+    ctx: &FolderCtx,
+    repo: &str,
+    env: &GitEnv,
+    retries: &Arc<[Duration]>,
+) -> Result<WorkTree, SyncError> {
     let path = repo_path(repo).ok_or(SyncError::Skipped("not a repository path"))?;
     let directory = match &path {
         None => ctx.root.clone(),
@@ -69,7 +76,11 @@ fn work_tree(ctx: &FolderCtx, repo: &str, env: &GitEnv) -> Result<WorkTree, Sync
     {
         return Err(SyncError::Skipped("the path is not an ordinary repository"));
     }
-    Ok(WorkTree(directory, env.clone()))
+    Ok(WorkTree::with_retries(
+        directory,
+        env.clone(),
+        retries.clone(),
+    ))
 }
 
 fn spelled_as_on_disk(root: &Path, directory: &Path) -> bool {
@@ -99,8 +110,9 @@ pub(super) async fn prepare(
     state: &RepoState,
     capability: GitCapability,
     env: &GitEnv,
+    retries: &Arc<[Duration]>,
 ) -> Result<WorkTree, SyncError> {
-    let tree = work_tree(ctx, &state.repo, env)?;
+    let tree = work_tree(ctx, &state.repo, env, retries)?;
     if std::fs::symlink_metadata(tree.0.join(".git")).is_err() {
         let folder_id = ctx.spec.folder_id;
         if store.knows_git_repo(folder_id, &state.repo).await? {

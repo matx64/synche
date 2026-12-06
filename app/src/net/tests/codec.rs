@@ -286,6 +286,14 @@ fn git_messages() {
             Some("head name"),
         ),
         (
+            "a branch name with a control character",
+            RepoState {
+                head: Head::Branch("bad\u{7}name".to_string(), "a1".repeat(32)),
+                ..state.clone()
+            },
+            Some("head name"),
+        ),
+        (
             "too many worktrees",
             RepoState {
                 worktrees: vec![worktree("w"); 257],

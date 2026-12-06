@@ -35,6 +35,9 @@ impl GitTransport {
                 helper: current_binary()?,
                 env: Vec::new(),
                 backoff: Backoff::DEFAULT,
+                grace: crate::git::service::FOLLOW_GRACE,
+                needs_poll: crate::git::service::NEEDS_POLL,
+                lock_retries: crate::git::service::LOCK_RETRY_DELAYS.to_vec(),
             })
         });
         let service = match started {

@@ -159,6 +159,17 @@ CREATE TABLE IF NOT EXISTS repos (
   PRIMARY KEY (folder_id, path)
 );
 
+CREATE TABLE IF NOT EXISTS git_agreed (
+  device    BLOB NOT NULL,
+  folder_id BLOB NOT NULL,
+  repo      TEXT NOT NULL,
+  branch    TEXT NOT NULL,
+  oid       TEXT NOT NULL,
+  head_kind TEXT NOT NULL,
+  head_name TEXT NOT NULL,
+  PRIMARY KEY (device, folder_id, repo, branch)
+);
+
 CREATE TABLE IF NOT EXISTS git_remotes (
   device      BLOB PRIMARY KEY,
   remote_name TEXT NOT NULL UNIQUE COLLATE NOCASE

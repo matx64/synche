@@ -2,6 +2,12 @@ use super::command::{GitEnv, GitError, WorkTree};
 use super::fetch::{self, HelperPaths, SyncError};
 use super::refs;
 use super::{Backoff, GitDeps, GitService, helper, pipe, remotes, socket};
+
+const TEST_LOCK_RETRIES: [Duration; 3] = [
+    Duration::from_millis(10),
+    Duration::from_millis(20),
+    Duration::from_millis(40),
+];
 use crate::folder::pull_worker::PullWorker;
 use crate::folder::serve::{FolderFileServer, LocalFolderExchange, Offers};
 use crate::folder::{FolderHandle, FolderOptions, FolderRegistry, FolderSpec, SpawnArgs};
@@ -109,6 +115,9 @@ impl Device {
                 cap: Duration::from_millis(200),
                 blocked_cap: Duration::from_millis(200),
             },
+            grace: Duration::from_millis(300),
+            needs_poll: Duration::from_millis(25),
+            lock_retries: TEST_LOCK_RETRIES.to_vec(),
         })
         .expect("git service");
         Device {
@@ -292,6 +301,7 @@ async fn prepare(b: &Device, repo: &str) -> Result<WorkTree, SyncError> {
         &announced(repo),
         ready(),
         &b.git.env,
+        &b.git.lock_retries,
     )
     .await
 }
@@ -338,6 +348,16 @@ fn oid(dir: &Path, name: &str) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+fn symbolic(dir: &Path) -> Option<String> {
+    let output = command(dir, &["symbolic-ref", "--quiet", "HEAD"])
+        .output()
+        .expect("git runs");
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
 fn commit(repo: &Path, content: &str) -> String {
     commit_file(repo, "notes.txt", content)
 }
@@ -351,6 +371,11 @@ fn commit_file(repo: &Path, name: &str, content: &str) -> String {
     git(repo, &["add", name]);
     git(repo, &["commit", "--quiet", "-m", content]);
     git(repo, &["rev-parse", "HEAD"])
+}
+
+fn commit_tree(repo: &Path, parent: &str, message: &str) -> String {
+    let tree = git(repo, &["rev-parse", &format!("{parent}^{{tree}}")]);
+    git(repo, &["commit-tree", &tree, "-p", parent, "-m", message])
 }
 
 fn heads(repo: &Path) -> String {
@@ -435,16 +460,20 @@ async fn held_index_lock(dir: &Path) {
     let lock = repo.join(".git/index.lock");
     std::fs::write(&lock, "").expect("lock");
     let started = tokio::time::Instant::now();
-    let outcome = WorkTree(repo, GitEnv::from([]))
-        .write_unbounded(|| tokio::process::Command::new("false"))
-        .await;
+    let outcome = WorkTree::with_retries(
+        repo,
+        GitEnv::from([]),
+        std::sync::Arc::from(TEST_LOCK_RETRIES.as_slice()),
+    )
+    .write_unbounded(|| tokio::process::Command::new("false"))
+    .await;
     assert!(
         matches!(outcome, Err(GitError::Locked { ran: false })),
         "held index.lock"
     );
     assert_eq!(
         started.elapsed(),
-        Duration::from_millis(1750),
+        Duration::from_millis(70),
         "retry schedule"
     );
     assert!(lock.exists(), "the lock is never removed");
@@ -459,7 +488,11 @@ async fn slow_fetch(dir: &Path) {
     let script = bin_dir.join(helper::HELPER_NAME);
     std::fs::write(&script, "#!/bin/sh\nsleep 0.3\nexit 1\n").expect("script");
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("executable");
-    let tree = WorkTree(repo, hermetic(dir, Path::new("/dev/null")).into());
+    let tree = WorkTree::with_retries(
+        repo,
+        hermetic(dir, Path::new("/dev/null")).into(),
+        std::sync::Arc::from(super::LOCK_RETRY_DELAYS.as_slice()),
+    );
     let helper = HelperPaths {
         bin_dir,
         socket: dir.join("unused.sock"),
@@ -711,7 +744,6 @@ async fn transport(dir: &Path) {
         tracked("main").as_ref() == Some(&first) && tracked("side").as_ref() == Some(&first)
     })
     .await;
-    assert_eq!(heads(&repo), "", "a fetch creates no local branch yet");
     eventually("branches, HEAD and the index follow the peer", || {
         heads(&repo)
             == format!(
@@ -760,10 +792,44 @@ async fn transport(dir: &Path) {
     })
     .await;
     git(&a.root, &["branch", "--quiet", "-D", "side"]);
+    eventually("a branch deleted on the peer goes away here", || {
+        oid(&repo, "refs/heads/side").is_none()
+    })
+    .await;
+    git(&a.root, &["update-ref", "refs/heads/side", &second]);
+    eventually("a branch that returns on the peer arrives again", || {
+        oid(&repo, "refs/heads/side").as_ref() == Some(&second)
+    })
+    .await;
+    let side_tip = commit_tree(&a.root, &second, "side work");
+    git(&a.root, &["update-ref", "refs/heads/side", &side_tip]);
+    eventually("a branch the peer moves is followed", || {
+        oid(&repo, "refs/heads/side").as_ref() == Some(&side_tip)
+    })
+    .await;
+    git(&repo, &["branch", "--quiet", "-D", "side"]);
+    assert!(oid(&repo, "refs/heads/side").is_none(), "stays deleted");
+    let moved_side = commit_tree(&a.root, &side_tip, "more side work");
+    git(&a.root, &["update-ref", "refs/heads/side", &moved_side]);
     eventually(
-        "a branch deleted locally is re-created from the peer",
-        || oid(&a.root, "refs/heads/side").as_ref() == Some(&second),
+        "a branch deleted here is not re-created while the peer moves it",
+        || oid(&repo, "refs/heads/side").is_none() && tracked("side").as_ref() == Some(&moved_side),
     )
+    .await;
+    git(&repo, &["update-ref", "refs/heads/side", &side_tip]);
+    git(&repo, &["checkout", "--quiet", "side"]);
+    let local_side = commit_file(&b.root, "side.txt", "local side");
+    git(&a.root, &["branch", "--quiet", "-D", "side"]);
+    eventually("a checked-out branch with local work is kept", || {
+        git(&repo, &["symbolic-ref", "HEAD"]) == "refs/heads/side"
+            && oid(&repo, "refs/heads/side").as_ref() == Some(&local_side)
+            && clean(&repo)
+    })
+    .await;
+    git(&repo, &["checkout", "--quiet", "main"]);
+    eventually("the kept branch leaves no note", || {
+        !b.warning().contains("head diverged")
+    })
     .await;
 
     git(&a.root, &["checkout", "--quiet", "-b", "topic"]);
@@ -789,12 +855,34 @@ async fn transport(dir: &Path) {
     })
     .await;
 
-    let gate = refs::holds::open("refs-read");
-    let fifth = commit(&a.root, "five");
-    eventually("the follow is held", || {
-        refs::holds::HELD.load(std::sync::atomic::Ordering::Acquire)
+    let gate = refs::holds::open(".");
+    let prep = commit_file(&a.root, "prep.txt", "prep");
+    eventually("the follow is held", || refs::holds::is_held(".")).await;
+    git(&a.root, &["checkout", "--quiet", "-b", "t2"]);
+    commit_file(&a.root, "t2.txt", "t2");
+    git(&repo, &["switch", "--quiet", "-c", "mine"]);
+    refs::holds::release(&gate);
+    eventually(
+        "a user switch during the read wins over the head move",
+        || {
+            git(&repo, &["symbolic-ref", "HEAD"]) == "refs/heads/mine"
+                && oid(&repo, "refs/heads/main").as_ref() == Some(&prep)
+                && b.warning().contains("head diverged in .:")
+        },
+    )
+    .await;
+    git(&a.root, &["checkout", "--quiet", "main"]);
+    git(&repo, &["switch", "--quiet", "main"]);
+    eventually("both heads settle back on main", || {
+        git(&repo, &["symbolic-ref", "HEAD"]) == "refs/heads/main"
+            && oid(&repo, "refs/heads/main").as_ref() == Some(&prep)
+            && !b.warning().contains("head diverged in .:")
     })
     .await;
+
+    let gate = refs::holds::open(".");
+    let fifth = commit(&a.root, "five");
+    eventually("the follow is held", || refs::holds::is_held(".")).await;
     let local_tip = commit_file(&b.root, "local.txt", "local");
     refs::holds::release(&gate);
     eventually("a concurrent commit diverges and keeps both tips", || {
@@ -861,24 +949,37 @@ async fn transport(dir: &Path) {
             && clean(&repo)
     })
     .await;
-    git(&a.root, &["checkout", "--quiet", "main"]);
+    git(&a.root, &["checkout", "--quiet", "-b", "rel"]);
+    let seventh = commit(&a.root, "seven");
+    git(&a.root, &["checkout", "--quiet", "--detach"]);
     eventually(
-        "a local detached head stays detached while the peer is on a branch",
+        "a peer commit followed by a detach is followed without a note",
         || {
-            oid(&repo, "HEAD").as_ref() == Some(&sixth)
+            oid(&repo, "HEAD").as_ref() == Some(&seventh)
                 && detached(&repo)
-                && oid(&repo, "refs/heads/main").as_ref() == Some(&sixth)
+                && oid(&repo, "refs/heads/rel").as_ref() == Some(&seventh)
+                && clean(&repo)
+                && !b.warning().contains("head diverged in .:")
         },
     )
     .await;
-
-    let lock = repo.join(".git/index.lock");
-    let held = refs::holds::open("refs-read");
-    let seventh = commit(&a.root, "seven");
-    eventually("the follow is held again", || {
-        refs::holds::HELD.load(std::sync::atomic::Ordering::Acquire)
+    git(&a.root, &["checkout", "--quiet", "rel"]);
+    eventually("a local detached head re-attaches at the same tip", || {
+        symbolic(&repo).as_deref() == Some("refs/heads/rel")
+            && oid(&repo, "HEAD").as_ref() == Some(&seventh)
+            && clean(&repo)
     })
     .await;
+    git(&a.root, &["checkout", "--quiet", "main"]);
+    eventually("the head follows the peer back to main", || {
+        git(&repo, &["symbolic-ref", "HEAD"]) == "refs/heads/main"
+    })
+    .await;
+
+    let lock = repo.join(".git/index.lock");
+    let held = refs::holds::open(".");
+    let eighth = commit(&a.root, "eight");
+    eventually("the follow is held again", || refs::holds::is_held(".")).await;
     std::fs::write(&lock, "").expect("lock");
     refs::holds::release(&held);
     eventually("the lock is surfaced by the follow", || {
@@ -891,35 +992,38 @@ async fn transport(dir: &Path) {
         "nothing moved"
     );
     assert!(lock.exists(), "the lock is never removed");
-    assert!(detached(&repo));
+    assert_eq!(
+        git(&repo, &["symbolic-ref", "HEAD"]),
+        "refs/heads/main",
+        "the head is still attached"
+    );
     std::fs::remove_file(&lock).expect("unlock");
     eventually("the follow resumes after the lock", || {
-        oid(&repo, "refs/heads/main").as_ref() == Some(&seventh) && b.warning().is_empty()
+        oid(&repo, "refs/heads/main").as_ref() == Some(&eighth) && b.warning().is_empty()
     })
     .await;
-    let eighth = commit(&a.root, "eight");
+    let ninth = commit(&a.root, "nine");
     eventually("the follow keeps going after the lock", || {
-        tracked("main").as_ref() == Some(&eighth)
+        tracked("main").as_ref() == Some(&ninth)
     })
     .await;
-    assert!(detached(&repo), "the head is still detached");
 
     git(&repo, &["remote", "add", "alpha-box", "/nowhere"]);
     git(
         &repo,
-        &["update-ref", "refs/remotes/alpha-box/mine", &first],
+        &["update-ref", "refs/remotes/alpha-box/other", &first],
     );
-    let ninth = commit(&a.root, "nine");
+    let tenth = commit(&a.root, "ten");
     eventually("a configured remote is left alone", || {
         b.warning().contains("already configured")
     })
     .await;
-    assert_eq!(tracked("mine"), Some(first));
-    assert_eq!(tracked("main"), Some(eighth));
+    assert_eq!(tracked("other"), Some(first));
+    assert_eq!(tracked("main"), Some(ninth));
     git(&repo, &["remote", "remove", "alpha-box"]);
     eventually("the fetch resumes", || {
-        tracked("main").as_ref() == Some(&ninth)
-            && oid(&repo, "refs/heads/main").as_ref() == Some(&ninth)
+        tracked("main").as_ref() == Some(&tenth)
+            && oid(&repo, "refs/heads/main").as_ref() == Some(&tenth)
     })
     .await;
 
@@ -940,6 +1044,69 @@ async fn transport(dir: &Path) {
     })
     .await;
 
+    let two = a.root.join("repo2");
+    commit_file(&two, "one.txt", "one");
+    let two_head = git(&two, &["rev-parse", "HEAD"]);
+    let twin = b.root.join("repo2");
+    std::fs::create_dir_all(&twin).expect("repo2 dir");
+    git(&twin, &["init", "--quiet", "--initial-branch=seed"]);
+    git(
+        &twin,
+        &[
+            "fetch",
+            "--quiet",
+            two.to_str().expect("utf-8"),
+            "refs/heads/*:refs/heads/*",
+        ],
+    );
+    git(&twin, &["checkout", "--quiet", "main"]);
+    git(&twin, &["switch", "--quiet", "-c", "mine"]);
+    eventually(
+        "two clones on different branches stay put with a note",
+        || {
+            git(&two, &["symbolic-ref", "HEAD"]) == "refs/heads/main"
+                && oid(&two, "refs/heads/mine").as_ref() == Some(&two_head)
+                && git(&twin, &["symbolic-ref", "HEAD"]) == "refs/heads/mine"
+                && oid(&twin, "refs/heads/main").as_ref() == Some(&two_head)
+                && b.warning().contains("head diverged in repo2")
+        },
+    )
+    .await;
+    git(&twin, &["switch", "--quiet", "main"]);
+    let agreed = commit_file(&two, "two.txt", "two");
+    eventually("matching heads agree on a base", || {
+        oid(&twin, "refs/heads/main").as_ref() == Some(&agreed)
+            && git(&twin, &["symbolic-ref", "HEAD"]) == "refs/heads/main"
+            && !b.warning().contains("head diverged in repo2")
+    })
+    .await;
+    git(&two, &["switch", "--quiet", "mine"]);
+    eventually("a switch on the peer is followed once", || {
+        git(&twin, &["symbolic-ref", "HEAD"]) == "refs/heads/mine"
+            && oid(&twin, "refs/heads/main").as_ref() == Some(&agreed)
+            && clean(&twin)
+    })
+    .await;
+    let solo = commit_file(&two, "three.txt", "three");
+    git(&two, &["switch", "--quiet", "-c", "solo"]);
+    eventually("the next switch is followed as well", || {
+        git(&twin, &["symbolic-ref", "HEAD"]) == "refs/heads/solo"
+            && oid(&twin, "HEAD").as_ref() == Some(&solo)
+            && clean(&twin)
+    })
+    .await;
+    let settled = git(&twin, &["rev-parse", "HEAD"]);
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        git(&twin, &["rev-parse", "HEAD"]),
+        settled,
+        "the head is stable"
+    );
+    assert!(
+        !b.warning().contains("head diverged in repo2"),
+        "no divergence note remains"
+    );
+
     {
         let lock = b.git.repo_lock(&(SHARED, String::new()));
         let _guard = lock.lock().await;
@@ -947,7 +1114,7 @@ async fn transport(dir: &Path) {
             &a.root,
             &["update-ref", "refs/heads/bad", &bad_commit(&a.root)],
         );
-        let tree = WorkTree(repo.clone(), b.git.env.clone());
+        let tree = b.git.work_tree(repo.clone());
         let url = socket::url(&a.id, SHARED, "");
         let heads = "+refs/heads/*:refs/remotes/alpha-box/*";
         let outcome = fetch::pull(&tree, &url, heads, &b.git.helper).await;

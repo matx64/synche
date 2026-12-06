@@ -391,6 +391,36 @@ impl Store {
         Ok(out)
     }
 
+    pub async fn pending_need_under(
+        &self,
+        folder_id: FolderId,
+        repo: &str,
+    ) -> Result<bool, StoreError> {
+        let folder = folder_to_blob(folder_id);
+        let prefix = format!("{repo}/");
+        let row = if repo.is_empty() {
+            sqlx::query(
+                "SELECT 1 FROM needs WHERE folder_id = ?
+                 AND state IN ('pull', 'copy', 'held') LIMIT 1",
+            )
+            .bind(folder.as_slice())
+            .fetch_optional(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT 1 FROM needs WHERE folder_id = ?
+                 AND state IN ('pull', 'copy', 'held')
+                 AND substr(path, 1, ?) = ? LIMIT 1",
+            )
+            .bind(folder.as_slice())
+            .bind(prefix.len() as i64)
+            .bind(&prefix)
+            .fetch_optional(&self.pool)
+            .await?
+        };
+        Ok(row.is_some())
+    }
+
     pub async fn item_errors_for_folder(
         &self,
         folder_id: FolderId,

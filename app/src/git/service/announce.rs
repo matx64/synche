@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
 const RECHECK_INTERVAL: Duration = Duration::from_secs(60);
+const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 
 pub(super) struct Local {
     pub tree: WorkTree,
@@ -59,6 +60,9 @@ impl GitService {
         let mut folders = self.registry.changes();
         let mut recheck = tokio::time::interval(RECHECK_INTERVAL);
         recheck.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        recheck.reset();
+        let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
+        sweep.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 () = until_stopped(&mut stop) => return,
@@ -69,6 +73,12 @@ impl GitService {
                     folders.borrow_and_update();
                     self.reconcile(&mut watcher).await;
                     self.retry_waiting();
+                }
+                _ = sweep.tick() => {
+                    let keys: Vec<RepoKey> = self.repos.locked().keys().cloned().collect();
+                    for key in keys {
+                        self.refresh(key);
+                    }
                 }
                 Some(paths) = changed.recv() => {
                     let touched: Vec<RepoKey> = self
@@ -114,10 +124,7 @@ impl GitService {
                     None => (String::new(), ctx.root.clone()),
                     Some(path) => (path.as_str().to_string(), ctx.abs(path)),
                 };
-                found.insert(
-                    (ctx.spec.folder_id, name),
-                    WorkTree(directory, self.env.clone()),
-                );
+                found.insert((ctx.spec.folder_id, name), self.work_tree(directory));
             }
         }
         for ctx in self.registry.all() {

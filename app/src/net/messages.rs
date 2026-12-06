@@ -177,7 +177,9 @@ impl Head {
             Head::Detached(oid) => (None, Some(oid)),
             Head::Unborn(name) => (Some(name), None),
         };
-        if name.is_some_and(|name| name.len() > MAX_REF_NAME_BYTES) {
+        if let Some(name) = name
+            && (name.len() > MAX_REF_NAME_BYTES || !valid_ref_name(name))
+        {
             return Err("head name");
         }
         if oid.is_some_and(|oid| !format.is_oid(oid)) {
@@ -185,6 +187,22 @@ impl Head {
         }
         Ok(())
     }
+}
+
+fn valid_ref_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "@"
+        && !name.starts_with(['-', '.', '/'])
+        && !name.ends_with(".lock")
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && !name.contains("@{")
+        && !name.bytes().any(|byte| {
+            byte < 0x20
+                || byte == 0x7f
+                || byte == b' '
+                || matches!(byte, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

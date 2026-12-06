@@ -1,6 +1,7 @@
 mod folder_ops;
 mod folder_tx;
 mod folders;
+mod git_agreed;
 mod git_remotes;
 mod git_repos;
 mod peers;
@@ -30,7 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
 use tokio::sync::Mutex;
 
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 pub const REJECTION_LOG_CAP: usize = 4096;
 pub const RESYNC_BACKOFF_START_MS: i64 = 60_000;
 pub const RESYNC_BACKOFF_MAX_MS: i64 = 86_400_000;

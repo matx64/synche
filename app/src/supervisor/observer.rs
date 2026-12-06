@@ -233,6 +233,14 @@ async fn update_conflict_events(
     *known = copies;
 }
 
+fn place(repo: &str) -> String {
+    if repo.is_empty() {
+        ".".to_string()
+    } else {
+        repo.to_string()
+    }
+}
+
 async fn update_repo_events(
     deps: &SupDeps,
     folder: u128,
@@ -267,8 +275,8 @@ async fn update_repo_events(
         let _ = events
             .send(SseEvent::RepoStateChanged {
                 folder: format!("{folder:x}"),
-                repo: (*repo).clone(),
-                divergences: current.get(repo).cloned().unwrap_or_default(),
+                repo: place(repo),
+                diverged: current.get(repo).cloned().unwrap_or_default(),
             })
             .ok();
     }

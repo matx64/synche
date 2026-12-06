@@ -71,7 +71,7 @@ pub enum SseEvent {
     RepoStateChanged {
         folder: String,
         repo: String,
-        divergences: Vec<RepoDivergence>,
+        diverged: Vec<RepoDivergence>,
     },
     SettingsChanged {
         keys: Vec<String>,
