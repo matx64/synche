@@ -170,6 +170,17 @@ CREATE TABLE IF NOT EXISTS git_agreed (
   PRIMARY KEY (device, folder_id, repo, branch)
 );
 
+CREATE TABLE IF NOT EXISTS git_offers (
+  device    BLOB NOT NULL,
+  folder_id BLOB NOT NULL,
+  repo      TEXT NOT NULL,
+  seq       INTEGER NOT NULL,
+  head_kind TEXT NOT NULL,
+  head_name TEXT NOT NULL,
+  oid       TEXT NOT NULL,
+  PRIMARY KEY (device, folder_id, repo, seq)
+);
+
 CREATE TABLE IF NOT EXISTS git_remotes (
   device      BLOB PRIMARY KEY,
   remote_name TEXT NOT NULL UNIQUE COLLATE NOCASE

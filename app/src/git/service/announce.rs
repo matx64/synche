@@ -1,4 +1,5 @@
 use super::command::WorkTree;
+use super::refs::{head_fields, heads_agree};
 use super::watch::RepoWatcher;
 use super::{GitService, RepoKey, state, until_stopped};
 use crate::folder::{FolderCtx, FolderStateKind, GitNote};
@@ -19,8 +20,6 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 pub(super) struct Local {
     pub tree: WorkTree,
     pub state: Option<RepoState>,
-    pub offered: Vec<(u64, Head)>,
-    pub offer_seq: u64,
     dirty: bool,
     refreshing: bool,
 }
@@ -151,8 +150,6 @@ impl GitService {
                     Local {
                         tree,
                         state: None,
-                        offered: Vec::new(),
-                        offer_seq: 0,
                         dirty: false,
                         refreshing: false,
                     }
@@ -175,6 +172,43 @@ impl GitService {
         for (key, git_dir) in added {
             watcher.watch(&git_dir);
             self.refresh(key);
+        }
+    }
+
+    pub(super) async fn record_offer(
+        &self,
+        peer: &crate::model::DeviceId,
+        folder: crate::model::FolderId,
+        repo: &str,
+        head: &Head,
+    ) {
+        let Ok(rows) = self.store.git_offers(*peer, folder, repo).await else {
+            tracing::warn!("could not read the sent heads of a repository");
+            return;
+        };
+        let known: Vec<(i64, Head)> = rows
+            .into_iter()
+            .filter_map(|(seq, kind, name, oid)| {
+                super::refs::head_from_fields(&kind, &name, &oid).map(|head| (seq, head))
+            })
+            .collect();
+        if known.iter().any(|(_, seen)| seen == head) {
+            return;
+        }
+        for (seq, seen) in &known {
+            if heads_agree(seen, head)
+                && let Err(error) = self.store.forget_git_offer(*peer, folder, repo, *seq).await
+            {
+                tracing::warn!("could not forget a superseded offered head: {error}");
+            }
+        }
+        let (kind, name, oid) = head_fields(head);
+        if let Err(error) = self
+            .store
+            .record_git_offer(*peer, folder, repo, kind, name, oid)
+            .await
+        {
+            tracing::warn!("could not record a sent head: {error}");
         }
     }
 
@@ -272,13 +306,6 @@ impl GitService {
                         false
                     };
                     if changed && let Some(local) = repos.get_mut(&key) {
-                        if local.offered.last().map(|(_, head)| head) != Some(&read.head) {
-                            local.offer_seq += 1;
-                            local.offered.push((local.offer_seq, read.head.clone()));
-                            if local.offered.len() > 64 {
-                                local.offered.remove(0);
-                            }
-                        }
                         local.state = Some(read);
                         self.version.send_modify(|version| *version += 1);
                     }

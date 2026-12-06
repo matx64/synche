@@ -902,7 +902,7 @@ async fn transport(dir: &Path) {
         "a divergent branch tip survives the peer deleting the branch"
     );
 
-    refs::holds::DELAY.store(true, std::sync::atomic::Ordering::SeqCst);
+    *refs::holds::DELAY.locked() = Some(String::new());
     git(&a.root, &["checkout", "--quiet", "-b", "topic"]);
     let third = commit(&a.root, "three");
     eventually("a branch switch on the peer is followed", || {
@@ -918,7 +918,7 @@ async fn transport(dir: &Path) {
     );
     git(&a.root, &["checkout", "--quiet", "main"]);
     let fourth = commit(&a.root, "four");
-    refs::holds::DELAY.store(false, std::sync::atomic::Ordering::SeqCst);
+    *refs::holds::DELAY.locked() = None;
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
         assert!(
@@ -943,6 +943,23 @@ async fn transport(dir: &Path) {
             && oid(&repo, "refs/heads/main").as_ref() == Some(&fourth)
             && oid(&repo, "refs/heads/topic").as_ref() == Some(&third)
             && clean(&repo)
+    })
+    .await;
+    until_quiet(&a, &b).await;
+    git(&a.root, &["checkout", "--quiet", "-b", "sync"]);
+    until_quiet(&a, &b).await;
+    git(&a.root, &["checkout", "--quiet", "main"]);
+    until_quiet(&a, &b).await;
+    git(&repo, &["switch", "--quiet", "sync"]);
+    eventually("a genuine switch on the peer is followed", || {
+        git(&a.root, &["symbolic-ref", "HEAD"]) == "refs/heads/sync"
+            && oid(&a.root, "refs/heads/sync").as_ref() == Some(&fourth)
+    })
+    .await;
+    git(&repo, &["switch", "--quiet", "main"]);
+    eventually("the second genuine switch is followed too", || {
+        git(&a.root, &["symbolic-ref", "HEAD"]) == "refs/heads/main"
+            && oid(&a.root, "refs/heads/main").as_ref() == Some(&fourth)
     })
     .await;
 

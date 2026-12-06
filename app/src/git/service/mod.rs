@@ -20,7 +20,7 @@ use crate::identity::TrustStore;
 use crate::model::{DeviceId, FolderId};
 use crate::net::git_port::{Attachment, GitPeer, GitPipe, MAX_OUTBOUND_GIT};
 use crate::net::link::Link;
-use crate::net::messages::{GitOpen, GitReply, RepoState};
+use crate::net::messages::{GitOpen, GitReply, Head, RepoState};
 use crate::store::Store;
 use crate::util::paths::device_id_text;
 use crate::util::sync::MutexExt;
@@ -299,6 +299,9 @@ impl GitPeer for GitService {
 
     fn received(&self, device: &DeviceId, state: RepoState) {
         self.heard(device, state);
+    }
+    async fn offered(&self, peer: &DeviceId, folder: FolderId, repo: &str, head: &Head) {
+        self.record_offer(peer, folder, repo, head).await;
     }
     async fn forget_peer(&self, peer: &DeviceId) {
         let me = self.me.upgrade();

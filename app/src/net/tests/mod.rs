@@ -2,7 +2,8 @@ use super::codec::{FRAME_HEADER_LEN, TAG_CLOSE, TAG_FOLDERS, TAG_HELLO};
 use super::git_port::{Attachment, GitPeer, GitPipe};
 use super::link::{BoxRecv, BoxSend, Link};
 use super::messages::{
-    Close, FolderState, Folders, GitOpen, GitReply, Hello, IndexBatch, PROTOCOL_VERSION, RepoState,
+    Close, FolderState, Folders, GitOpen, GitReply, Head, Hello, IndexBatch, PROTOCOL_VERSION,
+    RepoState,
 };
 use super::session::{
     Applied, CloseSignal, FileServer, FolderExchange, OUTBOUND_CHANNEL, STREAM_PING, SessionConfig,
@@ -526,6 +527,8 @@ impl GitPeer for StubGit {
         self.received
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
+
+    async fn offered(&self, _: &DeviceId, _: FolderId, _: &str, _: &Head) {}
 
     async fn forget_peer(&self, _: &DeviceId) {}
 }

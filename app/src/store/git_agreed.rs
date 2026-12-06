@@ -120,6 +120,10 @@ impl Store {
             .bind(device.as_bytes().as_slice())
             .execute(&self.pool)
             .await?;
+        sqlx::query("DELETE FROM git_offers WHERE device = ?")
+            .bind(device.as_bytes().as_slice())
+            .execute(&self.pool)
+            .await?;
         Ok(())
     }
 
@@ -134,6 +138,106 @@ impl Store {
             .bind(repo)
             .execute(&self.pool)
             .await?;
+        sqlx::query("DELETE FROM git_offers WHERE folder_id = ? AND repo = ?")
+            .bind(folder.as_slice())
+            .bind(repo)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn git_offers(
+        &self,
+        device: DeviceId,
+        folder_id: FolderId,
+        repo: &str,
+    ) -> Result<Vec<(i64, String, String, String)>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT seq, head_kind, head_name, oid FROM git_offers
+             WHERE device = ? AND folder_id = ? AND repo = ? ORDER BY seq",
+        )
+        .bind(device.as_bytes().as_slice())
+        .bind(super::queries::folder_to_blob(folder_id).as_slice())
+        .bind(repo)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok((
+                    row.try_get::<i64, _>("seq")?,
+                    row.try_get::<String, _>("head_kind")?,
+                    row.try_get::<String, _>("head_name")?,
+                    row.try_get::<String, _>("oid")?,
+                ))
+            })
+            .collect()
+    }
+
+    pub async fn record_git_offer(
+        &self,
+        device: DeviceId,
+        folder_id: FolderId,
+        repo: &str,
+        kind: &str,
+        name: &str,
+        oid: &str,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO git_offers (device, folder_id, repo, seq, head_kind, head_name, oid)
+             SELECT ?, ?, ?, COALESCE(MAX(seq), 0) + 1, ?, ?, ? FROM git_offers
+             WHERE device = ? AND folder_id = ? AND repo = ?",
+        )
+        .bind(device.as_bytes().as_slice())
+        .bind(super::queries::folder_to_blob(folder_id).as_slice())
+        .bind(repo)
+        .bind(kind)
+        .bind(name)
+        .bind(oid)
+        .bind(device.as_bytes().as_slice())
+        .bind(super::queries::folder_to_blob(folder_id).as_slice())
+        .bind(repo)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn forget_git_offer(
+        &self,
+        device: DeviceId,
+        folder_id: FolderId,
+        repo: &str,
+        seq: i64,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "DELETE FROM git_offers
+             WHERE device = ? AND folder_id = ? AND repo = ? AND seq = ?",
+        )
+        .bind(device.as_bytes().as_slice())
+        .bind(super::queries::folder_to_blob(folder_id).as_slice())
+        .bind(repo)
+        .bind(seq)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn forget_git_offers_through(
+        &self,
+        device: DeviceId,
+        folder_id: FolderId,
+        repo: &str,
+        seq: i64,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "DELETE FROM git_offers
+             WHERE device = ? AND folder_id = ? AND repo = ? AND seq <= ?",
+        )
+        .bind(device.as_bytes().as_slice())
+        .bind(super::queries::folder_to_blob(folder_id).as_slice())
+        .bind(repo)
+        .bind(seq)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 }

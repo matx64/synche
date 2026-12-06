@@ -46,6 +46,8 @@ pub(super) fn spawn_repo_states(
                 if writer.send(TAG_REPO_STATE, &next.1).await.is_err() {
                     return;
                 }
+                git.offered(&remote, next.1.folder_id, &next.1.repo, &next.1.head)
+                    .await;
                 sent.insert(key, next);
             }
             let alive = tokio::select! {

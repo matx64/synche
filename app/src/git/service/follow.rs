@@ -45,7 +45,6 @@ pub(super) struct Heard {
     fresh: bool,
     pub(super) done: bool,
     pub(super) running: bool,
-    acked: u64,
     poke: signal::Sender<()>,
 }
 
@@ -105,7 +104,6 @@ impl GitService {
                 fresh: true,
                 done: false,
                 running: false,
-                acked: 0,
                 poke: signal::channel(()).0,
             });
             if heard.state != state {
@@ -345,35 +343,24 @@ impl GitService {
             let url = socket::url(device, key.0, &key.1);
             fetch::fetch(&tree, &url, &remote, &self.helper).await?;
         }
-        let acked = self
-            .peers
-            .locked()
-            .get(device)
-            .and_then(|peer| peer.heard.get(key))
-            .map_or(0, |heard| heard.acked);
-        let offered: Vec<(u64, crate::net::messages::Head)> = self
-            .repos
-            .locked()
-            .get(key)
-            .map(|local| {
-                local
-                    .offered
-                    .iter()
-                    .filter(|(seq, _)| *seq > acked)
-                    .cloned()
-                    .collect()
+        let Ok(offer_rows) = self.store.git_offers(*device, key.0, &key.1).await else {
+            return Ok(());
+        };
+        let offered: Vec<(u64, crate::net::messages::Head)> = offer_rows
+            .into_iter()
+            .filter_map(|(seq, kind, name, oid)| {
+                refs::head_from_fields(&kind, &name, &oid).map(|head| (seq as u64, head))
             })
-            .unwrap_or_default();
+            .collect();
         let settled =
             refs::apply(&tree, &ctx, &self.store, *device, &remote, &state, &offered).await?;
-        if let Some(settled) = settled
-            && let Some(heard) = self
-                .peers
-                .locked()
-                .get_mut(device)
-                .and_then(|peer| peer.heard.get_mut(key))
+        if let Some(seq) = settled
+            && let Err(error) = self
+                .store
+                .forget_git_offers_through(*device, key.0, &key.1, seq as i64)
+                .await
         {
-            heard.acked = heard.acked.max(settled);
+            tracing::warn!("could not forget the confirmed offers: {error}");
         }
         Ok(())
     }

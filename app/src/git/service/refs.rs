@@ -4,6 +4,8 @@ use crate::model::{DeviceId, FolderId};
 use crate::net::messages::{Head, ObjectFormat, RepoState};
 use crate::store::Store;
 use crate::util::paths::device_id_text;
+#[cfg(test)]
+use crate::util::sync::MutexExt;
 use std::collections::{BTreeMap, HashMap};
 
 const HEADS: &str = "refs/heads/";
@@ -50,7 +52,7 @@ fn zero_oid(format: ObjectFormat) -> String {
     })
 }
 
-fn head_fields(head: &Head) -> (&'static str, &str, &str) {
+pub(super) fn head_fields(head: &Head) -> (&'static str, &str, &str) {
     match head {
         Head::Branch(name, oid) => ("branch", name, oid),
         Head::Detached(oid) => ("detached", "", oid),
@@ -58,7 +60,7 @@ fn head_fields(head: &Head) -> (&'static str, &str, &str) {
     }
 }
 
-fn head_from_fields(kind: &str, name: &str, oid: &str) -> Option<Head> {
+pub(super) fn head_from_fields(kind: &str, name: &str, oid: &str) -> Option<Head> {
     match kind {
         "branch" if !name.is_empty() && !oid.is_empty() => {
             Some(Head::Branch(name.to_string(), oid.to_string()))
@@ -297,7 +299,7 @@ async fn diverged(tree: &WorkTree, tip: &str, local_tip: &str) -> Result<BranchO
     Ok(BranchOutcome::Diverged(ahead, behind))
 }
 
-fn heads_agree(a: &Head, b: &Head) -> bool {
+pub(super) fn heads_agree(a: &Head, b: &Head) -> bool {
     match (a, b) {
         (Head::Branch(x, _), Head::Branch(y, _)) => x == y,
         _ => a == b,
@@ -434,7 +436,7 @@ pub(super) async fn apply(
     }
     let mut settled = None;
     #[cfg(test)]
-    if remote == "beta" && holds::DELAY.load(std::sync::atomic::Ordering::SeqCst) {
+    if remote == "beta" && holds::DELAY.locked().as_deref() == Some(state.repo.as_str()) {
         tokio::time::sleep(std::time::Duration::from_millis(900)).await;
     }
     let zero = zero_oid(state.object_format);
@@ -528,6 +530,7 @@ pub(super) async fn apply(
             .then(|| {
                 offered
                     .iter()
+                    .rev()
                     .find(|(_, head)| heads_agree(head, &state.head))
                     .map(|(seq, _)| *seq)
             })
@@ -547,8 +550,18 @@ pub(super) async fn apply(
         } else {
             (HeadOutcome::Left, diverged_head)
         };
-        if echo.is_none() && matches!(outcome, HeadOutcome::Moved | HeadOutcome::AgreedAtPeer) {
-            settled = offered.iter().map(|(seq, _)| *seq).max();
+        if echo.is_none() {
+            if matches!(outcome, HeadOutcome::Moved | HeadOutcome::AgreedAtPeer) {
+                settled = offered.iter().map(|(seq, _)| *seq).max();
+            } else if matches!(outcome, HeadOutcome::AgreedAtLocal)
+                && heads_agree(&state.head, &local.head)
+            {
+                settled = offered
+                    .iter()
+                    .rev()
+                    .find(|(_, head)| heads_agree(head, &state.head))
+                    .map(|(seq, _)| *seq);
+            }
         }
         match outcome {
             HeadOutcome::Moved => {
@@ -613,13 +626,12 @@ fn set_head_note(ctx: &FolderCtx, repo: &str, device: DeviceId, note: Option<&st
 
 #[cfg(test)]
 pub(crate) mod holds {
-    use crate::util::sync::MutexExt;
+    use crate::util::sync::MutexExt as _;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex, OnceLock};
     use tokio::sync::Semaphore;
 
-    pub(crate) static DELAY: std::sync::atomic::AtomicBool =
-        std::sync::atomic::AtomicBool::new(false);
+    pub(crate) static DELAY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     static GATES: OnceLock<Mutex<HashMap<String, Arc<Semaphore>>>> = OnceLock::new();
     static HELD: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
 
