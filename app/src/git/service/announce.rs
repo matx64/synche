@@ -3,7 +3,7 @@ use super::watch::RepoWatcher;
 use super::{GitService, RepoKey, state, until_stopped};
 use crate::folder::{FolderCtx, FolderStateKind, GitNote};
 use crate::git::RepoKind;
-use crate::net::messages::RepoState;
+use crate::net::messages::{Head, RepoState};
 use crate::util::sync::MutexExt;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -19,6 +19,8 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 pub(super) struct Local {
     pub tree: WorkTree,
     pub state: Option<RepoState>,
+    pub offered: Vec<(u64, Head)>,
+    pub offer_seq: u64,
     dirty: bool,
     refreshing: bool,
 }
@@ -149,6 +151,8 @@ impl GitService {
                     Local {
                         tree,
                         state: None,
+                        offered: Vec::new(),
+                        offer_seq: 0,
                         dirty: false,
                         refreshing: false,
                     }
@@ -160,9 +164,6 @@ impl GitService {
         }
         for (key, git_dir) in &gone {
             watcher.unwatch(git_dir);
-            if let Err(error) = self.store.forget_agreed_repo(key.0, &key.1).await {
-                tracing::warn!("could not forget the agreed refs of a repository: {error}");
-            }
             if let Some(ctx) = self.registry.get(key.0) {
                 ctx.set_git_note(GitNote::Fetch, &key.1, None);
                 ctx.clear_git_divergences(&key.1);
@@ -206,6 +207,10 @@ impl GitService {
             }
             if recorded != Some(removed) {
                 self.store.save_git_repo(folder_id, &path, removed).await?;
+                if removed && let Err(error) = self.store.forget_agreed_repo(folder_id, &path).await
+                {
+                    tracing::warn!("could not forget the agreed refs of a repository: {error}");
+                }
             }
             let visible = removed
                 && (std::fs::symlink_metadata(directory(ctx, &path)).is_ok()
@@ -267,6 +272,13 @@ impl GitService {
                         false
                     };
                     if changed && let Some(local) = repos.get_mut(&key) {
+                        if local.offered.last().map(|(_, head)| head) != Some(&read.head) {
+                            local.offer_seq += 1;
+                            local.offered.push((local.offer_seq, read.head.clone()));
+                            if local.offered.len() > 64 {
+                                local.offered.remove(0);
+                            }
+                        }
                         local.state = Some(read);
                         self.version.send_modify(|version| *version += 1);
                     }

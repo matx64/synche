@@ -2,6 +2,7 @@ use super::command::{GitEnv, GitError, WorkTree};
 use super::fetch::{self, HelperPaths, SyncError};
 use super::refs;
 use super::{Backoff, GitDeps, GitService, helper, pipe, remotes, socket};
+use crate::util::sync::MutexExt;
 
 const TEST_LOCK_RETRIES: [Duration; 3] = [
     Duration::from_millis(10),
@@ -414,6 +415,43 @@ fn divergences(b: &Device) -> Vec<(String, String, u32, u32)> {
     rows
 }
 
+async fn quiet(x: &Device, y: &Device) -> bool {
+    for (me, other) in [(x, y), (y, x)] {
+        let key = (me.folders[0].ctx.spec.folder_id, String::new());
+        let tree = me.git.work_tree(me.root.clone());
+        let Ok(now) = super::state::read_state(&tree, key.0, &key.1).await else {
+            return false;
+        };
+        let announced = me
+            .git
+            .repos
+            .locked()
+            .get(&key)
+            .and_then(|local| local.state.clone());
+        if announced.as_ref() != Some(&now) {
+            return false;
+        }
+        let peers = other.git.peers.locked();
+        let Some(heard) = peers.get(&me.id).and_then(|peer| peer.heard.get(&key)) else {
+            return false;
+        };
+        if heard.state != now || !heard.done || heard.running {
+            return false;
+        }
+    }
+    true
+}
+
+async fn until_quiet(x: &Device, y: &Device) {
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let mut streak = 0;
+    while streak < 3 {
+        assert!(tokio::time::Instant::now() < deadline, "timed out: quiet");
+        streak = if quiet(x, y).await { streak + 1 } else { 0 };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     let deadline = tokio::time::Instant::now() + WAIT;
     while !done() {
@@ -816,9 +854,9 @@ async fn transport(dir: &Path) {
         || oid(&repo, "refs/heads/side").is_none() && tracked("side").as_ref() == Some(&moved_side),
     )
     .await;
-    git(&repo, &["update-ref", "refs/heads/side", &side_tip]);
+    let local_side = commit_tree(&repo, &side_tip, "local side");
+    git(&repo, &["update-ref", "refs/heads/side", &local_side]);
     git(&repo, &["checkout", "--quiet", "side"]);
-    let local_side = commit_file(&b.root, "side.txt", "local side");
     git(&a.root, &["branch", "--quiet", "-D", "side"]);
     eventually("a checked-out branch with local work is kept", || {
         git(&repo, &["symbolic-ref", "HEAD"]) == "refs/heads/side"
@@ -864,6 +902,7 @@ async fn transport(dir: &Path) {
         "a divergent branch tip survives the peer deleting the branch"
     );
 
+    refs::holds::DELAY.store(true, std::sync::atomic::Ordering::SeqCst);
     git(&a.root, &["checkout", "--quiet", "-b", "topic"]);
     let third = commit(&a.root, "three");
     eventually("a branch switch on the peer is followed", || {
@@ -879,6 +918,26 @@ async fn transport(dir: &Path) {
     );
     git(&a.root, &["checkout", "--quiet", "main"]);
     let fourth = commit(&a.root, "four");
+    refs::holds::DELAY.store(false, std::sync::atomic::Ordering::SeqCst);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out: an echo of the offered head keeps the local switch"
+        );
+        assert!(
+            git(&a.root, &["symbolic-ref", "HEAD"]) == "refs/heads/main",
+            "an echo of the offered head undid the local switch"
+        );
+        if oid(&a.root, "refs/heads/main").as_ref() == Some(&fourth)
+            && oid(&repo, "refs/heads/main").as_ref() == Some(&fourth)
+            && oid(&repo, "refs/heads/topic").as_ref() == Some(&third)
+            && quiet(&a, &b).await
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     eventually("the switch back is followed", || {
         git(&repo, &["symbolic-ref", "HEAD"]) == "refs/heads/main"
             && oid(&repo, "refs/heads/main").as_ref() == Some(&fourth)
@@ -903,6 +962,7 @@ async fn transport(dir: &Path) {
         },
     )
     .await;
+    until_quiet(&a, &b).await;
     git(&a.root, &["checkout", "--quiet", "main"]);
     let landed = repo.join("prep.txt");
     if landed.is_file() {

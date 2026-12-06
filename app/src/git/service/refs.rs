@@ -427,7 +427,16 @@ pub(super) async fn apply(
     device: DeviceId,
     remote: &str,
     state: &RepoState,
-) -> Result<(), GitError> {
+    offered: &[(u64, Head)],
+) -> Result<Option<u64>, GitError> {
+    if !ctx.shared(&device) {
+        return Ok(None);
+    }
+    let mut settled = None;
+    #[cfg(test)]
+    if remote == "beta" && holds::DELAY.load(std::sync::atomic::Ordering::SeqCst) {
+        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+    }
     let zero = zero_oid(state.object_format);
     let folder: FolderId = ctx.spec.folder_id;
     let repo = state.repo.as_str();
@@ -514,7 +523,19 @@ pub(super) async fn apply(
             Head::Detached(tip) => ref_oid(tree, &format!("{tip}^{{commit}}")).await?.is_some(),
             Head::Unborn(_) => true,
         };
-        let (outcome, diverged) = if head_ready {
+        let echo = (decide_head(base_head.as_ref(), &local.head, &state.head)
+            == HeadDecision::Move)
+            .then(|| {
+                offered
+                    .iter()
+                    .find(|(_, head)| heads_agree(head, &state.head))
+                    .map(|(seq, _)| *seq)
+            })
+            .flatten();
+        let (outcome, diverged) = if let Some(seq) = echo {
+            settled = Some(seq);
+            (HeadOutcome::AgreedAtLocal, false)
+        } else if head_ready {
             follow_head(
                 tree,
                 &state.head,
@@ -526,6 +547,9 @@ pub(super) async fn apply(
         } else {
             (HeadOutcome::Left, diverged_head)
         };
+        if echo.is_none() && matches!(outcome, HeadOutcome::Moved | HeadOutcome::AgreedAtPeer) {
+            settled = offered.iter().map(|(seq, _)| *seq).max();
+        }
         match outcome {
             HeadOutcome::Moved => {
                 moved_head = true;
@@ -544,9 +568,6 @@ pub(super) async fn apply(
         if !lost {
             break;
         }
-    }
-    if !ctx.shared(&device) {
-        return Ok(());
     }
     ctx.set_git_divergences(repo, device, rows);
     let note =
@@ -576,7 +597,7 @@ pub(super) async fn apply(
     {
         tracing::warn!("could not store the agreed branches: {error}");
     }
-    Ok(())
+    Ok(settled)
 }
 
 async fn load_head(store: &Store, device: DeviceId, folder: FolderId, repo: &str) -> Option<Head> {
@@ -597,6 +618,8 @@ pub(crate) mod holds {
     use std::sync::{Arc, Mutex, OnceLock};
     use tokio::sync::Semaphore;
 
+    pub(crate) static DELAY: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     static GATES: OnceLock<Mutex<HashMap<String, Arc<Semaphore>>>> = OnceLock::new();
     static HELD: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
 

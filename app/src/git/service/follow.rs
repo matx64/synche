@@ -39,12 +39,13 @@ impl Backoff {
     }
 }
 
-struct Heard {
-    state: RepoState,
+pub(super) struct Heard {
+    pub(super) state: RepoState,
     revision: u64,
     fresh: bool,
-    done: bool,
-    running: bool,
+    pub(super) done: bool,
+    pub(super) running: bool,
+    acked: u64,
     poke: signal::Sender<()>,
 }
 
@@ -59,7 +60,7 @@ pub(super) struct Peer {
     pub name: String,
     pub link: Arc<dyn Link>,
     pub outbound: Arc<Semaphore>,
-    heard: HashMap<RepoKey, Heard>,
+    pub(super) heard: HashMap<RepoKey, Heard>,
 }
 
 impl Peer {
@@ -104,6 +105,7 @@ impl GitService {
                 fresh: true,
                 done: false,
                 running: false,
+                acked: 0,
                 poke: signal::channel(()).0,
             });
             if heard.state != state {
@@ -343,7 +345,36 @@ impl GitService {
             let url = socket::url(device, key.0, &key.1);
             fetch::fetch(&tree, &url, &remote, &self.helper).await?;
         }
-        refs::apply(&tree, &ctx, &self.store, *device, &remote, &state).await?;
+        let acked = self
+            .peers
+            .locked()
+            .get(device)
+            .and_then(|peer| peer.heard.get(key))
+            .map_or(0, |heard| heard.acked);
+        let offered: Vec<(u64, crate::net::messages::Head)> = self
+            .repos
+            .locked()
+            .get(key)
+            .map(|local| {
+                local
+                    .offered
+                    .iter()
+                    .filter(|(seq, _)| *seq > acked)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let settled =
+            refs::apply(&tree, &ctx, &self.store, *device, &remote, &state, &offered).await?;
+        if let Some(settled) = settled
+            && let Some(heard) = self
+                .peers
+                .locked()
+                .get_mut(device)
+                .and_then(|peer| peer.heard.get_mut(key))
+        {
+            heard.acked = heard.acked.max(settled);
+        }
         Ok(())
     }
 
