@@ -429,7 +429,7 @@ async fn quiet(x: &Device, y: &Device) -> bool {
         let Ok((mut now, _)) = super::state::read_state(&tree, key.0, &key.1).await else {
             return false;
         };
-        let Ok(Some((counter, device, _, _, _))) = me.store.git_stamp(key.0, &key.1).await else {
+        let Ok(Some((counter, device, _, _))) = me.store.git_stamp(key.0, &key.1).await else {
             return false;
         };
         let Ok(device) = <[u8; 32]>::try_from(device.as_slice()) else {
@@ -945,24 +945,16 @@ async fn transport(dir: &Path) {
     until_quiet(&a, &b).await;
     git(&a.root, &["checkout", "--quiet", "main"]);
     let fourth = commit(&a.root, "four");
-    let deadline = tokio::time::Instant::now() + WAIT;
-    loop {
+    eventually("the switch back is followed", || {
         assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out: the switch back is followed"
+            git(&a.root, &["symbolic-ref", "HEAD"]) == "refs/heads/main",
+            "a local switch was undone"
         );
-        if git(&a.root, &["symbolic-ref", "HEAD"]) != "refs/heads/main" {
-            git(&a.root, &["checkout", "--quiet", "main"]);
-        }
-        if oid(&a.root, "refs/heads/main").as_ref() == Some(&fourth)
+        oid(&a.root, "refs/heads/main").as_ref() == Some(&fourth)
             && oid(&repo, "refs/heads/main").as_ref() == Some(&fourth)
             && oid(&repo, "refs/heads/topic").as_ref() == Some(&third)
-            && clean(&repo)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    })
+    .await;
     until_quiet(&a, &b).await;
     git(&a.root, &["checkout", "--quiet", "-b", "sync"]);
     eventually("the sync branch arrives on the peer", || {
@@ -975,23 +967,23 @@ async fn transport(dir: &Path) {
             && oid(&a.root, "refs/heads/sync").as_ref() == Some(&fourth)
     })
     .await;
-    let deadline = tokio::time::Instant::now() + WAIT;
-    loop {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "timed out: the second genuine switch is followed too"
-        );
-        if git(&repo, &["symbolic-ref", "HEAD"]) != "refs/heads/main" {
-            git(&repo, &["switch", "--quiet", "main"]);
-        }
-        if git(&a.root, &["symbolic-ref", "HEAD"]) == "refs/heads/main"
-            && oid(&a.root, "refs/heads/main").as_ref() == Some(&fourth)
-        {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
     until_quiet(&a, &b).await;
+    assert_eq!(
+        git(&a.root, &["symbolic-ref", "HEAD"]),
+        "refs/heads/sync",
+        "the peer switches to a branch the device is not on"
+    );
+    git(&repo, &["branch", "--quiet", "away", &fourth]);
+    git(&repo, &["switch", "--quiet", "away"]);
+    eventually("the second genuine switch is followed too", || {
+        assert!(
+            git(&repo, &["symbolic-ref", "HEAD"]) == "refs/heads/away",
+            "a local switch was undone"
+        );
+        git(&a.root, &["symbolic-ref", "HEAD"]) == "refs/heads/away"
+            && oid(&a.root, "refs/heads/away").as_ref() == Some(&fourth)
+    })
+    .await;
     until_quiet(&a, &b).await;
 
     until_quiet(&a, &b).await;
@@ -1035,7 +1027,10 @@ async fn transport(dir: &Path) {
     git(&a.root, &["checkout", "--quiet", "main"]);
     git(&repo, &["switch", "--quiet", "main"]);
     until_quiet(&a, &b).await;
-    git(&a.root, &["branch", "--quiet", "-D", "race", "sync"]);
+    git(
+        &a.root,
+        &["branch", "--quiet", "-D", "race", "sync", "away"],
+    );
     git(&repo, &["branch", "--quiet", "-D", "sync"]);
     until_quiet(&a, &b).await;
 

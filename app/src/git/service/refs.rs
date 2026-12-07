@@ -1,11 +1,10 @@
+use super::GitService;
 use super::command::{GitError, WorkTree};
 use crate::folder::{BranchDivergence, FolderCtx, GitNote};
 use crate::model::DeviceId;
-use crate::model::FolderId;
 use crate::net::messages::{Head, ObjectFormat, RepoState};
-use crate::store::Store;
 use crate::util::paths::device_id_text;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 const HEADS: &str = "refs/heads/";
 const PASSES: usize = 3;
@@ -42,23 +41,20 @@ fn zero_oid(format: ObjectFormat) -> String {
     })
 }
 
-pub(super) fn head_fields(head: &Head) -> (&'static str, &str, &str) {
+pub(super) fn head_position(head: &Head) -> (&'static str, &str) {
     match head {
-        Head::Branch(name, oid) => ("branch", name, oid),
-        Head::Detached(oid) => ("detached", "", oid),
-        Head::Unborn(name) => ("unborn", name, ""),
+        Head::Branch(name, _) => ("branch", name),
+        Head::Detached(oid) => ("detached", oid),
+        Head::Unborn(name) => ("unborn", name),
     }
 }
 
-pub(super) fn head_from_fields(kind: &str, name: &str, oid: &str) -> Option<Head> {
-    match kind {
-        "branch" if !name.is_empty() && !oid.is_empty() => {
-            Some(Head::Branch(name.to_string(), oid.to_string()))
-        }
-        "detached" if !oid.is_empty() => Some(Head::Detached(oid.to_string())),
-        "unborn" if !name.is_empty() => Some(Head::Unborn(name.to_string())),
-        _ => None,
-    }
+pub(crate) async fn announced_branches(tree: &WorkTree) -> Result<BTreeSet<String>, GitError> {
+    let tracked = list_refs(tree, "refs/remotes/").await?;
+    Ok(tracked
+        .into_keys()
+        .filter_map(|key| key.split_once('/').map(|(_, branch)| branch.to_string()))
+        .collect())
 }
 
 fn head_branch(state: &RepoState) -> Option<&str> {
@@ -235,12 +231,12 @@ async fn move_branch(
     tip: &str,
     local: Option<&str>,
     deleted: &HashSet<String>,
-    seen: &HashSet<String>,
+    fresh: bool,
     zero: &str,
 ) -> Result<BranchOutcome, GitError> {
     let name = format!("{HEADS}{branch}");
     let Some(local_tip) = local else {
-        if deleted.contains(branch) || seen.contains(branch) {
+        if !fresh && deleted.contains(branch) {
             return Ok(BranchOutcome::DeletedLocally);
         }
         return cas_ref_update(tree, &name, &format!("update {name}\0{tip}\0{zero}"), None)
@@ -354,9 +350,8 @@ fn place(repo: &str) -> &str {
 pub(super) async fn apply(
     tree: &WorkTree,
     ctx: &FolderCtx,
-    store: &Store,
+    service: &GitService,
     device: DeviceId,
-    local_id: DeviceId,
     remote: &str,
     state: &RepoState,
 ) -> Result<(), GitError> {
@@ -364,9 +359,11 @@ pub(super) async fn apply(
         return Ok(());
     }
     let zero = zero_oid(state.object_format);
-    let folder: FolderId = ctx.spec.folder_id;
+    let folder = ctx.spec.folder_id;
     let repo = state.repo.as_str();
-    let deleted: HashSet<String> = store
+    let key = (folder, repo.to_string());
+    let stored: HashSet<String> = service
+        .store
         .git_deleted(folder, repo)
         .await
         .unwrap_or_default()
@@ -374,31 +371,27 @@ pub(super) async fn apply(
         .collect();
     let mut rows = Vec::new();
     let mut diverged_head = false;
-    let mut seen: HashSet<String> = store
-        .git_seen(folder, repo)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
     for _ in 0..PASSES {
-        let entered;
-        let ours = {
-            let loaded = store.git_stamp(folder, repo).await.ok().flatten().map_or(
-                (0, DeviceId::from_bytes([0; 32])),
-                |(counter, device, ..)| {
-                    (
-                        counter.max(0) as u64,
-                        DeviceId::from_bytes(device.as_slice().try_into().unwrap_or([0; 32])),
-                    )
-                },
-            );
-            entered = loaded;
-            loaded
+        let ours = match read_head(tree).await {
+            Ok(head) => service.observe_head(&key, &head).await.0,
+            Err(_) => (0, DeviceId::from_bytes([0; 32])),
         };
         let local = read_local(tree, remote).await?;
+        let mut recorded = stored.clone();
+        let disk: BTreeSet<String> = local.branches.keys().cloned().collect();
+        for branch in service.remembered_branches(&key).difference(&disk) {
+            if stored.contains(branch) {
+                continue;
+            }
+            if let Err(error) = service.store.record_git_deleted(folder, repo, branch).await {
+                tracing::warn!("could not record a deleted branch: {error}");
+            }
+            recorded.insert(branch.clone());
+        }
         #[cfg(test)]
         holds::at(place(repo)).await;
         rows.clear();
+        let fresh = matches!(local.head, Head::Unborn(_)) && local.branches.is_empty();
         let mut lost = false;
         let mut moved_head = false;
         let mut touched_checkout = false;
@@ -411,8 +404,8 @@ pub(super) async fn apply(
                 branch,
                 tip,
                 local.branches.get(branch).map(String::as_str),
-                &deleted,
-                &seen,
+                &recorded,
+                fresh,
                 &zero,
             )
             .await?;
@@ -421,15 +414,10 @@ pub(super) async fn apply(
                     touched_checkout |= checked_out;
                     at_tip |= peer_branch == Some(branch.as_str());
                 }
-                BranchOutcome::Current => {
+                BranchOutcome::Current | BranchOutcome::Behind => {
                     at_tip |= peer_branch == Some(branch.as_str());
                 }
-                BranchOutcome::DeletedLocally => {
-                    if let Err(error) = store.record_git_deleted(folder, repo, branch).await {
-                        tracing::warn!("could not record the deleted branch: {error}");
-                    }
-                }
-                BranchOutcome::Behind => {}
+                BranchOutcome::DeletedLocally => {}
                 BranchOutcome::Lost => lost = true,
                 BranchOutcome::Diverged(ahead, behind) => {
                     rows.push(BranchDivergence {
@@ -446,52 +434,46 @@ pub(super) async fn apply(
             Head::Detached(tip) => ref_oid(tree, &format!("{tip}^{{commit}}")).await?.is_some(),
             Head::Unborn(_) => true,
         };
-        let mut adopted: Option<(u64, DeviceId)> = None;
-        let skip = !head_ready || state.head_stamp <= ours || state.head_stamp.1 == local_id;
-        if skip {
-            diverged_head = diverged_head && !head_ready;
-        } else {
+        let mut adopted = false;
+        if head_ready && state.head_stamp > ours {
             match follow_head(tree, &state.head, &local.head, &head_now).await? {
                 HeadOutcome::Moved => {
                     moved_head = true;
-                    adopted = Some(state.head_stamp);
+                    adopted = true;
                     diverged_head = false;
                 }
                 HeadOutcome::Adopted => {
-                    adopted = Some(state.head_stamp);
+                    adopted = true;
                     diverged_head = false;
                 }
                 HeadOutcome::Kept => {}
                 HeadOutcome::Refused => diverged_head = true,
                 HeadOutcome::Lost => lost = true,
             }
+        } else {
+            diverged_head &= !head_ready;
         }
-        if let Some((counter, stamp_device)) = adopted {
-            let (kind, name, oid) = head_fields(&state.head);
-            if let Err(error) = store
+        if adopted {
+            let (kind, name) = head_position(&state.head);
+            if let Err(error) = service
+                .store
                 .set_git_stamp(
                     folder,
                     repo,
-                    counter as i64,
-                    stamp_device.as_bytes(),
-                    (kind.into(), name.into(), oid.into()),
+                    state.head_stamp.0 as i64,
+                    state.head_stamp.1.as_bytes(),
+                    kind,
+                    name,
                 )
                 .await
             {
                 tracing::warn!("could not store the adopted head stamp: {error}");
             }
         }
-        if moved_head || touched_checkout || adopted.is_some_and(|stamp| stamp != entered) {
+        if moved_head || touched_checkout || adopted {
             tree.write(&["reset", "--mixed", "--quiet", "HEAD"]).await?;
         }
         if !lost {
-            seen.extend(local.branches.keys().cloned());
-            if let Err(error) = store
-                .remember_git_seen(folder, repo, &seen.iter().cloned().collect::<Vec<_>>())
-                .await
-            {
-                tracing::warn!("could not remember the seen branches: {error}");
-            }
             break;
         }
     }

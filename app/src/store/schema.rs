@@ -166,18 +166,10 @@ CREATE TABLE IF NOT EXISTS git_stamps (
   device    BLOB NOT NULL,
   head_kind TEXT NOT NULL,
   head_name TEXT NOT NULL,
-  oid       TEXT NOT NULL,
   PRIMARY KEY (folder_id, repo)
 );
 
 CREATE TABLE IF NOT EXISTS git_deleted (
-  folder_id BLOB NOT NULL,
-  repo      TEXT NOT NULL,
-  branch    TEXT NOT NULL,
-  PRIMARY KEY (folder_id, repo, branch)
-);
-
-CREATE TABLE IF NOT EXISTS git_seen (
   folder_id BLOB NOT NULL,
   repo      TEXT NOT NULL,
   branch    TEXT NOT NULL,

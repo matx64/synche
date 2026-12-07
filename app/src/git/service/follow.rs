@@ -343,16 +343,7 @@ impl GitService {
             let url = socket::url(device, key.0, &key.1);
             fetch::fetch(&tree, &url, &remote, &self.helper).await?;
         }
-        refs::apply(
-            &tree,
-            &ctx,
-            &self.store,
-            *device,
-            self.device,
-            &remote,
-            &state,
-        )
-        .await?;
+        refs::apply(&tree, &ctx, self, *device, &remote, &state).await?;
         Ok(())
     }
 

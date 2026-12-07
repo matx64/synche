@@ -279,6 +279,14 @@ fn git_messages() {
             Some("head oid"),
         ),
         (
+            "head stamp counter above the store range",
+            RepoState {
+                head_stamp: (i64::MAX as u64 + 1, DeviceId::from_bytes([9; 32])),
+                ..state.clone()
+            },
+            Some("head stamp"),
+        ),
+        (
             "branch name above the cap",
             RepoState {
                 head: Head::Unborn("b".repeat(4097)),
