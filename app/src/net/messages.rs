@@ -222,6 +222,7 @@ pub struct RepoState {
     pub repo: String,
     pub object_format: ObjectFormat,
     pub head: Head,
+    pub head_stamp: (u64, crate::model::DeviceId),
     pub worktrees: Vec<WorktreeInfo>,
     pub refs: [u8; 32],
 }

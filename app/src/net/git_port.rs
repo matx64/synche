@@ -1,7 +1,7 @@
 use super::link::{BoxRecv, BoxSend, Link};
-use super::messages::{GitOpen, GitReply, Head, RepoState};
+use super::messages::{GitOpen, GitReply, RepoState};
 use super::session_types::CloseSignal;
-use crate::model::{DeviceId, FolderId};
+use crate::model::DeviceId;
 use async_trait::async_trait;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -23,6 +23,5 @@ pub trait GitPeer: Send + Sync {
     fn changes(&self) -> watch::Receiver<u64>;
     fn attach(&self, peer: &DeviceId, name: &str, link: Arc<dyn Link>) -> Attachment;
     fn received(&self, peer: &DeviceId, state: RepoState);
-    async fn offered(&self, peer: &DeviceId, folder: FolderId, repo: &str, head: &Head);
     async fn forget_peer(&self, peer: &DeviceId);
 }

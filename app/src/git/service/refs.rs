@@ -1,12 +1,11 @@
 use super::command::{GitError, WorkTree};
 use crate::folder::{BranchDivergence, FolderCtx, GitNote};
-use crate::model::{DeviceId, FolderId};
+use crate::model::DeviceId;
+use crate::model::FolderId;
 use crate::net::messages::{Head, ObjectFormat, RepoState};
 use crate::store::Store;
 use crate::util::paths::device_id_text;
-#[cfg(test)]
-use crate::util::sync::MutexExt;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashSet};
 
 const HEADS: &str = "refs/heads/";
 const PASSES: usize = 3;
@@ -22,27 +21,18 @@ enum BranchOutcome {
     Created,
     Moved,
     Current,
-    Adopted,
+    DeletedLocally,
     Behind,
-    Kept,
     Lost,
     Diverged(u32, u32),
 }
 
 enum HeadOutcome {
     Moved,
-    AgreedAtPeer,
-    AgreedAtLocal,
-    Left,
+    Adopted,
+    Kept,
+    Refused,
     Lost,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum HeadDecision {
-    Move,
-    AdoptLocal,
-    Agreed,
-    Diverged,
 }
 
 fn zero_oid(format: ObjectFormat) -> String {
@@ -93,7 +83,7 @@ fn head_targets(head: &Head, branch: &str) -> bool {
     matches!(head, Head::Branch(name, _) | Head::Unborn(name) if name == branch)
 }
 
-async fn read_head(tree: &WorkTree) -> Result<Head, GitError> {
+pub(crate) async fn read_head(tree: &WorkTree) -> Result<Head, GitError> {
     let symbolic = tree.read(&["symbolic-ref", "--quiet", "HEAD"]).await?;
     let target = match symbolic.code {
         Some(0) => Some(symbolic.line()),
@@ -244,14 +234,14 @@ async fn move_branch(
     branch: &str,
     tip: &str,
     local: Option<&str>,
-    base: Option<&str>,
+    deleted: &HashSet<String>,
+    seen: &HashSet<String>,
     zero: &str,
-    unborn: bool,
 ) -> Result<BranchOutcome, GitError> {
     let name = format!("{HEADS}{branch}");
     let Some(local_tip) = local else {
-        if base.is_some() && !unborn {
-            return Ok(BranchOutcome::Kept);
+        if deleted.contains(branch) || seen.contains(branch) {
+            return Ok(BranchOutcome::DeletedLocally);
         }
         return cas_ref_update(tree, &name, &format!("update {name}\0{tip}\0{zero}"), None)
             .await
@@ -266,30 +256,25 @@ async fn move_branch(
     if local_tip == tip {
         return Ok(BranchOutcome::Current);
     }
-    match base {
-        Some(base) if local_tip != base && base == tip => Ok(BranchOutcome::Adopted),
-        _ => {
-            if is_ancestor(tree, local_tip, tip).await? {
-                cas_ref_update(
-                    tree,
-                    &name,
-                    &format!("update {name}\0{tip}\0{local_tip}"),
-                    Some(local_tip),
-                )
-                .await
-                .map(|applied| {
-                    if applied {
-                        BranchOutcome::Moved
-                    } else {
-                        BranchOutcome::Lost
-                    }
-                })
-            } else if is_ancestor(tree, tip, local_tip).await? {
-                Ok(BranchOutcome::Behind)
+    if is_ancestor(tree, local_tip, tip).await? {
+        cas_ref_update(
+            tree,
+            &name,
+            &format!("update {name}\0{tip}\0{local_tip}"),
+            Some(local_tip),
+        )
+        .await
+        .map(|applied| {
+            if applied {
+                BranchOutcome::Moved
             } else {
-                diverged(tree, tip, local_tip).await
+                BranchOutcome::Lost
             }
-        }
+        })
+    } else if is_ancestor(tree, tip, local_tip).await? {
+        Ok(BranchOutcome::Behind)
+    } else {
+        diverged(tree, tip, local_tip).await
     }
 }
 
@@ -299,122 +284,66 @@ async fn diverged(tree: &WorkTree, tip: &str, local_tip: &str) -> Result<BranchO
     Ok(BranchOutcome::Diverged(ahead, behind))
 }
 
-pub(super) fn heads_agree(a: &Head, b: &Head) -> bool {
-    match (a, b) {
-        (Head::Branch(x, _), Head::Branch(y, _)) => x == y,
-        _ => a == b,
-    }
-}
-
-pub(super) fn decide_head(base: Option<&Head>, start: &Head, peer: &Head) -> HeadDecision {
-    match base {
-        None => {
-            if heads_agree(start, peer) {
-                HeadDecision::Agreed
-            } else if matches!(start, Head::Unborn(_))
-                || matches!(
-                    (start, peer),
-                    (Head::Branch(local, _), Head::Branch(remote, _)) if local == remote
-                )
-            {
-                HeadDecision::Move
-            } else {
-                HeadDecision::Diverged
-            }
-        }
-        Some(base) => {
-            if heads_agree(start, base) {
-                if heads_agree(peer, base) {
-                    HeadDecision::Agreed
-                } else {
-                    HeadDecision::Move
-                }
-            } else if heads_agree(peer, base) || heads_agree(peer, start) {
-                HeadDecision::AdoptLocal
-            } else if matches!(start, Head::Unborn(_))
-                || matches!(
-                    (base, start, peer),
-                    (
-                        Head::Branch(base_branch, _),
-                        Head::Branch(start_branch, start_tip),
-                        Head::Detached(peer_tip)
-                    ) if start_branch == base_branch && start_tip == peer_tip
-                )
-            {
-                HeadDecision::Move
-            } else {
-                HeadDecision::Diverged
-            }
-        }
-    }
-}
-
 async fn follow_head(
     tree: &WorkTree,
     peer_head: &Head,
     start: &Head,
     head_now: &Head,
-    base: Option<&Head>,
-) -> Result<(HeadOutcome, bool), GitError> {
-    let moved = |applied| {
-        if applied {
-            (HeadOutcome::Moved, false)
-        } else {
-            (HeadOutcome::Lost, false)
-        }
-    };
-    match decide_head(base, start, peer_head) {
-        HeadDecision::Agreed => return Ok((HeadOutcome::AgreedAtPeer, false)),
-        HeadDecision::AdoptLocal => return Ok((HeadOutcome::AgreedAtLocal, false)),
-        HeadDecision::Diverged => return Ok((HeadOutcome::Left, true)),
-        HeadDecision::Move => {}
-    }
+) -> Result<HeadOutcome, GitError> {
     match peer_head {
-        Head::Unborn(_) => Ok((HeadOutcome::Left, false)),
+        Head::Unborn(_) => Ok(HeadOutcome::Kept),
         Head::Branch(branch, tip) => match start {
             Head::Branch(name, _) => {
                 if matches!(head_now, Head::Branch(name, oid) if name == branch && oid == tip) {
-                    return Ok((HeadOutcome::AgreedAtPeer, false));
+                    return Ok(HeadOutcome::Adopted);
                 }
                 let target = format!("{HEADS}{name}");
                 cas_symref_swap(tree, &format!("{HEADS}{branch}"), "ref", &target, &target)
                     .await
-                    .map(moved)
+                    .map(applied)
             }
             Head::Unborn(name) => {
                 let target = format!("{HEADS}{name}");
                 cas_symref_swap(tree, &format!("{HEADS}{branch}"), "ref", &target, &target)
                     .await
-                    .map(moved)
+                    .map(applied)
             }
             Head::Detached(oid) => {
                 cas_symref_swap(tree, &format!("{HEADS}{branch}"), "oid", oid, "")
                     .await
-                    .map(moved)
+                    .map(applied)
             }
         },
         Head::Detached(tip) => match head_now {
             Head::Detached(old) => {
                 if old == tip {
-                    return Ok((HeadOutcome::AgreedAtPeer, false));
+                    return Ok(HeadOutcome::Adopted);
                 }
                 if is_ancestor(tree, tip, old).await? {
-                    return Ok((HeadOutcome::AgreedAtLocal, false));
+                    return Ok(HeadOutcome::Kept);
                 }
                 if !is_ancestor(tree, old, tip).await? {
-                    return Ok((HeadOutcome::Left, true));
+                    return Ok(HeadOutcome::Refused);
                 }
-                cas_detached_move(tree, tip, old).await.map(moved)
+                cas_detached_move(tree, tip, old).await.map(applied)
             }
             Head::Branch(_, old) => {
                 if old == tip || is_ancestor(tree, old, tip).await? {
-                    cas_detached_move(tree, tip, old).await.map(moved)
+                    cas_detached_move(tree, tip, old).await.map(applied)
                 } else {
-                    Ok((HeadOutcome::Left, true))
+                    Ok(HeadOutcome::Refused)
                 }
             }
-            Head::Unborn(_) => Ok((HeadOutcome::Left, false)),
+            Head::Unborn(_) => Ok(HeadOutcome::Kept),
         },
+    }
+}
+
+fn applied(applied: bool) -> HeadOutcome {
+    if applied {
+        HeadOutcome::Moved
+    } else {
+        HeadOutcome::Lost
     }
 }
 
@@ -427,29 +356,45 @@ pub(super) async fn apply(
     ctx: &FolderCtx,
     store: &Store,
     device: DeviceId,
+    local_id: DeviceId,
     remote: &str,
     state: &RepoState,
-    offered: &[(u64, Head)],
-) -> Result<Option<u64>, GitError> {
+) -> Result<(), GitError> {
     if !ctx.shared(&device) {
-        return Ok(None);
-    }
-    let mut settled = None;
-    #[cfg(test)]
-    if remote == "beta" && holds::DELAY.locked().as_deref() == Some(state.repo.as_str()) {
-        tokio::time::sleep(std::time::Duration::from_millis(900)).await;
+        return Ok(());
     }
     let zero = zero_oid(state.object_format);
     let folder: FolderId = ctx.spec.folder_id;
     let repo = state.repo.as_str();
-    let mut base_head = load_head(store, device, folder, repo).await;
-    let loaded_branches = store.agreed_branches(device, folder, repo).await;
-    let mut base_branches: HashMap<String, String> =
-        loaded_branches.unwrap_or_default().into_iter().collect();
+    let deleted: HashSet<String> = store
+        .git_deleted(folder, repo)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     let mut rows = Vec::new();
     let mut diverged_head = false;
-    let mut last = None;
+    let mut seen: HashSet<String> = store
+        .git_seen(folder, repo)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
     for _ in 0..PASSES {
+        let entered;
+        let ours = {
+            let loaded = store.git_stamp(folder, repo).await.ok().flatten().map_or(
+                (0, DeviceId::from_bytes([0; 32])),
+                |(counter, device, ..)| {
+                    (
+                        counter.max(0) as u64,
+                        DeviceId::from_bytes(device.as_slice().try_into().unwrap_or([0; 32])),
+                    )
+                },
+            );
+            entered = loaded;
+            loaded
+        };
         let local = read_local(tree, remote).await?;
         #[cfg(test)]
         holds::at(place(repo)).await;
@@ -461,28 +406,30 @@ pub(super) async fn apply(
         let peer_branch = head_branch(state);
         for (branch, tip) in &local.tips {
             let checked_out = head_targets(&local.head, branch);
-            let base = base_branches.get(branch).map(String::as_str);
             let outcome = move_branch(
                 tree,
                 branch,
                 tip,
                 local.branches.get(branch).map(String::as_str),
-                base,
+                &deleted,
+                &seen,
                 &zero,
-                matches!(&local.head, Head::Unborn(_)),
             )
             .await?;
             match outcome {
                 BranchOutcome::Created | BranchOutcome::Moved => {
-                    base_branches.insert(branch.clone(), tip.clone());
                     touched_checkout |= checked_out;
                     at_tip |= peer_branch == Some(branch.as_str());
                 }
                 BranchOutcome::Current => {
-                    base_branches.insert(branch.clone(), tip.clone());
                     at_tip |= peer_branch == Some(branch.as_str());
                 }
-                BranchOutcome::Adopted => {}
+                BranchOutcome::DeletedLocally => {
+                    if let Err(error) = store.record_git_deleted(folder, repo, branch).await {
+                        tracing::warn!("could not record the deleted branch: {error}");
+                    }
+                }
+                BranchOutcome::Behind => {}
                 BranchOutcome::Lost => lost = true,
                 BranchOutcome::Diverged(ahead, behind) => {
                     rows.push(BranchDivergence {
@@ -491,32 +438,6 @@ pub(super) async fn apply(
                         behind,
                     });
                 }
-                BranchOutcome::Behind | BranchOutcome::Kept => {}
-            }
-        }
-        for (branch, local_tip) in &local.branches {
-            if local.tips.contains_key(branch) {
-                continue;
-            }
-            let checked_out = matches!(&local.head, Head::Branch(name, _) if name == branch);
-            let base = base_branches.get(branch).map(String::as_str);
-            if checked_out || base != Some(local_tip.as_str()) {
-                continue;
-            }
-            let name = format!("{HEADS}{branch}");
-            match cas_ref_update(
-                tree,
-                &name,
-                &format!("delete {name}\0{local_tip}"),
-                Some(local_tip),
-            )
-            .await
-            {
-                Ok(true) => {
-                    base_branches.remove(branch);
-                }
-                Ok(false) => lost = true,
-                Err(error) => return Err(error),
             }
         }
         let head_now = read_head(tree).await?;
@@ -525,60 +446,52 @@ pub(super) async fn apply(
             Head::Detached(tip) => ref_oid(tree, &format!("{tip}^{{commit}}")).await?.is_some(),
             Head::Unborn(_) => true,
         };
-        let echo = (decide_head(base_head.as_ref(), &local.head, &state.head)
-            == HeadDecision::Move)
-            .then(|| {
-                offered
-                    .iter()
-                    .rev()
-                    .find(|(_, head)| heads_agree(head, &state.head))
-                    .map(|(seq, _)| *seq)
-            })
-            .flatten();
-        let (outcome, diverged) = if let Some(seq) = echo {
-            settled = Some(seq);
-            (HeadOutcome::AgreedAtLocal, false)
-        } else if head_ready {
-            follow_head(
-                tree,
-                &state.head,
-                &local.head,
-                &head_now,
-                base_head.as_ref(),
-            )
-            .await?
+        let mut adopted: Option<(u64, DeviceId)> = None;
+        let skip = !head_ready || state.head_stamp <= ours || state.head_stamp.1 == local_id;
+        if skip {
+            diverged_head = diverged_head && !head_ready;
         } else {
-            (HeadOutcome::Left, diverged_head)
-        };
-        if echo.is_none() {
-            if matches!(outcome, HeadOutcome::Moved | HeadOutcome::AgreedAtPeer) {
-                settled = offered.iter().map(|(seq, _)| *seq).max();
-            } else if matches!(outcome, HeadOutcome::AgreedAtLocal)
-                && heads_agree(&state.head, &local.head)
+            match follow_head(tree, &state.head, &local.head, &head_now).await? {
+                HeadOutcome::Moved => {
+                    moved_head = true;
+                    adopted = Some(state.head_stamp);
+                    diverged_head = false;
+                }
+                HeadOutcome::Adopted => {
+                    adopted = Some(state.head_stamp);
+                    diverged_head = false;
+                }
+                HeadOutcome::Kept => {}
+                HeadOutcome::Refused => diverged_head = true,
+                HeadOutcome::Lost => lost = true,
+            }
+        }
+        if let Some((counter, stamp_device)) = adopted {
+            let (kind, name, oid) = head_fields(&state.head);
+            if let Err(error) = store
+                .set_git_stamp(
+                    folder,
+                    repo,
+                    counter as i64,
+                    stamp_device.as_bytes(),
+                    (kind.into(), name.into(), oid.into()),
+                )
+                .await
             {
-                settled = offered
-                    .iter()
-                    .rev()
-                    .find(|(_, head)| heads_agree(head, &state.head))
-                    .map(|(seq, _)| *seq);
+                tracing::warn!("could not store the adopted head stamp: {error}");
             }
         }
-        match outcome {
-            HeadOutcome::Moved => {
-                moved_head = true;
-                base_head = Some(state.head.clone());
-            }
-            HeadOutcome::AgreedAtPeer => base_head = Some(state.head.clone()),
-            HeadOutcome::AgreedAtLocal => base_head = Some(state.head.clone()),
-            HeadOutcome::Left => {}
-            HeadOutcome::Lost => lost = true,
-        }
-        diverged_head = diverged;
-        if moved_head || touched_checkout {
+        if moved_head || touched_checkout || adopted.is_some_and(|stamp| stamp != entered) {
             tree.write(&["reset", "--mixed", "--quiet", "HEAD"]).await?;
         }
-        last = Some(local);
         if !lost {
+            seen.extend(local.branches.keys().cloned());
+            if let Err(error) = store
+                .remember_git_seen(folder, repo, &seen.iter().cloned().collect::<Vec<_>>())
+                .await
+            {
+                tracing::warn!("could not remember the seen branches: {error}");
+            }
             break;
         }
     }
@@ -586,36 +499,7 @@ pub(super) async fn apply(
     let note =
         diverged_head.then(|| format!("head diverged in {}: {}", place(repo), device.short()));
     set_head_note(ctx, repo, device, note.as_deref());
-    if let Some(head) = base_head.as_ref() {
-        let (kind, name, oid) = head_fields(head);
-        if let Err(error) = store
-            .set_agreed_head(device, folder, repo, kind, name, oid)
-            .await
-        {
-            tracing::warn!("could not store the agreed head: {error}");
-        }
-    }
-    let known: Vec<(String, String)> = match &last {
-        Some(local) => base_branches
-            .into_iter()
-            .filter(|(branch, _)| {
-                local.tips.contains_key(branch) || local.branches.contains_key(branch)
-            })
-            .collect(),
-        None => Vec::new(),
-    };
-    if let Err(error) = store
-        .set_agreed_branches(device, folder, repo, &known)
-        .await
-    {
-        tracing::warn!("could not store the agreed branches: {error}");
-    }
-    Ok(settled)
-}
-
-async fn load_head(store: &Store, device: DeviceId, folder: FolderId, repo: &str) -> Option<Head> {
-    let (kind, name, oid) = store.agreed_head(device, folder, repo).await.ok()??;
-    head_from_fields(&kind, &name, &oid)
+    Ok(())
 }
 
 fn set_head_note(ctx: &FolderCtx, repo: &str, device: DeviceId, note: Option<&str>) {
@@ -631,7 +515,6 @@ pub(crate) mod holds {
     use std::sync::{Arc, Mutex, OnceLock};
     use tokio::sync::Semaphore;
 
-    pub(crate) static DELAY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     static GATES: OnceLock<Mutex<HashMap<String, Arc<Semaphore>>>> = OnceLock::new();
     static HELD: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
 

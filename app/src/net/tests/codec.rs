@@ -227,6 +227,7 @@ fn git_messages() {
         repo: "nested/repo".to_string(),
         object_format: ObjectFormat::Sha256,
         head: Head::Branch("main".to_string(), "a1".repeat(32)),
+        head_stamp: (9, DeviceId::from_bytes([9; 32])),
         worktrees: Vec::new(),
         refs: [7; 32],
     };

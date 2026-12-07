@@ -20,7 +20,7 @@ use crate::identity::TrustStore;
 use crate::model::{DeviceId, FolderId};
 use crate::net::git_port::{Attachment, GitPeer, GitPipe, MAX_OUTBOUND_GIT};
 use crate::net::link::Link;
-use crate::net::messages::{GitOpen, GitReply, Head, RepoState};
+use crate::net::messages::{GitOpen, GitReply, RepoState};
 use crate::store::Store;
 use crate::util::paths::device_id_text;
 use crate::util::sync::MutexExt;
@@ -57,6 +57,7 @@ const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_FETCHES: usize = 4;
 
 pub struct GitDeps {
+    pub device: DeviceId,
     pub registry: Arc<FolderRegistry>,
     pub store: Arc<Store>,
     pub trust: Arc<TrustStore>,
@@ -88,6 +89,7 @@ type RepoKey = (FolderId, String);
 
 pub struct GitService {
     me: Weak<GitService>,
+    device: DeviceId,
     registry: Arc<FolderRegistry>,
     store: Arc<Store>,
     trust: Arc<TrustStore>,
@@ -116,12 +118,6 @@ impl GitService {
         }
     }
 
-    pub(super) async fn forget_peer_rows(&self, device: &DeviceId) {
-        if let Err(error) = self.store.forget_agreed_peer(*device).await {
-            tracing::warn!("could not forget the peer's agreed refs: {error}");
-        }
-    }
-
     pub(crate) fn work_tree(&self, root: PathBuf) -> WorkTree {
         WorkTree::with_retries(root, self.env.clone(), self.lock_retries.clone())
     }
@@ -133,6 +129,7 @@ impl GitService {
         let watcher = RepoWatcher::new(changed_tx)?;
         let service = Arc::new_cyclic(|me| Self {
             me: me.clone(),
+            device: deps.device,
             registry: deps.registry,
             store: deps.store,
             trust: deps.trust,
@@ -300,14 +297,9 @@ impl GitPeer for GitService {
     fn received(&self, device: &DeviceId, state: RepoState) {
         self.heard(device, state);
     }
-    async fn offered(&self, peer: &DeviceId, folder: FolderId, repo: &str, head: &Head) {
-        self.record_offer(peer, folder, repo, head).await;
-    }
     async fn forget_peer(&self, peer: &DeviceId) {
-        let me = self.me.upgrade();
-        if let Some(me) = me {
+        if let Some(me) = self.me.upgrade() {
             GitService::forget_peer(&me, peer);
-            GitService::forget_peer_rows(&me, peer).await;
         }
     }
 }

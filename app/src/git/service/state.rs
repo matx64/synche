@@ -1,14 +1,15 @@
 use super::command::{GitError, WorkTree};
-use crate::model::FolderId;
+use crate::model::{DeviceId, FolderId};
 use crate::net::messages::{Head, ObjectFormat, RepoState};
 
 const HEADS: &str = "refs/heads/";
+const ZERO_STAMP: (u64, DeviceId) = (0, DeviceId::from_bytes([0; 32]));
 
 pub(super) async fn read_state(
     repo: &WorkTree,
     folder_id: FolderId,
     path: &str,
-) -> Result<RepoState, GitError> {
+) -> Result<(RepoState, Vec<String>), GitError> {
     let format = repo
         .read(&["rev-parse", "--show-object-format"])
         .await?
@@ -34,14 +35,34 @@ pub(super) async fn read_state(
         (None, Some(oid)) => Head::Detached(oid),
         (None, None) => return Err(commit.failure()),
     };
-    Ok(RepoState {
-        folder_id,
-        repo: path.to_string(),
-        object_format,
-        head,
-        worktrees: Vec::new(),
-        refs: refs_digest(repo, HEADS).await?,
-    })
+    let branches = branch_names(repo).await?;
+    Ok((
+        RepoState {
+            folder_id,
+            repo: path.to_string(),
+            object_format,
+            head,
+            head_stamp: ZERO_STAMP,
+            worktrees: Vec::new(),
+            refs: refs_digest(repo, HEADS).await?,
+        },
+        branches,
+    ))
+}
+
+async fn branch_names(repo: &WorkTree) -> Result<Vec<String>, GitError> {
+    let listed = repo
+        .read(&["for-each-ref", "--format=%(refname)", HEADS])
+        .await?
+        .success()?;
+    Ok(listed
+        .stdout
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| std::str::from_utf8(line).ok())
+        .filter_map(|name| name.strip_prefix(HEADS))
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect())
 }
 
 pub(super) async fn refs_digest(repo: &WorkTree, prefix: &str) -> Result<[u8; 32], GitError> {

@@ -343,25 +343,16 @@ impl GitService {
             let url = socket::url(device, key.0, &key.1);
             fetch::fetch(&tree, &url, &remote, &self.helper).await?;
         }
-        let Ok(offer_rows) = self.store.git_offers(*device, key.0, &key.1).await else {
-            return Ok(());
-        };
-        let offered: Vec<(u64, crate::net::messages::Head)> = offer_rows
-            .into_iter()
-            .filter_map(|(seq, kind, name, oid)| {
-                refs::head_from_fields(&kind, &name, &oid).map(|head| (seq as u64, head))
-            })
-            .collect();
-        let settled =
-            refs::apply(&tree, &ctx, &self.store, *device, &remote, &state, &offered).await?;
-        if let Some(seq) = settled
-            && let Err(error) = self
-                .store
-                .forget_git_offers_through(*device, key.0, &key.1, seq as i64)
-                .await
-        {
-            tracing::warn!("could not forget the confirmed offers: {error}");
-        }
+        refs::apply(
+            &tree,
+            &ctx,
+            &self.store,
+            *device,
+            self.device,
+            &remote,
+            &state,
+        )
+        .await?;
         Ok(())
     }
 

@@ -159,26 +159,29 @@ CREATE TABLE IF NOT EXISTS repos (
   PRIMARY KEY (folder_id, path)
 );
 
-CREATE TABLE IF NOT EXISTS git_agreed (
+CREATE TABLE IF NOT EXISTS git_stamps (
+  folder_id BLOB NOT NULL,
+  repo      TEXT NOT NULL,
+  counter   INTEGER NOT NULL,
   device    BLOB NOT NULL,
+  head_kind TEXT NOT NULL,
+  head_name TEXT NOT NULL,
+  oid       TEXT NOT NULL,
+  PRIMARY KEY (folder_id, repo)
+);
+
+CREATE TABLE IF NOT EXISTS git_deleted (
   folder_id BLOB NOT NULL,
   repo      TEXT NOT NULL,
   branch    TEXT NOT NULL,
-  oid       TEXT NOT NULL,
-  head_kind TEXT NOT NULL,
-  head_name TEXT NOT NULL,
-  PRIMARY KEY (device, folder_id, repo, branch)
+  PRIMARY KEY (folder_id, repo, branch)
 );
 
-CREATE TABLE IF NOT EXISTS git_offers (
-  device    BLOB NOT NULL,
+CREATE TABLE IF NOT EXISTS git_seen (
   folder_id BLOB NOT NULL,
   repo      TEXT NOT NULL,
-  seq       INTEGER NOT NULL,
-  head_kind TEXT NOT NULL,
-  head_name TEXT NOT NULL,
-  oid       TEXT NOT NULL,
-  PRIMARY KEY (device, folder_id, repo, seq)
+  branch    TEXT NOT NULL,
+  PRIMARY KEY (folder_id, repo, branch)
 );
 
 CREATE TABLE IF NOT EXISTS git_remotes (

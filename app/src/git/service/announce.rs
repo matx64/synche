@@ -1,12 +1,13 @@
 use super::command::WorkTree;
-use super::refs::{head_fields, heads_agree};
+use super::refs::{head_fields, head_from_fields};
 use super::watch::RepoWatcher;
 use super::{GitService, RepoKey, state, until_stopped};
 use crate::folder::{FolderCtx, FolderStateKind, GitNote};
 use crate::git::RepoKind;
+use crate::model::DeviceId;
 use crate::net::messages::{Head, RepoState};
 use crate::util::sync::MutexExt;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,6 +21,7 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 pub(super) struct Local {
     pub tree: WorkTree,
     pub state: Option<RepoState>,
+    branches: BTreeSet<String>,
     dirty: bool,
     refreshing: bool,
 }
@@ -150,6 +152,7 @@ impl GitService {
                     Local {
                         tree,
                         state: None,
+                        branches: BTreeSet::new(),
                         dirty: false,
                         refreshing: false,
                     }
@@ -172,43 +175,6 @@ impl GitService {
         for (key, git_dir) in added {
             watcher.watch(&git_dir);
             self.refresh(key);
-        }
-    }
-
-    pub(super) async fn record_offer(
-        &self,
-        peer: &crate::model::DeviceId,
-        folder: crate::model::FolderId,
-        repo: &str,
-        head: &Head,
-    ) {
-        let Ok(rows) = self.store.git_offers(*peer, folder, repo).await else {
-            tracing::warn!("could not read the sent heads of a repository");
-            return;
-        };
-        let known: Vec<(i64, Head)> = rows
-            .into_iter()
-            .filter_map(|(seq, kind, name, oid)| {
-                super::refs::head_from_fields(&kind, &name, &oid).map(|head| (seq, head))
-            })
-            .collect();
-        if known.iter().any(|(_, seen)| seen == head) {
-            return;
-        }
-        for (seq, seen) in &known {
-            if heads_agree(seen, head)
-                && let Err(error) = self.store.forget_git_offer(*peer, folder, repo, *seq).await
-            {
-                tracing::warn!("could not forget a superseded offered head: {error}");
-            }
-        }
-        let (kind, name, oid) = head_fields(head);
-        if let Err(error) = self
-            .store
-            .record_git_offer(*peer, folder, repo, kind, name, oid)
-            .await
-        {
-            tracing::warn!("could not record a sent head: {error}");
         }
     }
 
@@ -241,9 +207,8 @@ impl GitService {
             }
             if recorded != Some(removed) {
                 self.store.save_git_repo(folder_id, &path, removed).await?;
-                if removed && let Err(error) = self.store.forget_agreed_repo(folder_id, &path).await
-                {
-                    tracing::warn!("could not forget the agreed refs of a repository: {error}");
+                if removed && let Err(error) = self.store.forget_git_repo(folder_id, &path).await {
+                    tracing::warn!("could not forget the stamps of a repository: {error}");
                 }
             }
             let visible = removed
@@ -278,6 +243,98 @@ impl GitService {
         self.spawn(async move { service.read_until_clean(key).await });
     }
 
+    fn heard_counter(&self, key: &RepoKey) -> u64 {
+        self.peers
+            .locked()
+            .values()
+            .filter_map(|peer| peer.heard.get(key))
+            .map(|heard| heard.state.head_stamp.0)
+            .max()
+            .unwrap_or(0)
+    }
+
+    async fn stamp_head(&self, key: &RepoKey, head: &Head) -> (u64, DeviceId) {
+        let stamped = self
+            .store
+            .git_stamp(key.0, &key.1)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|(counter, device, kind, name, oid)| {
+                Some((
+                    counter,
+                    DeviceId::from_bytes(device.as_slice().try_into().ok()?),
+                    head_from_fields(&kind, &name, &oid)?,
+                ))
+            });
+        if matches!(head, Head::Unborn(_)) {
+            return (0, DeviceId::from_bytes([0; 32]));
+        }
+        let moved = match &stamped {
+            Some((_, _, known)) => known != head,
+            None => true,
+        };
+        if moved {
+            let counter = stamped
+                .map_or(0, |(counter, _, _)| counter as u64)
+                .max(self.heard_counter(key))
+                + 1;
+            let (kind, name, oid) = head_fields(head);
+            if let Err(error) = self
+                .store
+                .set_git_stamp(
+                    key.0,
+                    &key.1,
+                    counter as i64,
+                    self.device.as_bytes(),
+                    (kind.into(), name.into(), oid.into()),
+                )
+                .await
+            {
+                tracing::warn!("could not store the head stamp: {error}");
+            }
+            return (counter, self.device);
+        }
+        stamped.map_or((0, self.device), |(counter, device, _)| {
+            (counter as u64, device)
+        })
+    }
+
+    async fn track_deleted_branches(
+        &self,
+        key: &RepoKey,
+        before: &BTreeSet<String>,
+        now: &[String],
+    ) {
+        let current: BTreeSet<String> = now.iter().cloned().collect();
+        if current.is_empty() {
+            if !before.is_empty()
+                && let Err(error) = self.store.forget_git_seen(key.0, &key.1).await
+            {
+                tracing::warn!("could not forget the seen branches: {error}");
+            }
+            return;
+        }
+        if let Err(error) = self.store.remember_git_seen(key.0, &key.1, now).await {
+            tracing::warn!("could not remember the seen branches: {error}");
+        }
+        for branch in before.difference(&current) {
+            if let Err(error) = self.store.record_git_deleted(key.0, &key.1, branch).await {
+                tracing::warn!("could not remember a deleted branch: {error}");
+            }
+        }
+        let Ok(recorded) = self.store.git_deleted(key.0, &key.1).await else {
+            return;
+        };
+        for branch in recorded {
+            if current.contains(&branch)
+                && let Err(error) = self.store.forget_git_deleted(key.0, &key.1, &branch).await
+            {
+                tracing::warn!("could not forget a recreated branch: {error}");
+            }
+        }
+    }
+
     async fn read_until_clean(&self, key: RepoKey) {
         loop {
             let tree = {
@@ -298,9 +355,25 @@ impl GitService {
                 state::read_state(&tree, key.0, &key.1).await
             };
             match read {
-                Ok(read) => {
+                Ok((mut read, branches)) => {
+                    let current = super::refs::read_head(&tree).await.ok();
+                    if current.as_ref() != Some(&read.head) {
+                        if let Some(local) = self.repos.locked().get_mut(&key) {
+                            local.dirty = true;
+                        }
+                        continue;
+                    }
+                    read.head_stamp = self.stamp_head(&key, &read.head).await;
+                    let before = self
+                        .repos
+                        .locked()
+                        .get(&key)
+                        .map(|local| local.branches.clone())
+                        .unwrap_or_default();
+                    self.track_deleted_branches(&key, &before, &branches).await;
                     let mut repos = self.repos.locked();
                     let changed = if let Some(local) = repos.get_mut(&key) {
+                        local.branches = branches.iter().cloned().collect();
                         local.state.as_ref() != Some(&read)
                     } else {
                         false

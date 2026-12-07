@@ -1,9 +1,9 @@
 mod folder_ops;
 mod folder_tx;
 mod folders;
-mod git_agreed;
 mod git_remotes;
 mod git_repos;
+mod git_stamp;
 mod peers;
 mod queries;
 mod records;
