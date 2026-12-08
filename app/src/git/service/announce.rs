@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
@@ -37,6 +37,32 @@ pub(super) struct Local {
     pub tree: WorkTree,
     pub state: Option<RepoState>,
     branches: BTreeSet<String>,
+    status: Option<StatusCache>,
+}
+
+#[derive(Clone)]
+struct PeerCount {
+    device: DeviceId,
+    tip: String,
+    ahead: u32,
+    behind: u32,
+}
+
+#[derive(Clone)]
+struct StatusCache {
+    head: Head,
+    refs: [u8; 32],
+    dirty: bool,
+    dirty_at: Instant,
+    peers: Vec<PeerCount>,
+}
+
+struct Reading(Arc<GitService>, RepoKey);
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.0.reads.locked().remove(&self.1);
+    }
 }
 
 fn place(repo: &str) -> &str {
@@ -166,6 +192,7 @@ impl GitService {
                         tree,
                         state: None,
                         branches: BTreeSet::new(),
+                        status: None,
                     }
                 });
             }
@@ -261,7 +288,17 @@ impl GitService {
         let Some(service) = self.me.upgrade() else {
             return;
         };
-        self.spawn(async move { service.read_repo(key, tree).await });
+        {
+            let mut reads = self.reads.locked();
+            if !reads.insert(key.clone()) {
+                return;
+            }
+        }
+        let claim = Reading(service.clone(), key.clone());
+        self.spawn(async move {
+            let _claim = claim;
+            service.read_repo(key, tree).await;
+        });
     }
 
     pub(super) fn heard_counter(&self, key: &RepoKey) -> u64 {
@@ -366,9 +403,8 @@ impl GitService {
         }
     }
 
-    async fn repo_status(&self, ctx: &FolderCtx, tree: &WorkTree, head: &Head) -> RepoStatus {
-        let dirty = tree
-            .read(&["status", "--porcelain=v1", "--untracked-files=normal", "-z"])
+    async fn read_dirty(&self, tree: &WorkTree) -> bool {
+        tree.read(&["status", "--porcelain=v1", "--untracked-files=normal", "-z"])
             .await
             .map(|finished| {
                 finished
@@ -378,9 +414,39 @@ impl GitService {
             .unwrap_or_else(|error| {
                 tracing::debug!("could not read the dirty state: {error}");
                 false
-            });
-        let mut peers = Vec::new();
-        if let Head::Branch(branch, tip) = head
+            })
+    }
+
+    async fn repo_status(
+        &self,
+        key: &RepoKey,
+        ctx: &FolderCtx,
+        tree: &WorkTree,
+        read: &RepoState,
+    ) -> RepoStatus {
+        let cache = self
+            .repos
+            .locked()
+            .get(key)
+            .and_then(|local| local.status.clone());
+        let moved = cache
+            .as_ref()
+            .is_none_or(|cache| cache.head != read.head || cache.refs != read.refs);
+        let expired = moved
+            || cache
+                .as_ref()
+                .is_none_or(|cache| cache.dirty_at.elapsed() >= self.status_interval);
+        let dirty_at = match cache.as_ref() {
+            Some(cache) if !expired => cache.dirty_at,
+            _ => Instant::now(),
+        };
+        let dirty = if expired {
+            self.read_dirty(tree).await
+        } else {
+            cache.as_ref().map(|cache| cache.dirty).unwrap_or_default()
+        };
+        let mut peers: Vec<PeerCount> = Vec::new();
+        if let Head::Branch(branch, tip) = &read.head
             && let Ok(remotes) = self.store.git_remote_devices().await
         {
             let shared: Vec<_> = remotes
@@ -395,15 +461,24 @@ impl GitService {
                     let Some(remote_tip) = tracked.get(&reference) else {
                         continue;
                     };
-                    let Some((ahead, behind)) = (if remote_tip == tip {
-                        Some((0, 0))
-                    } else {
-                        self.branch_counts(tree, branch, &reference).await
+                    let reused = (!moved).then(|| {
+                        cache.as_ref().and_then(|cache| {
+                            cache
+                                .peers
+                                .iter()
+                                .find(|peer| peer.device == device && peer.tip == *remote_tip)
+                        })
+                    });
+                    let Some((ahead, behind)) = (match reused.flatten() {
+                        Some(peer) => Some((peer.ahead, peer.behind)),
+                        None if remote_tip == tip => Some((0, 0)),
+                        None => self.branch_counts(tree, branch, &reference).await,
                     }) else {
                         continue;
                     };
-                    peers.push(RepoPeerStatus {
+                    peers.push(PeerCount {
                         device,
+                        tip: remote_tip.clone(),
                         ahead,
                         behind,
                     });
@@ -411,11 +486,28 @@ impl GitService {
             }
         }
         peers.sort_by_key(|peer| peer.device);
-        RepoStatus {
-            head: state::head_text(head),
+        let status = RepoStatus {
+            head: state::head_text(&read.head),
             dirty,
-            peers,
+            peers: peers
+                .iter()
+                .map(|peer| RepoPeerStatus {
+                    device: peer.device,
+                    ahead: peer.ahead,
+                    behind: peer.behind,
+                })
+                .collect(),
+        };
+        if let Some(local) = self.repos.locked().get_mut(key) {
+            local.status = Some(StatusCache {
+                head: read.head.clone(),
+                refs: read.refs,
+                dirty,
+                dirty_at,
+                peers,
+            });
         }
+        status
     }
 
     async fn branch_counts(
@@ -458,7 +550,7 @@ impl GitService {
             tracing::debug!("could not read the repository state of {:?}", key.1);
             return;
         };
-        let status = self.repo_status(&ctx, &tree, &read.head).await;
+        let status = self.repo_status(&key, &ctx, &tree, &read).await;
         ctx.set_git_status(&key.1, status);
         #[cfg(test)]
         super::refs::holds::at(&format!("announce:{}", key.1)).await;

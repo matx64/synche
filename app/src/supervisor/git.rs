@@ -39,6 +39,7 @@ impl GitTransport {
                 backoff: Backoff::DEFAULT,
                 grace: crate::git::service::FOLLOW_GRACE,
                 needs_poll: crate::git::service::NEEDS_POLL,
+                status_interval: crate::git::service::STATUS_INTERVAL,
                 lock_retries: crate::git::service::LOCK_RETRY_DELAYS.to_vec(),
             })
         });

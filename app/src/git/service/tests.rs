@@ -142,6 +142,7 @@ impl Device {
             },
             grace: Duration::from_millis(300),
             needs_poll: Duration::from_millis(25),
+            status_interval: Duration::from_secs(7),
             lock_retries: TEST_LOCK_RETRIES.to_vec(),
         })
         .expect("git service");
