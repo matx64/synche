@@ -3,9 +3,10 @@ use super::watch::RepoWatcher;
 use super::{GitService, RepoKey, state, until_stopped};
 use crate::folder::{FolderCtx, FolderStateKind, GitNote};
 use crate::git::RepoKind;
-use crate::net::messages::RepoState;
+use crate::model::DeviceId;
+use crate::net::messages::{Head, RepoState};
 use crate::util::sync::MutexExt;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,12 +15,12 @@ use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
 const RECHECK_INTERVAL: Duration = Duration::from_secs(60);
+const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 
 pub(super) struct Local {
     pub tree: WorkTree,
     pub state: Option<RepoState>,
-    dirty: bool,
-    refreshing: bool,
+    branches: BTreeSet<String>,
 }
 
 fn place(repo: &str) -> &str {
@@ -59,6 +60,9 @@ impl GitService {
         let mut folders = self.registry.changes();
         let mut recheck = tokio::time::interval(RECHECK_INTERVAL);
         recheck.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        recheck.reset();
+        let mut sweep = tokio::time::interval(SWEEP_INTERVAL);
+        sweep.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 () = until_stopped(&mut stop) => return,
@@ -69,6 +73,12 @@ impl GitService {
                     folders.borrow_and_update();
                     self.reconcile(&mut watcher).await;
                     self.retry_waiting();
+                }
+                _ = sweep.tick() => {
+                    let keys: Vec<RepoKey> = self.repos.locked().keys().cloned().collect();
+                    for key in keys {
+                        self.refresh(key);
+                    }
                 }
                 Some(paths) = changed.recv() => {
                     let touched: Vec<RepoKey> = self
@@ -114,10 +124,7 @@ impl GitService {
                     None => (String::new(), ctx.root.clone()),
                     Some(path) => (path.as_str().to_string(), ctx.abs(path)),
                 };
-                found.insert(
-                    (ctx.spec.folder_id, name),
-                    WorkTree(directory, self.env.clone()),
-                );
+                found.insert((ctx.spec.folder_id, name), self.work_tree(directory));
             }
         }
         for ctx in self.registry.all() {
@@ -142,8 +149,7 @@ impl GitService {
                     Local {
                         tree,
                         state: None,
-                        dirty: false,
-                        refreshing: false,
+                        branches: BTreeSet::new(),
                     }
                 });
             }
@@ -155,6 +161,7 @@ impl GitService {
             watcher.unwatch(git_dir);
             if let Some(ctx) = self.registry.get(key.0) {
                 ctx.set_git_note(GitNote::Fetch, &key.1, None);
+                ctx.clear_git_divergences(&key.1);
             }
         }
         if !gone.is_empty() {
@@ -195,6 +202,9 @@ impl GitService {
             }
             if recorded != Some(removed) {
                 self.store.save_git_repo(folder_id, &path, removed).await?;
+                if removed && let Err(error) = self.store.forget_git_repo(folder_id, &path).await {
+                    tracing::warn!("could not forget the stamps of a repository: {error}");
+                }
             }
             let visible = removed
                 && (std::fs::symlink_metadata(directory(ctx, &path)).is_ok()
@@ -210,60 +220,171 @@ impl GitService {
         Ok(())
     }
 
+    pub(super) fn remembered_branches(&self, key: &RepoKey) -> BTreeSet<String> {
+        self.repos
+            .locked()
+            .get(key)
+            .map(|local| local.branches.clone())
+            .unwrap_or_default()
+    }
+
     fn refresh(&self, key: RepoKey) {
-        {
-            let mut repos = self.repos.locked();
-            let Some(local) = repos.get_mut(&key) else {
-                return;
-            };
-            local.dirty = true;
-            if local.refreshing {
-                return;
-            }
-            local.refreshing = true;
+        let Some(tree) = self
+            .repos
+            .locked()
+            .get(&key)
+            .map(|local| local.tree.clone())
+        else {
+            return;
+        };
+        if self.stopped() {
+            return;
         }
         let Some(service) = self.me.upgrade() else {
             return;
         };
-        self.spawn(async move { service.read_until_clean(key).await });
+        self.spawn(async move { service.read_repo(key, tree).await });
     }
 
-    async fn read_until_clean(&self, key: RepoKey) {
-        loop {
-            let tree = {
-                let mut repos = self.repos.locked();
-                let Some(local) = repos.get_mut(&key) else {
-                    return;
-                };
-                if !local.dirty || self.stopped() {
-                    local.refreshing = false;
-                    return;
-                }
-                local.dirty = false;
-                local.tree.clone()
-            };
-            let read = {
-                let lock = self.repo_lock(&key);
-                let _guard = lock.lock().await;
-                state::read_state(&tree, key.0, &key.1).await
-            };
-            match read {
-                Ok(read) => {
-                    let mut repos = self.repos.locked();
-                    if let Some(local) = repos.get_mut(&key)
-                        && local.state.as_ref() != Some(&read)
-                    {
-                        local.state = Some(read);
-                        self.version.send_modify(|version| *version += 1);
-                    }
-                }
-                Err(error) => {
-                    tracing::debug!(
-                        "could not read the repository state of {:?}: {error}",
-                        key.1
-                    );
-                }
+    pub(super) fn heard_counter(&self, key: &RepoKey) -> u64 {
+        self.peers
+            .locked()
+            .values()
+            .filter_map(|peer| peer.heard.get(key))
+            .map(|heard| heard.state.head_stamp.0)
+            .max()
+            .unwrap_or(0)
+    }
+
+    pub(super) async fn observe_head(
+        &self,
+        key: &RepoKey,
+        head: &Head,
+        fresh: bool,
+    ) -> Option<((u64, DeviceId), bool)> {
+        let zero = DeviceId::from_bytes([0; 32]);
+        if fresh {
+            return Some(((0, zero), false));
+        }
+        let (kind, name) = super::refs::head_position(head);
+        let stamped = self.store.git_stamp(key.0, &key.1).await.ok().flatten();
+        let moved = stamped
+            .as_ref()
+            .is_none_or(|(_, _, known_kind, known_name)| {
+                (known_kind.as_str(), known_name.as_str()) != (kind, name)
+            });
+        if !moved {
+            return Some(
+                stamped.map_or(((0, self.device), false), |(counter, device, ..)| {
+                    (
+                        (
+                            counter.max(0) as u64,
+                            DeviceId::from_bytes(device.as_slice().try_into().unwrap_or([0; 32])),
+                        ),
+                        false,
+                    )
+                }),
+            );
+        }
+        let counter = stamped
+            .as_ref()
+            .map_or(0, |(counter, ..)| (*counter).max(0) as u64)
+            .max(self.heard_counter(key))
+            .saturating_add(1)
+            .min(i64::MAX as u64 - 1);
+        if let Err(error) = self
+            .store
+            .set_git_stamp(
+                key.0,
+                &key.1,
+                counter as i64,
+                self.device.as_bytes(),
+                kind,
+                name,
+            )
+            .await
+        {
+            tracing::warn!("could not store the head stamp: {error}");
+            return None;
+        }
+        Some(((counter, self.device), true))
+    }
+
+    async fn track_deleted_branches(
+        &self,
+        key: &RepoKey,
+        tree: &WorkTree,
+        before: &BTreeSet<String>,
+        now: &[String],
+    ) {
+        let current: BTreeSet<String> = now.iter().cloned().collect();
+        let remotes = match self.store.git_remote_names().await {
+            Ok(remotes) => remotes,
+            Err(error) => {
+                tracing::warn!("could not list the synche remotes: {error}");
+                return;
             }
+        };
+        let announced = match super::refs::announced_branches(tree, &remotes).await {
+            Ok(announced) => announced,
+            Err(error) => {
+                tracing::warn!("could not list the tracked branches: {error}");
+                return;
+            }
+        };
+        let Ok(recorded) = self.store.git_deleted(key.0, &key.1).await else {
+            return;
+        };
+        for branch in &recorded {
+            let gone = current.contains(branch) || !announced.contains(branch);
+            if gone && let Err(error) = self.store.forget_git_deleted(key.0, &key.1, branch).await {
+                tracing::warn!("could not forget a deleted branch: {error}");
+            }
+        }
+        for branch in before.difference(&current) {
+            if let Err(error) = self.store.record_git_deleted(key.0, &key.1, branch).await {
+                tracing::warn!("could not record a deleted branch: {error}");
+            }
+        }
+    }
+
+    async fn read_repo(&self, key: RepoKey, tree: WorkTree) {
+        if self.stopped() {
+            return;
+        }
+        let lock = self.repo_lock(&key);
+        let _guard = lock.lock().await;
+        let Ok((mut read, branches)) = state::read_state(&tree, key.0, &key.1).await else {
+            tracing::debug!("could not read the repository state of {:?}", key.1);
+            return;
+        };
+        #[cfg(test)]
+        super::refs::holds::at(&format!("announce:{}", key.1)).await;
+        let fresh = matches!(read.head, Head::Unborn(_)) && branches.is_empty();
+        let Some(stamp) = self.observe_head(&key, &read.head, fresh).await else {
+            return;
+        };
+        read.head_stamp = stamp.0;
+        debug_assert!(
+            fresh || read.head_stamp != (0, DeviceId::from_bytes([0; 32])),
+            "a non-fresh frame carries the zero stamp"
+        );
+        let before = self
+            .repos
+            .locked()
+            .get(&key)
+            .map(|local| local.branches.clone())
+            .unwrap_or_default();
+        self.track_deleted_branches(&key, &tree, &before, &branches)
+            .await;
+        let mut repos = self.repos.locked();
+        let Some(local) = repos.get_mut(&key) else {
+            return;
+        };
+        local.branches = branches.iter().cloned().collect();
+        if local.state.as_ref() != Some(&read) {
+            local.state = Some(read);
+            self.version.send_modify(|version| *version += 1);
         }
     }
 }

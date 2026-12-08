@@ -2,6 +2,15 @@ use serde::Serialize;
 use tokio::sync::broadcast;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RepoDivergence {
+    pub branch: String,
+    pub device: String,
+    pub name: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "event", content = "data")]
 pub enum SseEvent {
     DeviceConnected {
@@ -59,6 +68,11 @@ pub enum SseEvent {
         copy_path: String,
         origin_path: String,
     },
+    RepoStateChanged {
+        folder: String,
+        repo: String,
+        diverged: Vec<RepoDivergence>,
+    },
     SettingsChanged {
         keys: Vec<String>,
     },
@@ -78,6 +92,7 @@ impl SseEvent {
             SseEvent::ItemFailed { .. } => "ItemFailed",
             SseEvent::ConflictDetected { .. } => "ConflictDetected",
             SseEvent::ConflictResolved { .. } => "ConflictResolved",
+            SseEvent::RepoStateChanged { .. } => "RepoStateChanged",
             SseEvent::SettingsChanged { .. } => "SettingsChanged",
         }
     }

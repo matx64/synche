@@ -6,17 +6,12 @@ use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 const TERMINATE_GRACE: Duration = Duration::from_secs(5);
-const LOCK_RETRY_DELAYS: [Duration; 3] = [
-    Duration::from_millis(250),
-    Duration::from_millis(500),
-    Duration::from_secs(1),
-];
 const INDEX_LOCK: &str = "index.lock";
 const MAX_ERROR_CHARS: usize = 400;
 const INHERITED: [&str; 12] = [
@@ -94,9 +89,13 @@ pub(super) fn git(env: &GitEnv) -> Command {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct WorkTree(pub PathBuf, pub GitEnv);
+pub(crate) struct WorkTree(pub PathBuf, pub GitEnv, pub Arc<[Duration]>);
 
 impl WorkTree {
+    pub(crate) fn with_retries(root: PathBuf, env: GitEnv, retries: Arc<[Duration]>) -> Self {
+        Self(root, env, retries)
+    }
+
     pub(super) fn git_dir(&self) -> PathBuf {
         gitdir_target(&self.0).unwrap_or_else(|| self.0.join(".git"))
     }
@@ -121,12 +120,48 @@ impl WorkTree {
         &self,
         build: impl Fn() -> Command,
     ) -> Result<Finished, GitError> {
+        self.write_retrying(build, None).await
+    }
+
+    pub(super) async fn write(&self, args: &[&str]) -> Result<Finished, GitError> {
+        self.write_retrying(
+            || {
+                let mut command = self.command();
+                command.args(args);
+                command
+            },
+            None,
+        )
+        .await
+    }
+
+    pub(super) async fn write_input(
+        &self,
+        args: &[&str],
+        input: &str,
+    ) -> Result<Finished, GitError> {
+        self.write_retrying(
+            || {
+                let mut command = self.command();
+                command.args(args).stdin(Stdio::piped());
+                command
+            },
+            Some(input),
+        )
+        .await
+    }
+
+    async fn write_retrying(
+        &self,
+        build: impl Fn() -> Command,
+        input: Option<&str>,
+    ) -> Result<Finished, GitError> {
         let index_lock = self.git_dir().join(INDEX_LOCK);
-        let mut delays = LOCK_RETRY_DELAYS.iter();
+        let mut delays = self.2.iter();
         let mut ran = false;
         loop {
             if std::fs::symlink_metadata(&index_lock).is_err() {
-                let finished = collect(build()).await?;
+                let finished = collect(build(), input).await?;
                 ran = true;
                 if !finished.lost_a_lock() {
                     return finished.success();
@@ -151,8 +186,14 @@ pub(super) async fn run(command: Command) -> Result<Finished, GitError> {
     }
 }
 
-async fn collect(command: Command) -> Result<Finished, GitError> {
-    finish(&mut spawn(command)?).await
+async fn collect(command: Command, input: Option<&str>) -> Result<Finished, GitError> {
+    let mut child = spawn(command)?;
+    if let Some(input) = input
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        stdin.write_all(input.as_bytes()).await?;
+    }
+    finish(&mut child).await
 }
 
 fn spawn(mut command: Command) -> io::Result<Child> {

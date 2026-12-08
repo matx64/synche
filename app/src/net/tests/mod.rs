@@ -526,6 +526,8 @@ impl GitPeer for StubGit {
         self.received
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
+
+    async fn forget_peer(&self, _: &DeviceId) {}
 }
 
 pub(crate) struct RunningSession {

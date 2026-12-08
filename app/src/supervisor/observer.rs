@@ -1,13 +1,13 @@
 use super::SupDeps;
 use crate::discovery::Source;
 use crate::folder::serve::Offers;
-use crate::http::SseEvent;
+use crate::http::{RepoDivergence, SseEvent};
 use crate::identity::now_unix_ms;
 use crate::model::DeviceId;
 use crate::net::session_types::CloseSignal;
 use crate::util::paths::{device_id_text, short_id};
 use crate::util::sync::MutexExt;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,6 +40,7 @@ pub(super) async fn observe(
     let mut folder_state: HashMap<u128, (String, u64, Option<String>)> = HashMap::new();
     let mut folder_errors: HashMap<u128, Vec<String>> = HashMap::new();
     let mut conflicts: HashMap<u128, Vec<String>> = HashMap::new();
+    let mut repo_divergences: HashMap<u128, BTreeMap<String, Vec<RepoDivergence>>> = HashMap::new();
     let mut tick: u32 = 0;
     loop {
         tokio::select! {
@@ -171,6 +172,7 @@ pub(super) async fn observe(
                     .ok();
             }
             *previous = errors_now;
+            update_repo_events(&deps, id, ctx.clone(), &mut repo_divergences, &events).await;
             if tick.is_multiple_of(CONFLICT_TICKS) {
                 update_conflict_events(&deps, id, &mut conflicts, &events).await;
             }
@@ -229,6 +231,56 @@ async fn update_conflict_events(
             .ok();
     }
     *known = copies;
+}
+
+fn place(repo: &str) -> String {
+    if repo.is_empty() {
+        ".".to_string()
+    } else {
+        repo.to_string()
+    }
+}
+
+async fn update_repo_events(
+    deps: &SupDeps,
+    folder: u128,
+    ctx: Arc<crate::folder::FolderCtx>,
+    known: &mut HashMap<u128, BTreeMap<String, Vec<RepoDivergence>>>,
+    events: &tokio::sync::broadcast::Sender<SseEvent>,
+) {
+    let mut current: BTreeMap<String, Vec<RepoDivergence>> = BTreeMap::new();
+    for (repo, per_device) in ctx.git_divergences() {
+        let mut rows: Vec<RepoDivergence> = Vec::new();
+        for (device, divergences) in per_device {
+            for row in divergences {
+                rows.push(RepoDivergence {
+                    branch: row.branch,
+                    device: device_id_text(device),
+                    name: deps.trust.device_name(&device),
+                    ahead: row.ahead,
+                    behind: row.behind,
+                });
+            }
+        }
+        rows.sort_by(|a, b| (&a.branch, &a.device).cmp(&(&b.branch, &b.device)));
+        current.insert(repo, rows);
+    }
+    let previous = known.entry(folder).or_default();
+    let touched: std::collections::BTreeSet<&String> =
+        previous.keys().chain(current.keys()).collect();
+    for repo in touched {
+        if previous.get(repo) == current.get(repo) {
+            continue;
+        }
+        let _ = events
+            .send(SseEvent::RepoStateChanged {
+                folder: format!("{folder:x}"),
+                repo: place(repo),
+                diverged: current.get(repo).cloned().unwrap_or_default(),
+            })
+            .ok();
+    }
+    *previous = current;
 }
 
 pub fn folder_state_text(state: &crate::folder::FolderStateKind) -> String {

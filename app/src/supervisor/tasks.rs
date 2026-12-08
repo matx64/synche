@@ -65,6 +65,10 @@ pub(super) fn revoked_task(deps: SupDeps, shutdown: CloseSignal) {
                         let _ = deps.store.set_share(ctx.spec.folder_id, *key, false).await;
                         ctx.set_shared(*key, false);
                     }
+                    ctx.clear_device_git(*key);
+                }
+                if let Some(git) = &deps.git_peer {
+                    git.forget_peer(key).await;
                 }
             }
             for key in known.difference(&revoked) {

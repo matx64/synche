@@ -345,6 +345,37 @@ async fn folders(State(state): State<Arc<HttpState>>) -> Response {
         view["needs"] = json!(counts.needs);
         view["errors"] = json!(counts.errors);
         view["warning"] = json!(ctx.as_ref().and_then(|ctx| ctx.warning()));
+        let divergences = ctx
+            .as_ref()
+            .map(|ctx| ctx.git_divergences())
+            .unwrap_or_default();
+        let repos: Vec<serde_json::Value> = divergences
+            .into_iter()
+            .map(|(repo, per_device)| {
+                let diverged: Vec<serde_json::Value> = per_device
+                    .into_iter()
+                    .flat_map(|(device, rows)| {
+                        let name = state.trust.device_name(&device);
+                        rows.into_iter().map(move |entry| {
+                            json!({
+                                "branch": entry.branch,
+                                "device": device_id_text(device),
+                                "name": name.clone(),
+                                "ahead": entry.ahead,
+                                "behind": entry.behind,
+                            })
+                        })
+                    })
+                    .collect();
+                let path = if repo.is_empty() {
+                    ".".to_string()
+                } else {
+                    repo
+                };
+                json!({ "path": path, "diverged": diverged })
+            })
+            .collect();
+        view["repos"] = json!(repos);
         view["shares"] = json!(
             state
                 .store
@@ -468,6 +499,9 @@ async fn share_unshare(state: Arc<HttpState>, id: &str, body: DeviceBody, on: bo
         return error(StatusCode::INTERNAL_SERVER_ERROR, "store", &e.to_string());
     }
     ctx.set_shared(device, on);
+    if !on {
+        ctx.clear_device_git(device);
+    }
     StatusCode::NO_CONTENT.into_response()
 }
 

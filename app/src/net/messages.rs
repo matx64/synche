@@ -177,7 +177,9 @@ impl Head {
             Head::Detached(oid) => (None, Some(oid)),
             Head::Unborn(name) => (Some(name), None),
         };
-        if name.is_some_and(|name| name.len() > MAX_REF_NAME_BYTES) {
+        if let Some(name) = name
+            && (name.len() > MAX_REF_NAME_BYTES || !valid_ref_name(name))
+        {
             return Err("head name");
         }
         if oid.is_some_and(|oid| !format.is_oid(oid)) {
@@ -185,6 +187,27 @@ impl Head {
         }
         Ok(())
     }
+}
+
+fn valid_ref_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "@"
+        && !name.starts_with(['-', '.', '/'])
+        && !name.ends_with(".lock")
+        && !name.ends_with('.')
+        && !name.ends_with('/')
+        && !name.contains("..")
+        && !name.contains("//")
+        && !name.contains("@{")
+        && !name
+            .split('/')
+            .any(|component| component.starts_with('.') || component.ends_with(".lock"))
+        && !name.bytes().any(|byte| {
+            byte < 0x20
+                || byte == 0x7f
+                || byte == b' '
+                || matches!(byte, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -199,6 +222,7 @@ pub struct RepoState {
     pub repo: String,
     pub object_format: ObjectFormat,
     pub head: Head,
+    pub head_stamp: (u64, crate::model::DeviceId),
     pub worktrees: Vec<WorktreeInfo>,
     pub refs: [u8; 32],
 }
@@ -207,6 +231,9 @@ impl RepoState {
     pub fn validate(&self) -> Result<(), &'static str> {
         validate_repo_path(&self.repo)?;
         self.head.validate(self.object_format)?;
+        if self.head_stamp.0 >= i64::MAX as u64 {
+            return Err("head stamp");
+        }
         if self.worktrees.len() > MAX_WORKTREES {
             return Err("worktrees");
         }

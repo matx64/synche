@@ -227,6 +227,7 @@ fn git_messages() {
         repo: "nested/repo".to_string(),
         object_format: ObjectFormat::Sha256,
         head: Head::Branch("main".to_string(), "a1".repeat(32)),
+        head_stamp: (9, DeviceId::from_bytes([9; 32])),
         worktrees: Vec::new(),
         refs: [7; 32],
     };
@@ -278,9 +279,65 @@ fn git_messages() {
             Some("head oid"),
         ),
         (
+            "head stamp counter at the store boundary",
+            RepoState {
+                head_stamp: (i64::MAX as u64, DeviceId::from_bytes([9; 32])),
+                ..state.clone()
+            },
+            Some("head stamp"),
+        ),
+        (
+            "head stamp counter one below the store boundary",
+            RepoState {
+                head_stamp: (i64::MAX as u64 - 1, DeviceId::from_bytes([9; 32])),
+                ..state.clone()
+            },
+            None,
+        ),
+        (
             "branch name above the cap",
             RepoState {
                 head: Head::Unborn("b".repeat(4097)),
+                ..state.clone()
+            },
+            Some("head name"),
+        ),
+        (
+            "a branch name with a control character",
+            RepoState {
+                head: Head::Branch("bad\u{7}name".to_string(), "a1".repeat(32)),
+                ..state.clone()
+            },
+            Some("head name"),
+        ),
+        (
+            "a branch name with a double slash",
+            RepoState {
+                head: Head::Branch("bad//name".to_string(), "a1".repeat(32)),
+                ..state.clone()
+            },
+            Some("head name"),
+        ),
+        (
+            "a branch component starting with a dot",
+            RepoState {
+                head: Head::Branch("bad/.hidden".to_string(), "a1".repeat(32)),
+                ..state.clone()
+            },
+            Some("head name"),
+        ),
+        (
+            "a branch component ending in .lock",
+            RepoState {
+                head: Head::Branch("bad/name.lock".to_string(), "a1".repeat(32)),
+                ..state.clone()
+            },
+            Some("head name"),
+        ),
+        (
+            "a branch name with a trailing slash",
+            RepoState {
+                head: Head::Branch("bad/name/".to_string(), "a1".repeat(32)),
                 ..state.clone()
             },
             Some("head name"),

@@ -23,4 +23,5 @@ pub trait GitPeer: Send + Sync {
     fn changes(&self) -> watch::Receiver<u64>;
     fn attach(&self, peer: &DeviceId, name: &str, link: Arc<dyn Link>) -> Attachment;
     fn received(&self, peer: &DeviceId, state: RepoState);
+    async fn forget_peer(&self, peer: &DeviceId);
 }

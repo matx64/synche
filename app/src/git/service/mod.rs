@@ -4,6 +4,7 @@ mod fetch;
 mod follow;
 pub mod helper;
 mod pipe;
+mod refs;
 pub mod remotes;
 mod serve;
 mod socket;
@@ -25,7 +26,7 @@ use crate::util::paths::device_id_text;
 use crate::util::sync::MutexExt;
 use announce::Local;
 use async_trait::async_trait;
-use command::GitEnv;
+use command::{GitEnv, WorkTree};
 use fetch::HelperPaths;
 pub use follow::Backoff;
 use follow::{Failed, Peer};
@@ -42,12 +43,21 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use watch::RepoWatcher;
 
+pub const FOLLOW_GRACE: Duration = Duration::from_secs(2);
+pub const NEEDS_POLL: Duration = Duration::from_millis(200);
+pub const LOCK_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+];
+
 const SOCKET_RETRY: Duration = Duration::from_secs(1);
 const HELPER_DEADLINE: Duration = Duration::from_secs(10);
 const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(5);
 const MAX_FETCHES: usize = 4;
 
 pub struct GitDeps {
+    pub device: DeviceId,
     pub registry: Arc<FolderRegistry>,
     pub store: Arc<Store>,
     pub trust: Arc<TrustStore>,
@@ -57,6 +67,9 @@ pub struct GitDeps {
     pub helper: PathBuf,
     pub env: Vec<(OsString, OsString)>,
     pub backoff: Backoff,
+    pub grace: Duration,
+    pub needs_poll: Duration,
+    pub lock_retries: Vec<Duration>,
 }
 
 pub fn socket_path(data_dir: &Path) -> PathBuf {
@@ -76,6 +89,7 @@ type RepoKey = (FolderId, String);
 
 pub struct GitService {
     me: Weak<GitService>,
+    device: DeviceId,
     registry: Arc<FolderRegistry>,
     store: Arc<Store>,
     trust: Arc<TrustStore>,
@@ -83,6 +97,9 @@ pub struct GitService {
     helper: HelperPaths,
     env: GitEnv,
     backoff: Backoff,
+    grace: Duration,
+    needs_poll: Duration,
+    lock_retries: Arc<[Duration]>,
     fetches: Semaphore,
     version: signal::Sender<u64>,
     stop: signal::Sender<bool>,
@@ -95,6 +112,16 @@ pub struct GitService {
 }
 
 impl GitService {
+    pub(super) fn forget_peer(self: &Arc<Self>, device: &DeviceId) {
+        for ctx in self.registry.all() {
+            ctx.clear_device_git(*device);
+        }
+    }
+
+    pub(crate) fn work_tree(&self, root: PathBuf) -> WorkTree {
+        WorkTree::with_retries(root, self.env.clone(), self.lock_retries.clone())
+    }
+
     pub fn start(deps: GitDeps) -> io::Result<Arc<Self>> {
         install_helper(&deps.bin_dir, &deps.helper)?;
         let listener = socket::bind(&deps.socket)?;
@@ -102,6 +129,7 @@ impl GitService {
         let watcher = RepoWatcher::new(changed_tx)?;
         let service = Arc::new_cyclic(|me| Self {
             me: me.clone(),
+            device: deps.device,
             registry: deps.registry,
             store: deps.store,
             trust: deps.trust,
@@ -112,6 +140,9 @@ impl GitService {
             },
             env: deps.env.into(),
             backoff: deps.backoff,
+            grace: deps.grace,
+            needs_poll: deps.needs_poll,
+            lock_retries: deps.lock_retries.into(),
             fetches: Semaphore::new(MAX_FETCHES),
             version: signal::channel(0).0,
             stop: signal::channel(false).0,
@@ -216,6 +247,8 @@ impl Drop for Attached {
                 .is_some_and(|peer| peer.serial == self.serial)
             {
                 peers.remove(&self.device);
+                drop(peers);
+                service.forget_peer(&self.device);
             }
         }
     }
@@ -263,6 +296,11 @@ impl GitPeer for GitService {
 
     fn received(&self, device: &DeviceId, state: RepoState) {
         self.heard(device, state);
+    }
+    async fn forget_peer(&self, peer: &DeviceId) {
+        if let Some(me) = self.me.upgrade() {
+            GitService::forget_peer(&me, peer);
+        }
     }
 }
 

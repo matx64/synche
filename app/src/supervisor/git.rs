@@ -15,6 +15,7 @@ pub(super) struct GitTransport {
 impl GitTransport {
     pub(super) fn start(
         dirs: &SyncheDirs,
+        device: crate::model::DeviceId,
         capability: GitCapability,
         registry: &Arc<FolderRegistry>,
         store: &Arc<Store>,
@@ -26,6 +27,7 @@ impl GitTransport {
         }
         let started = std::path::absolute(dirs.data_dir()).and_then(|data_dir| {
             GitService::start(GitDeps {
+                device,
                 registry: registry.clone(),
                 store: store.clone(),
                 trust: trust.clone(),
@@ -35,6 +37,9 @@ impl GitTransport {
                 helper: current_binary()?,
                 env: Vec::new(),
                 backoff: Backoff::DEFAULT,
+                grace: crate::git::service::FOLLOW_GRACE,
+                needs_poll: crate::git::service::NEEDS_POLL,
+                lock_retries: crate::git::service::LOCK_RETRY_DELAYS.to_vec(),
             })
         });
         let service = match started {

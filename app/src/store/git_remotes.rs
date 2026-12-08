@@ -29,4 +29,13 @@ impl Store {
         tx.commit().await?;
         Ok(name)
     }
+
+    pub async fn git_remote_names(&self) -> Result<Vec<String>, StoreError> {
+        let rows = sqlx::query("SELECT remote_name FROM git_remotes ORDER BY remote_name")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| row.try_get("remote_name").map_err(Into::into))
+            .collect()
+    }
 }

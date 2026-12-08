@@ -853,7 +853,7 @@ async fn test_api_contract() {
             }
             _ => {
                 let on = file.contains("mdns = ");
-                doc.doc.config().lan_discovery == loaded && on == !loaded
+                doc.doc.config().lan_discovery == loaded && on != loaded
             }
         };
         assert!(changed, "toggle {body} reached the file: {file}");

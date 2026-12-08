@@ -161,6 +161,7 @@ async fn git_capability(remote: DeviceId) {
                         repo: String::new(),
                         object_format: ObjectFormat::Sha1,
                         head: Head::Unborn("main".to_string()),
+                        head_stamp: (0, DeviceId::from_bytes([0; 32])),
                         worktrees: Vec::new(),
                         refs: [0; 32],
                     };
