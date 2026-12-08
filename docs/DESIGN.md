@@ -24,8 +24,10 @@ below are tracked here.
 |---|---|
 | `synche-lockup-on-light.svg` | Mark + wordmark for light backgrounds |
 | `synche-lockup-on-dark.svg` | Mark + wordmark for dark backgrounds |
-| `synche-mark-adaptive.svg` | Mark alone; switches color with the OS theme (GUI header, docs) |
+| `synche-mark-adaptive.svg` | Mark alone; switches color with the OS theme (docs) |
 | stacked / wordmark / one-color marks | Kept in the external kit only |
+| `gui/static/brand/synche-mark-small-jade.svg` | GUI header mark, light |
+| `gui/static/brand/synche-mark-small-jade-bright.svg` | GUI header mark, dark |
 
 Rules:
 
@@ -35,7 +37,9 @@ Rules:
 - Minimum sizes: mark 16 px (small variant), lockup 96 px wide, wordmark cap
   height 10 px.
 - Below 32 px use the `synche-mark-small-*` files from the kit: heavier
-  stroke so the thin arms do not break up.
+  stroke so the thin arms do not break up. The GUI header (24 px) shows
+  the small jade mark on light and the small bright-jade mark on dark,
+  picked by CSS from both `prefers-color-scheme` and `data-theme`.
 - Jade mark with ink text on light; bright jade with paper text on dark.
 - Never recolor outside the palette, add gradients/outlines/shadows, stretch
   or rearrange lockups, or set the name in another typeface.
@@ -70,7 +74,10 @@ Contrast (WCAG 2.1): text pairs clear 4.5:1 in both themes (text on bg
 in light mode is for icons, dots and the mark only (3.39:1 on surface, 3:1
 minimum); use `--color-sync-text` for green words (5.35:1 on surface).
 `--color-conflict` is 7.1:1 / 9.14:1 on surface, `--color-danger` 5.85:1 /
-6.96:1.
+6.96:1. On `--color-bg` the same tokens measure: sync-text 5.13:1 /
+12.56:1, conflict 6.81:1 / 9.59:1, danger 5.61:1 / 7.30:1. Focus uses
+`--focus-ring`, defined per theme in `tokens.css`, and the single
+`:focus-visible` rule in `style.css` applies it to every control.
 
 ## Type
 
@@ -127,7 +134,8 @@ to follow the OS again.
 | Path | Contents |
 |---|---|
 | `docs/assets/brand/` | README lockups, adaptive mark, readme banners (PNG + SVG), og-image and GitHub social preview SVG sources |
-| `gui/static/brand/` | favicons, app icon SVG, PNG icons (touch/192/512/maskable), adaptive mark, `site.webmanifest` |
+| `docs/assets/screenshots/` | README GUI screenshots, light and dark |
+| `gui/static/brand/` | favicons, app icon SVG, PNG icons (touch/192/512/maskable), adaptive mark, small header marks (jade, jade-bright), `site.webmanifest` |
 | `gui/static/fonts/` | Geist and Geist Mono variable fonts, `fonts.css`, `OFL.txt` |
 | `gui/static/tokens.css` | design tokens for the GUI |
 
