@@ -400,6 +400,7 @@ async fn refresh_worktrees(
         return;
     }
     let root = std::fs::canonicalize(&ctx.root).unwrap_or_else(|_| ctx.root.clone());
+    let mut listed = BTreeSet::new();
     for raw in worktrees {
         if raw.bare || raw.prunable || raw.abs == root.join(&key.1) {
             continue;
@@ -413,6 +414,7 @@ async fn refresh_worktrees(
         else {
             continue;
         };
+        listed.insert(rel.clone());
         let branch = match &raw.head {
             Some(Head::Branch(branch, _)) => Some(branch),
             _ => None,
@@ -442,6 +444,7 @@ async fn refresh_worktrees(
             }
         }
     }
+    due.retain(|rel| listed.contains(rel));
     let mut all = service.stale_worktrees.locked();
     if due.is_empty() {
         all.remove(key);
