@@ -6,6 +6,7 @@ use crate::util::hash::{FileSignature, compute_hash_blocking};
 use crate::util::paths::RelativePath;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 const MAX_WALK_DEPTH: usize = 200;
 
@@ -191,11 +192,18 @@ pub(crate) struct WalkInput {
     pub(crate) live: HashMap<RelativePath, (FileInfo, Option<FileSignature>)>,
     pub(crate) scopes: Vec<Scope>,
     pub(crate) root_dev: u64,
+    pub(crate) local_worktrees: Arc<[RelativePath]>,
 }
 
 impl WalkInput {
     fn covers(&self, path: &RelativePath) -> bool {
         self.scopes.iter().any(|scope| scope.covers(path))
+    }
+
+    fn is_local_worktree(&self, path: &RelativePath) -> bool {
+        self.local_worktrees
+            .iter()
+            .any(|root| path == root || path.starts_with_dir(root))
     }
 }
 
@@ -229,6 +237,7 @@ fn walk_scope(input: &WalkInput, scope: &Scope, output: &mut WalkOutput) {
             .ignore_rules
             .decide(&input.root, path, is_dir, &mut ChainCache::new())
             .is_ignored()
+            || input.is_local_worktree(path)
         {
             note_boundary(input, path, output);
             return;
@@ -326,6 +335,7 @@ fn collect_unseen(input: &WalkInput, output: &mut WalkOutput) {
             .ignore_rules
             .decide(&input.root, path, file.kind == Kind::Dir, &mut cache)
             .is_ignored()
+            || input.is_local_worktree(path)
         {
             output.to_flag.push(path.clone());
             continue;
@@ -440,6 +450,7 @@ fn walk_dir(
         };
         let is_dir = stat.as_ref().is_some_and(StatInfo::is_dir);
         if super::is_permanently_excluded(&child_rel)
+            || input.is_local_worktree(&child_rel)
             || input
                 .ignore_rules
                 .decide_listed(&input.root, &child_rel, is_dir, &mut cache)
@@ -476,7 +487,9 @@ fn note_repo(input: &WalkInput, key: &DirKey, output: &mut WalkOutput) {
 }
 
 fn note_boundary(input: &WalkInput, path: &RelativePath, output: &mut WalkOutput) {
-    if let Some(kind) = crate::git::boundary_kind(&input.root.join(path.as_str())) {
+    if let Some(kind) =
+        crate::git::boundary_kind_under(&input.root, &input.root.join(path.as_str()))
+    {
         output.repos.push(Repo {
             path: Some(path.clone()),
             kind,

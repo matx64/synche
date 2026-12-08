@@ -257,7 +257,8 @@ impl FolderActor {
                         stored.file.kind == Kind::Dir,
                         &mut cache,
                     )
-                    .is_ignored();
+                    .is_ignored()
+                    || self.ctx.is_local_worktree(&stored.file.path);
                 if still {
                     continue;
                 }
@@ -271,6 +272,7 @@ impl FolderActor {
         }
         let root_path = self.ctx.root.clone();
         let ignore_rules = self.ignore_rules.clone();
+        let local_worktrees = self.ctx.local_worktrees();
         let walk = tokio::task::spawn_blocking(move || {
             run_walk(WalkInput {
                 root: root_path,
@@ -278,6 +280,7 @@ impl FolderActor {
                 live,
                 scopes,
                 root_dev,
+                local_worktrees,
             })
         })
         .await;
@@ -621,6 +624,7 @@ impl FolderActor {
             .filter(|tracked| {
                 tracked.row.state == super::needs::STATE_IGNORED
                     && scopes.iter().any(|scope| scope.covers(&tracked.row.path))
+                    && !self.ctx.is_local_worktree(&tracked.row.path)
                     && !self
                         .ignore_rules
                         .decide(

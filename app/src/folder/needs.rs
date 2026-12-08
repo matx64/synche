@@ -16,6 +16,7 @@ pub const STATE_BLOCKED: &str = "blocked";
 pub const STATE_HELD: &str = "held";
 pub const STATE_IGNORED: &str = "ignored";
 pub const STATE_FAILED: &str = "failed";
+pub const WORKTREE_HOLD_MS: i64 = 30_000;
 
 #[derive(Debug, Clone)]
 pub struct TrackedNeed {

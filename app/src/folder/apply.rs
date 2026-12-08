@@ -183,6 +183,7 @@ impl FolderActor {
         }
         self.apply_pending_needs(&mut bs);
         self.release_unblocked().await;
+        self.release_worktree_holds().await;
         self.retry_under_new_dirs().await;
         self.publish_max_seq();
         super::BatchOutcome { violations, resync }
@@ -374,6 +375,7 @@ impl FolderActor {
         }
         let local = self.read_row(&row.path, bs).await;
         let ignored = local.as_ref().is_some_and(|local| local.ignored)
+            || self.ctx.local_worktree_covering(&row.path)
             || self
                 .ignore_rules
                 .decide(
@@ -385,6 +387,12 @@ impl FolderActor {
                 .is_ignored();
         if ignored {
             self.record_ignored_need(row, bs);
+            return Ok(());
+        }
+        if !row.deleted
+            && self.ctx.pending_worktree_covering(&row.path)
+            && self.hold_for_worktree(&row, bs)
+        {
             return Ok(());
         }
         check_ancestors(&self.ctx.root, &row.path).map_err(ApplyError::Fail)?;
