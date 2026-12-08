@@ -1200,6 +1200,99 @@ async fn transport(dir: &Path) {
         git(&repo, &["symbolic-ref", "HEAD"]) == "refs/heads/main",
         "the head follows the peer back to main"
     );
+    let settled = commit_tree(&a.root, &sixth, "settled");
+    git(
+        &a.root,
+        &["update-ref", "refs/heads/main", &settled, &sixth],
+    );
+    git(&a.root, &["checkout", "--quiet", "--detach", "main~1"]);
+    eventually("a detach at an ancestor of the branch is followed", || {
+        oid(&repo, "HEAD").as_ref() == Some(&sixth) && detached(&repo)
+    })
+    .await;
+    let stray = git(
+        &a.root,
+        &["commit-tree", "main^{tree}", "-p", "main", "-m", "stray"],
+    );
+    git(&a.root, &["checkout", "--quiet", "--detach", &stray]);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out: the unreachable detach is processed"
+        );
+        let processed = b
+            .git
+            .peers
+            .locked()
+            .get(&a.id)
+            .and_then(|peer| peer.heard.get(&key))
+            .is_some_and(|heard| {
+                heard.done && !heard.running && heard.state.head == Head::Detached(stray.clone())
+            });
+        if processed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        oid(&repo, "HEAD").as_ref() == Some(&sixth) && detached(&repo),
+        "a detach at a commit no branch tip reaches is refused"
+    );
+    git(&a.root, &["checkout", "--quiet", "main"]);
+    eventually("the head follows the peer back to main again", || {
+        symbolic(&repo).as_deref() == Some("refs/heads/main")
+            && oid(&repo, "HEAD").as_ref() == Some(&settled)
+    })
+    .await;
+
+    until_quiet(&a, &b, "").await;
+    let edit_gate = refs::holds::open(".");
+    let aside = commit_file(&a.root, "aside.txt", "aside");
+    std::fs::write(a.root.join("HEAD"), "not a ref").expect("HEAD file");
+    std::fs::write(a.root.join("notes.txt"), "local edit").expect("edit");
+    eventually("the follow parks with the uncommitted edit", || {
+        refs::holds::is_held(".")
+            && repo.join("HEAD").is_file()
+            && std::fs::read_to_string(repo.join("notes.txt"))
+                .is_ok_and(|content| content == "local edit")
+    })
+    .await;
+    refs::holds::release(&edit_gate);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out: the follow applied the peer commit"
+        );
+        let done = b
+            .git
+            .peers
+            .locked()
+            .get(&a.id)
+            .and_then(|peer| peer.heard.get(&key))
+            .is_some_and(|heard| {
+                heard.done
+                    && !heard.running
+                    && heard.state.head == Head::Branch("main".to_string(), aside.clone())
+            });
+        if done {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        oid(&repo, "refs/heads/main").as_ref() == Some(&aside)
+            && std::fs::read_to_string(repo.join("notes.txt"))
+                .is_ok_and(|content| content == "local edit")
+            && git(
+                &repo,
+                &["status", "--porcelain", "--", "notes.txt", "aside.txt"]
+            ) == "M notes.txt",
+        "the follow kept the uncommitted edit and refreshed the index"
+    );
+    std::fs::remove_file(a.root.join("HEAD")).expect("remove HEAD file");
+
     let lock = repo.join(".git/index.lock");
     let held = refs::holds::open(".");
     let eighth = commit(&a.root, "eight");
@@ -1212,7 +1305,7 @@ async fn transport(dir: &Path) {
     .await;
     assert_eq!(
         oid(&repo, "refs/heads/main"),
-        Some(sixth.clone()),
+        Some(aside.clone()),
         "nothing moved"
     );
     assert!(lock.exists(), "the lock is never removed");
@@ -1582,6 +1675,16 @@ async fn transport(dir: &Path) {
             && std::fs::read_to_string(bwt.join("notes.txt")).is_ok_and(|content| content == "one")
     })
     .await;
+    let wt_commit = commit_file(&a.root.join("wt"), "notes.txt", "worktree edit");
+    eventually(
+        "a worktree commit moves the peer's worktree branch and index",
+        || {
+            oid(&bwt, "HEAD").as_ref() == Some(&wt_commit)
+                && oid(&repo, "refs/heads/linked").as_ref() == Some(&wt_commit)
+                && clean(&bwt)
+        },
+    )
+    .await;
 
     until_quiet(&a, &b, "").await;
     let repo_key = (SHARED, String::new());
@@ -1833,6 +1936,15 @@ async fn transport(dir: &Path) {
             && std::fs::read_to_string(b.root.join("pvt/notes.txt"))
                 .is_ok_and(|content| content == private_file),
         "the local-only files survive"
+    );
+    assert!(
+        !a.git
+            .peers
+            .locked()
+            .get(&b.id)
+            .and_then(|peer| peer.heard.get(&repo_key))
+            .is_some_and(|heard| heard.state.worktrees.iter().any(|row| row.path == "pvt")),
+        "the local-only worktree is not announced"
     );
     b.trust
         .modify_config(|doc| doc.set_local_worktree(SHARED, "pvt", false))

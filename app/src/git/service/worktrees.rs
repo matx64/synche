@@ -82,7 +82,12 @@ async fn add_worktree(
     args.push(&text);
     args.push(reference);
     match tree.write(&args).await {
-        Ok(_) => return Ok(()),
+        Ok(_) => {
+            if let Err(why) = target_allowed(ctx, repo, rel) {
+                return Err(GitError::Failed(why));
+            }
+            return Ok(());
+        }
         Err(error) => {
             let occupied = std::fs::symlink_metadata(at).is_ok()
                 || error.to_string().contains("already exists");
@@ -125,7 +130,7 @@ async fn add_worktree(
         return Err(GitError::Failed(why));
     }
     let placed = at.join(".git");
-    let moved = std::fs::rename(temp.join(".git"), &placed);
+    let moved = crate::folder::sys::rename_noreplace(&temp.join(".git"), &placed);
     if moved.is_err() {
         let _ = tree
             .write(&["worktree", "remove", "--force", &temp_text])
@@ -158,7 +163,7 @@ async fn add_worktree(
 async fn refresh_index(at: &Path, env: &GitEnv, retries: &Arc<[Duration]>) {
     let worktree = WorkTree::with_retries(at.to_path_buf(), env.clone(), retries.clone());
     if let Err(error) = worktree
-        .write(&["reset", "--mixed", "--quiet", "HEAD"])
+        .write(&["reset", "--mixed", "--quiet", "HEAD", "--"])
         .await
     {
         tracing::debug!("worktree index refresh failed: {error}");
