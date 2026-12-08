@@ -1281,16 +1281,19 @@ async fn transport(dir: &Path) {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(
-        oid(&repo, "refs/heads/main").as_ref() == Some(&aside)
-            && std::fs::read_to_string(repo.join("notes.txt"))
-                .is_ok_and(|content| content == "local edit")
-            && git(
-                &repo,
-                &["status", "--porcelain", "--", "notes.txt", "aside.txt"]
-            ) == "M notes.txt",
-        "the follow kept the uncommitted edit and refreshed the index"
-    );
+    eventually(
+        "the follow kept the uncommitted edit and refreshed the index",
+        || {
+            oid(&repo, "refs/heads/main").as_ref() == Some(&aside)
+                && std::fs::read_to_string(repo.join("notes.txt"))
+                    .is_ok_and(|content| content == "local edit")
+                && git(
+                    &repo,
+                    &["status", "--porcelain", "--", "notes.txt", "aside.txt"],
+                ) == "M notes.txt"
+        },
+    )
+    .await;
     std::fs::remove_file(a.root.join("HEAD")).expect("remove HEAD file");
 
     let lock = repo.join(".git/index.lock");
