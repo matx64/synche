@@ -145,11 +145,9 @@ SVGs (1200×630 and 1280×640) before uploading them.
 
 ## Current state
 
-The GUI loads `tokens.css` and the fonts, but `gui/static/style.css` still
-redefines `--font-sans`, `--font-mono`, `--space-*`, `--radius-sm/md/lg` and
-`--focus-ring` with older values, and wins because it loads later. Geist is
-therefore not rendered yet. The GUI redesign removes these overrides so
-`tokens.css` becomes the only source.
+The GUI loads `tokens.css` and the fonts; `gui/static/style.css` maps
+components to these tokens and redefines none of them, so `tokens.css`
+stays the only source.
 
 ## License
 

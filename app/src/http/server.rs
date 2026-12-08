@@ -26,7 +26,7 @@ const CSP_HEADER_VALUE: HeaderValue = HeaderValue::from_static("frame-ancestors 
 
 pub fn router(state: Arc<HttpState>) -> Router {
     api::routes(state.clone())
-        .merge(gui::router(state))
+        .merge(gui::router())
         .route("/static/{*path}", get(crate::http::assets::static_handler))
 }
 
