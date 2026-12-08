@@ -28,6 +28,7 @@ pub struct ChainCache {
     entries: HashMap<PathBuf, Option<Gitignore>>,
     repo_top: Option<PathBuf>,
     boundaries: BoundaryCache,
+    repo_dirs: HashMap<PathBuf, bool>,
 }
 
 impl ChainCache {
@@ -120,7 +121,11 @@ impl IgnoreRules {
     ) -> bool {
         let boundary = repo_top(root, cache);
         for dir in ancestor_dirs(abs, &boundary).into_iter().rev() {
-            if std::fs::symlink_metadata(dir.join(".git")).is_ok() {
+            let is_repo = *cache
+                .repo_dirs
+                .entry(dir.clone())
+                .or_insert_with(|| std::fs::symlink_metadata(dir.join(".git")).is_ok());
+            if is_repo {
                 let include = dir.join(INCLUDENAME);
                 let rules =
                     cached_rules(cache, &include, || parse_ignore_file(&include, &boundary));
