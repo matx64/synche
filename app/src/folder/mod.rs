@@ -226,6 +226,7 @@ pub enum GitNote {
     Fetch,
     Head,
     Worktree,
+    Checkout,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -412,6 +413,23 @@ impl FolderCtx {
 
     pub fn clear_git_worktrees(&self, repo: &str) {
         let changed = self.git_worktrees.locked().remove(repo).is_some();
+        if changed {
+            self.notify_changed();
+        }
+    }
+
+    pub fn clear_git_checkouts(&self, repo: &str) {
+        let prefix = format!("{repo}\u{1}");
+        let mut notes = self.git_notes.locked();
+        let drop = notes
+            .keys()
+            .filter(|(kind, key)| kind == &GitNote::Checkout && key.starts_with(&prefix))
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut changed = false;
+        for key in drop {
+            changed |= notes.remove(&key).is_some();
+        }
         if changed {
             self.notify_changed();
         }

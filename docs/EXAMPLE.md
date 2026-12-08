@@ -15,23 +15,14 @@ First, let's set up the shared directory on your laptop.
 
 1.  **Run Synche** on your laptop.
 2.  Open a web browser and navigate to the Synche Web GUI at **`http://localhost:42880`**.
-3.  In the GUI, click the **"Add Directory"** button.
+3.  In the GUI, click the **"Add"** button in the Directories panel.
 4.  Enter `my-project` as the directory name and save it.
 
 Synche will create (if doesn't exist) a folder named `my-project` inside your Synche home directory (e.g., `~/Synche/my-project`).
 
-> **Alternative Method: Editing `config.toml`**
+> **Note: Folders and `config.toml`**
 >
-> You can also add the directory by editing your `config.toml` file directly. This is useful for advanced configuration.
->
-> **Laptop `config.toml`:**
-> ```toml
-> home_path = "/home/user/Synche" # Example path
->
-> # Add this block to sync the "my-project" directory.
-> [[directory]]
-> name = "my-project"
-> ```
+> Folders are not declared in `config.toml`; create them in the GUI or through the API (`POST /api/folders` — see [API.md](API.md)). A leftover 0.0.x `[[directory]]` entry is dropped with a warning and the folder is not synced.
 
 ### Step 2: Configure the Second Device (Desktop)
 
@@ -39,7 +30,7 @@ Now, repeat the process on your desktop. It is crucial that the directory name i
 
 1.  **Run Synche** on your desktop.
 2.  Open the Web GUI at **`http://localhost:42880`**.
-3.  Click **"Add Directory"** and enter the same name: `my-project`.
+3.  Click **"Add"** and enter the same name: `my-project`.
 
 Your desktop will now also have a `my-project` folder ready to sync.
 
@@ -57,6 +48,36 @@ Any changes, edits, or deletions made to files within the `my-project` directory
 
 ---
 
+## Syncing a Git Repository
+
+If the synced folder contains a git repository, Synche syncs the repository itself — objects, branches, worktrees — alongside the working-tree files. The files still travel through the ordinary file engine (uncommitted edits included); nothing under `.git` is ever copied as a file. Both devices need **git 2.48 or newer**; Synche probes for it at startup and warns when it is missing.
+
+Continuing the example, clone a project into the shared folder on the laptop:
+
+```sh
+cd ~/Synche/my-project
+git clone https://github.com/example/project.git .
+```
+
+The desktop builds a repository of its own: Synche runs `git init` in the synced directory, fetches the objects and refs from the laptop over the Synche connection, and moves HEAD to the laptop's commit. After the files land, `git log` shows the project's history and `git status` is clean. From here on the two repositories stay in step on their own:
+
+- **A commit on the laptop** (`git commit`) reaches the desktop as a fast-forward of the same branch; `git log` there shows the new commit without touching the working tree (the files already arrived through the file engine).
+- **A branch switch on the laptop** (`git switch feature`) switches the desktop too. Synche moves refs only — never `git checkout` — so the working tree stays under the file engine's control; the index is refreshed afterwards.
+- **A linked worktree on the laptop** (`git worktree add -b render-branch render`) appears on the desktop at the same relative path, with the branch and its files. If the laptop later removes it, the desktop empties the directory through ordinary file deletes but keeps the worktree registered, flagged `not announced by peers` — Synche never removes a worktree on its own.
+- **A worktree can stay off the network on one device.** Mark it local-only in the GUI (the API call is `PUT /api/folders/{id}/worktrees/local` with body `{"path": "render", "local": true}`) or add to `config.toml` (read again at the next start), naming the worktree path and the folder's id (lowercase hex, as `GET /api/folders` returns it):
+
+  ```toml
+  [[folder.local_worktree]]
+  folder = "1a2b3c"
+  path = "render"
+  ```
+
+  A local-only worktree is not announced and its files never leave the device; unmarking publishes it again.
+- **If both devices commit to the same branch**, the branch diverges and Synche moves nothing on either side. The GUI lists the branch, the device and the ahead/behind counts (also in `GET /api/folders`, `repos[].diverged`, pushed as a `RepoStateChanged` event). Resolve as usual on one device — `git merge` or `git rebase` there — and the result fast-forwards the other.
+- **A `.env` file, or anything else `.gitignore` keeps out of git**, still syncs when a `.worktreeinclude` file at the repository root lists it (gitignore syntax). `.syncheignore` and config ignore patterns still win over it.
+
+---
+
 ## Configuration & CLI Flags
 
 Synche reads its settings from `config.toml` in the OS config dir, but ports and the
@@ -65,17 +86,19 @@ state location can also be overridden on the command line.
 ### CLI flags
 
 ```
-synche [OPTIONS]
+synche [OPTIONS] [COMMAND]
 
-  --config-dir <PATH>      Root directory for all Synche state (config, data, logs);
+  --config-dir <DIR>       Keep all state (config, data, logs) under DIR;
                            overrides the OS-default directories
-  --http-port <PORT>       Web GUI / HTTP API port (default 42880)
-  --presence-port <PORT>   mDNS presence/discovery port (default 42881)
-  --transport-port <PORT>  TCP peer-transport port (default 42882)
-  --http-bind <IP>         IP address the web GUI / HTTP API binds to
-                           (default 127.0.0.1)
+  --http-port <PORT>       Port for the web GUI and API (default 42880)
+  --sync-port <PORT>       UDP port for the sync transport (default 42882)
+  --http-bind <IP>         Address the web GUI binds to (default 127.0.0.1)
   -h, --help               Print usage
   -V, --version            Print the version and exit
+
+Subcommands:
+  open [--paste]           Open the web GUI in your browser and sign in
+  reset-identity           Replace this device's identity key (run while stopped)
 ```
 
 ### Configurable ports in `config.toml`
@@ -87,11 +110,7 @@ home_path = "/home/user/Synche"
 
 [ports]
 http = 42880
-presence = 42881
-transport = 42882
-
-[[directory]]
-name = "my-project"
+sync = 42882
 ```
 
 **Precedence:** CLI flag > `config.toml` > built-in default. Each port resolves
@@ -113,16 +132,18 @@ The default `127.0.0.1` keeps the GUI and API reachable from the local machine
 only. With an unspecified bind (`0.0.0.0`), the GUI is reachable via any of
 the machine's IP addresses — including VPN/Tailscale/DHCP addresses that
 appear after startup; hostnames (`machine.local`, MagicDNS) stay rejected.
-The API has no authentication — a non-loopback bind exposes it to the network
-and is logged as a warning.
+There are no user accounts: read-only endpoints answer without auth, and every
+mutating endpoint requires a session cookie that only `synche open` can mint
+from the API token (see [API.md](API.md)). A non-loopback bind is logged as
+a warning.
 
 ### Running two instances on one host
 
 Because `--config-dir` relocates *all* state (config, data, **and** the persistent
-`device_id`), you can run two fully independent instances on a single machine — useful
+device key), you can run two fully independent instances on a single machine — useful
 for testing. Give each a distinct config dir and a non-overlapping port set:
 
 ```sh
-synche --config-dir /tmp/synche-a --http-port 42880 --presence-port 42881 --transport-port 42882
-synche --config-dir /tmp/synche-b --http-port 52880 --presence-port 52881 --transport-port 52882
+synche --config-dir /tmp/synche-a --http-port 42880 --sync-port 42882
+synche --config-dir /tmp/synche-b --http-port 52880 --sync-port 52882
 ```
