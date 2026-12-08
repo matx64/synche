@@ -10,6 +10,7 @@ mod serve;
 mod socket;
 mod state;
 mod watch;
+mod worktrees;
 
 #[cfg(test)]
 mod tests;
@@ -113,8 +114,13 @@ pub struct GitService {
 
 impl GitService {
     pub(super) fn forget_peer(self: &Arc<Self>, device: &DeviceId) {
+        let mut folders = Vec::new();
         for ctx in self.registry.all() {
             ctx.clear_device_git(*device);
+            folders.push(ctx.spec.folder_id);
+        }
+        for folder in folders {
+            self.refresh_pending(folder);
         }
     }
 

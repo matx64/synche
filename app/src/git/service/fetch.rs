@@ -20,6 +20,8 @@ pub(super) enum SyncError {
     Skipped(&'static str),
     #[error("git remote {0} is already configured, so Synche does not fetch into it")]
     RemoteTaken(String),
+    #[error("a worktree of {0} could not be linked")]
+    Worktree(String),
     #[error(transparent)]
     Git(#[from] GitError),
     #[error(transparent)]

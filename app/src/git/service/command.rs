@@ -103,7 +103,7 @@ impl WorkTree {
     pub(super) fn command(&self) -> Command {
         let mut command = git(&self.1);
         let mut git_dir = OsString::from("--git-dir=");
-        git_dir.push(self.0.join(".git"));
+        git_dir.push(self.git_dir());
         let mut work_tree = OsString::from("--work-tree=");
         work_tree.push(&self.0);
         command.arg(git_dir).arg(work_tree).current_dir(&self.0);

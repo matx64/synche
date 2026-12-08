@@ -1,7 +1,7 @@
 use super::command::WorkTree;
 use super::watch::RepoWatcher;
 use super::{GitService, RepoKey, state, until_stopped};
-use crate::folder::{FolderCtx, FolderStateKind, GitNote};
+use crate::folder::{FolderCtx, FolderStateKind, GitNote, WorktreeState, WorktreeView};
 use crate::git::RepoKind;
 use crate::model::DeviceId;
 use crate::net::messages::{Head, RepoState};
@@ -16,6 +16,19 @@ use tokio::time::MissedTickBehavior;
 
 const RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
+
+fn ctx_pending_under(ctx: &FolderCtx, repo: &str) -> Vec<crate::util::paths::RelativePath> {
+    let prefix = (!repo.is_empty())
+        .then(|| crate::util::paths::RelativePath::try_new(repo).ok())
+        .flatten();
+    ctx.pending_worktrees()
+        .into_iter()
+        .filter(|path| match &prefix {
+            Some(prefix) => path.starts_with_dir(prefix),
+            None => true,
+        })
+        .collect()
+}
 
 pub(super) struct Local {
     pub tree: WorkTree,
@@ -162,6 +175,7 @@ impl GitService {
             if let Some(ctx) = self.registry.get(key.0) {
                 ctx.set_git_note(GitNote::Fetch, &key.1, None);
                 ctx.clear_git_divergences(&key.1);
+                ctx.clear_git_worktrees(&key.1);
             }
         }
         if !gone.is_empty() {
@@ -352,9 +366,13 @@ impl GitService {
         if self.stopped() {
             return;
         }
+        let Some(ctx) = self.registry.get(key.0) else {
+            return;
+        };
         let lock = self.repo_lock(&key);
         let _guard = lock.lock().await;
-        let Ok((mut read, branches)) = state::read_state(&tree, key.0, &key.1).await else {
+        let Ok((mut read, branches, mut views)) = state::read_state(&tree, &ctx, &key.1).await
+        else {
             tracing::debug!("could not read the repository state of {:?}", key.1);
             return;
         };
@@ -369,6 +387,25 @@ impl GitService {
             fresh || read.head_stamp != (0, DeviceId::from_bytes([0; 32])),
             "a non-fresh frame carries the zero stamp"
         );
+        for pending in ctx_pending_under(&ctx, &key.1) {
+            if views.iter().any(|view| view.path == pending.as_str()) {
+                continue;
+            }
+            views.push(WorktreeView {
+                path: pending.as_str().to_string(),
+                head: None,
+                state: WorktreeState::Pending,
+                note: None,
+            });
+        }
+        for view in &mut views {
+            let note_key = state::note_key(&key.1, &view.path);
+            view.note = ctx
+                .git_note(GitNote::Worktree, &note_key)
+                .or_else(|| ctx.git_note(GitNote::WorktreeKeep, &note_key));
+        }
+        views.sort_by(|a, b| a.path.cmp(&b.path));
+        ctx.set_git_worktrees(&key.1, views);
         let before = self
             .repos
             .locked()
