@@ -491,13 +491,14 @@ impl FolderActor {
         if self.state.paused() {
             return;
         }
-        let now = tokio::time::Instant::now();
+        let wall_now = self.wall_now_ms();
         let due: Vec<FileInfo> = self
             .needs
             .values()
             .filter(|tracked| tracked.row.state == STATE_HELD)
             .filter(|tracked| {
-                tracked.is_due(now) || !self.ctx.pending_worktree_covering(&tracked.row.path)
+                tracked.row.next_retry_at <= wall_now
+                    || !self.ctx.pending_worktree_covering(&tracked.row.path)
             })
             .map(|tracked| tracked.row.target.clone())
             .collect();

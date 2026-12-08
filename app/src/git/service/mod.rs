@@ -108,6 +108,12 @@ pub struct GitService {
     locks: Mutex<HashMap<RepoKey, Arc<TokioMutex<()>>>>,
     peers: Mutex<HashMap<DeviceId, Peer>>,
     grudges: Mutex<HashMap<(DeviceId, RepoKey), Failed>>,
+    refused: Mutex<
+        std::collections::BTreeMap<
+            RepoKey,
+            std::collections::BTreeSet<crate::util::paths::RelativePath>,
+        >,
+    >,
     sessions: Mutex<u64>,
     tasks: Mutex<Option<JoinSet<()>>>,
 }
@@ -156,6 +162,7 @@ impl GitService {
             locks: Mutex::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
             grudges: Mutex::new(HashMap::new()),
+            refused: Mutex::new(std::collections::BTreeMap::new()),
             sessions: Mutex::new(0),
             tasks: Mutex::new(Some(JoinSet::new())),
         });

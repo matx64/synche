@@ -38,7 +38,7 @@ impl TrackedNeed {
     }
 
     pub fn armed(mut self, wall_now_ms: i64) -> TrackedNeed {
-        if self.row.next_retry_at > wall_now_ms {
+        if self.row.attempts > 0 && self.row.next_retry_at > wall_now_ms {
             let wait = (self.row.next_retry_at - wall_now_ms) as u64;
             self.due = Some(Instant::now() + std::time::Duration::from_millis(wait));
         }

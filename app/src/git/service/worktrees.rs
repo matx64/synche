@@ -58,12 +58,18 @@ fn target_allowed(ctx: &FolderCtx, repo: &str, rel: &RelativePath) -> Result<(),
     if !inside_repo(repo, rel) {
         return Err("the path is outside the announcing repository".to_string());
     }
-    check_ancestors(&ctx.root, rel)
+    check_ancestors(&ctx.root, rel)?;
+    if std::fs::symlink_metadata(ctx.abs(rel)).is_ok_and(|meta| !meta.is_dir()) {
+        return Err(format!("{} is a symlink or not a directory", rel.as_str()));
+    }
+    Ok(())
 }
 
 async fn add_worktree(
     tree: &WorkTree,
     ctx: &FolderCtx,
+    repo: &str,
+    rel: &RelativePath,
     target: &(String, bool),
     at: &Path,
 ) -> Result<(), GitError> {
@@ -91,6 +97,9 @@ async fn add_worktree(
             text
         )));
     }
+    if let Err(why) = target_allowed(ctx, repo, rel) {
+        return Err(GitError::Failed(why));
+    }
     let suffix = random_suffix().map_err(|error| GitError::Failed(error.to_string()))?;
     let temp = ctx.tmp_dir().join(format!("{TMP_PREFIX}{suffix}"));
     let _ = std::fs::create_dir_all(ctx.tmp_dir());
@@ -108,6 +117,13 @@ async fn add_worktree(
         let _ = tree.write(&["worktree", "prune"]).await;
         return Err(error);
     }
+    if let Err(why) = target_allowed(ctx, repo, rel) {
+        let _ = tree
+            .write(&["worktree", "remove", "--force", &temp_text])
+            .await;
+        let _ = tree.write(&["worktree", "prune"]).await;
+        return Err(GitError::Failed(why));
+    }
     let placed = at.join(".git");
     let moved = std::fs::rename(temp.join(".git"), &placed);
     if moved.is_err() {
@@ -120,11 +136,16 @@ async fn add_worktree(
         )));
     }
     let _ = std::fs::remove_dir(&temp);
+    if let Err(why) = target_allowed(ctx, repo, rel) {
+        let _ = std::fs::remove_file(&placed);
+        let _ = tree.write(&["worktree", "prune"]).await;
+        return Err(GitError::Failed(why));
+    }
     if let Err(error) = tree
         .write(&["worktree", "repair", "--relative-paths", &text])
         .await
     {
-        let _ = tree.write(&["worktree", "remove", "--force", &text]).await;
+        let _ = std::fs::remove_file(&placed);
         let _ = tree.write(&["worktree", "prune"]).await;
         return Err(error);
     }
@@ -203,17 +224,19 @@ impl GitService {
             };
             if let Err(why) = target_allowed(ctx, &key.1, &rel) {
                 refused(ctx, &key.1, &rel, &why);
+                self.track_refused(key, &rel);
                 continue;
             }
+            self.forget_refused(ctx, key, &rel);
             let abs = ctx.abs(&rel);
             if repo_kind(&abs).is_some() {
                 self.clear_note(ctx, &key.1, rel.as_str());
                 continue;
             }
-            match add_worktree(tree, ctx, &(reference, detach), &abs).await {
+            match add_worktree(tree, ctx, &key.1, &rel, &(reference, detach), &abs).await {
                 Ok(()) => {
                     refresh_index(&abs, env, retries).await;
-                    self.clear_note(ctx, &key.1, rel.as_str());
+                    self.forget_refused(ctx, key, &rel);
                 }
                 Err(error) => {
                     failed = true;
@@ -221,6 +244,8 @@ impl GitService {
                 }
             }
         }
+        let announced = self.announced_worktrees(key);
+        self.sweep_refused(ctx, key, &announced);
         self.refresh_pending(ctx.spec.folder_id);
         if failed {
             return Err(SyncError::Worktree(key.1.clone()));
@@ -230,5 +255,48 @@ impl GitService {
 
     fn clear_note(&self, ctx: &FolderCtx, repo: &str, path: &str) {
         ctx.set_git_note(GitNote::Worktree, &note_key(repo, path), None);
+    }
+
+    fn track_refused(&self, key: &RepoKey, rel: &RelativePath) {
+        self.refused
+            .locked()
+            .entry(key.clone())
+            .or_default()
+            .insert(rel.clone());
+    }
+
+    fn forget_refused(&self, ctx: &FolderCtx, key: &RepoKey, rel: &RelativePath) {
+        let dropped = {
+            let mut map = self.refused.locked();
+            let mut empty = false;
+            if let Some(paths) = map.get_mut(key) {
+                paths.remove(rel);
+                empty = paths.is_empty();
+            }
+            if empty {
+                map.remove(key);
+            }
+            true
+        };
+        if dropped {
+            self.clear_note(ctx, &key.1, rel.as_str());
+        }
+    }
+
+    fn sweep_refused(&self, ctx: &FolderCtx, key: &RepoKey, announced: &[String]) {
+        let mut map = self.refused.locked();
+        let Some(paths) = map.get_mut(key) else {
+            return;
+        };
+        paths.retain(|rel| {
+            let still = announced.iter().any(|path| path == rel.as_str());
+            if !still {
+                ctx.set_git_note(GitNote::Worktree, &note_key(&key.1, rel.as_str()), None);
+            }
+            still
+        });
+        if paths.is_empty() {
+            map.remove(key);
+        }
     }
 }

@@ -44,6 +44,24 @@ const PRIVATE: FolderId = 0xB2;
 const ORPHANS: FolderId = 0xC3;
 const WAIT: Duration = Duration::from_secs(30);
 
+struct TestClock(std::sync::atomic::AtomicI64);
+
+impl TestClock {
+    fn start() -> Arc<Self> {
+        Arc::new(TestClock(std::sync::atomic::AtomicI64::new(0)))
+    }
+
+    fn advance(&self, ms: i64) {
+        self.0.fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl crate::folder::WallClock for TestClock {
+    fn now_ms(&self) -> i64 {
+        crate::identity::now_unix_ms() + self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 struct Device {
     id: DeviceId,
     root: PathBuf,
@@ -55,6 +73,7 @@ struct Device {
     exchange: Arc<LocalFolderExchange>,
     files: Arc<FolderFileServer>,
     git: Arc<GitService>,
+    clock: Arc<TestClock>,
     folders: Vec<FolderHandle>,
 }
 
@@ -71,6 +90,7 @@ impl Device {
             format!("home_path = \"{}\"\n", base.display()),
         )
         .expect("config");
+        let clock = TestClock::start();
         let key = DeviceKey::load_or_create(&data).await.expect("key");
         let store = Arc::new(
             Store::open(
@@ -99,7 +119,7 @@ impl Device {
             store: store.clone(),
             trust: trust.clone(),
             offers: Arc::new(Offers::default()),
-            clock: Arc::new(crate::folder::SystemClock),
+            clock: clock.clone(),
         });
         let files = Arc::new(FolderFileServer {
             store: store.clone(),
@@ -136,6 +156,7 @@ impl Device {
             exchange,
             files,
             git,
+            clock: clock.clone(),
             folders: Vec::new(),
         }
     }
@@ -162,6 +183,7 @@ impl Device {
                 puller: Some(self.puller.clone()),
                 git: ready(),
                 worktree_hold_ms: 3_000,
+                clock: self.clock.clone(),
                 ..FolderOptions::default()
             },
             mailbox: 128,
@@ -170,6 +192,10 @@ impl Device {
             handle.ctx.set_shared(peer, true);
         }
         self.folders.push(handle);
+    }
+
+    fn advance_clock(&self, ms: i64) {
+        self.clock.advance(ms);
     }
 
     fn session_deps(&self) -> SessionDeps {
@@ -1651,6 +1677,7 @@ async fn transport(dir: &Path) {
             .any(|row| row.state == "held" && row.path.as_str().starts_with("gtree/")),
         "held rows survive the restart"
     );
+    b.advance_clock(4_000);
     eventually(
         "the expired holdback applies the newer files without git",
         || {
@@ -1702,10 +1729,13 @@ async fn transport(dir: &Path) {
     let evil_tip = git(&a.root, &["rev-parse", "refs/heads/main"]);
     let outside = dir.join("outside");
     std::fs::create_dir_all(&outside).expect("outside directory");
+    std::fs::create_dir_all(b.root.join("leafdir")).expect("leaf directory");
     #[cfg(unix)]
     {
         let _ = std::fs::remove_file(b.root.join("esc"));
         std::os::unix::fs::symlink(&outside, b.root.join("esc")).expect("symlink");
+        let _ = std::fs::remove_dir_all(b.root.join("leafdir"));
+        std::os::unix::fs::symlink(&outside, b.root.join("leafdir")).expect("leaf symlink");
     }
     let mut crafted = a
         .git
@@ -1723,6 +1753,10 @@ async fn transport(dir: &Path) {
             path: ".git/x".to_string(),
             head: Head::Branch("main".to_string(), evil_tip.clone()),
         },
+        WorktreeInfo {
+            path: "leafdir".to_string(),
+            head: Head::Branch("main".to_string(), evil_tip.clone()),
+        },
     ];
     b.git.received(&a.id, crafted);
     eventually("a symlinked ancestor path is refused", || {
@@ -1732,6 +1766,17 @@ async fn transport(dir: &Path) {
             .is_some_and(|note| note.contains("symlink or not a directory"))
     })
     .await;
+    eventually("a symlinked worktree leaf is refused", || {
+        b.folders[0]
+            .ctx
+            .git_note(crate::folder::GitNote::Worktree, &note_key("", "leafdir"))
+            .is_some_and(|note| note.contains("symlink or not a directory"))
+    })
+    .await;
+    assert!(
+        std::fs::symlink_metadata(outside.join(".git")).is_err(),
+        "the symlinked leaf never reached the victim directory"
+    );
     eventually("a .git component path is refused", || {
         b.folders[0]
             .ctx
