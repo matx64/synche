@@ -43,19 +43,27 @@ impl Store {
         let rows = sqlx::query("SELECT device, remote_name FROM git_remotes ORDER BY remote_name")
             .fetch_all(&self.pool)
             .await?;
-        rows.into_iter()
-            .map(|row| {
-                let device: Vec<u8> = row.try_get("device")?;
-                Ok((
-                    DeviceId::from_bytes(device.try_into().map_err(|_| {
-                        StoreError::Sql(sqlx::Error::ColumnDecode {
-                            index: "device".into(),
-                            source: "git remote device must be 32 bytes".into(),
-                        })
-                    })?),
-                    row.try_get("remote_name")?,
-                ))
-            })
-            .collect()
+        let mut devices = Vec::with_capacity(rows.len());
+        for row in rows {
+            let device: Vec<u8> = match row.try_get("device") {
+                Ok(device) => device,
+                Err(error) => {
+                    tracing::warn!("skipping a malformed git remote row: {error}");
+                    continue;
+                }
+            };
+            let device = match <[u8; 32]>::try_from(device) {
+                Ok(device) => DeviceId::from_bytes(device),
+                Err(_) => {
+                    tracing::warn!("skipping a git remote row with a malformed device key");
+                    continue;
+                }
+            };
+            match row.try_get::<String, _>("remote_name") {
+                Ok(name) => devices.push((device, name)),
+                Err(error) => tracing::warn!("skipping a malformed git remote row: {error}"),
+            }
+        }
+        Ok(devices)
     }
 }

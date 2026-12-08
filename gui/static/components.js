@@ -35,7 +35,7 @@ export function dirListItem({ id, name, warning, repos }) {
             <div class="dir-activity" hidden></div>
 
             ${warning ? `<div class="dir-warning">${escapeHtml(warning)}</div>` : ""}
-            ${repositoryBlock(id, repos)}
+            ${repositoryBlock(repos)}
 
             <div class="dir-actions">
             <button class="btn btn-danger-soft icon-btn remove-dir-btn" type="button">
@@ -113,21 +113,26 @@ export function peerListItem({ id, name, short, connected, error }) {
           </details>`;
 }
 
-function repositoryBlock(folderId, repos) {
-  const items = (repos || []).map((repo) => repositoryItem(folderId, repo)).join("");
+function repositoryBlock(repos) {
+  const items = (repos || []).map((repo) => repositoryItem(repo)).join("");
   if (!items) {
     return "";
   }
   return `<div class="repo-list">${items}</div>`;
 }
 
-function repositoryItem(folderId, repo) {
+function repositoryItem(repo) {
   const lines = [];
-  if (repo.head) {
-    lines.push(
-      `<div class="repo-line"><span class="repo-path"><code>${escapeHtml(repo.path)}</code></span><span class="repo-branch">${escapeHtml(repo.head)}</span><span class="repo-dirty${repo.dirty ? " is-dirty" : ""}">${repo.dirty ? "dirty" : "clean"}</span></div>`,
-    );
-  }
+  const branch = repo.head ? `<span class="repo-branch">${escapeHtml(repo.head)}</span>` : "";
+  const dirty =
+    repo.dirty === true
+      ? `<span class="repo-dirty is-dirty">dirty</span>`
+      : repo.dirty === false
+        ? `<span class="repo-dirty">clean</span>`
+        : "";
+  lines.push(
+    `<div class="repo-line"><span class="repo-path"><code>${escapeHtml(repo.path)}</code></span>${branch}${dirty}</div>`,
+  );
   for (const peer of repo.peers || []) {
     lines.push(
       `<div class="repo-line"><span class="repo-peer-name">${escapeHtml(peer.name || peer.device)}</span><span class="repo-counts">↑${peer.ahead} ↓${peer.behind}</span></div>`,
@@ -142,7 +147,7 @@ function repositoryItem(folderId, repo) {
     const note = worktree.note ? ` title="${escapeHtml(worktree.note)}"` : "";
     const head = worktree.head ? ` · ${escapeHtml(worktree.head)}` : "";
     lines.push(
-      `<div class="repo-line"${note}><span class="repo-path"><code>${escapeHtml(worktree.path)}</code></span><span class="repo-counts">${escapeHtml(worktree.state)}${head}</span>${worktreeToggle(folderId, worktree)}</div>`,
+      `<div class="repo-line"${note}><span class="repo-path"><code>${escapeHtml(worktree.path)}</code></span><span class="repo-counts">${escapeHtml(worktree.state)}${head}</span>${worktreeToggle(worktree)}</div>`,
     );
   }
   if (lines.length === 0) {
@@ -151,12 +156,12 @@ function repositoryItem(folderId, repo) {
   return `<div class="repo-item">${lines.join("")}</div>`;
 }
 
-function worktreeToggle(folderId, worktree) {
+function worktreeToggle(worktree) {
   if (worktree.state !== "synced" && worktree.state !== "local") {
     return "";
   }
   const local = worktree.state === "local";
-  return `<button class="btn btn-ghost repo-local-btn" data-folder="${escapeHtml(folderId)}" data-path="${escapeHtml(worktree.path)}" data-local="${local ? "false" : "true"}" type="button">${local ? "Publish" : "Local only"}</button>`;
+  return `<button class="btn btn-ghost repo-local-btn" data-path="${escapeHtml(worktree.path)}" data-local="${local ? "false" : "true"}" type="button">${local ? "Publish" : "Local only"}</button>`;
 }
 
 function insertListItem(listElement, html) {

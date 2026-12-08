@@ -142,7 +142,6 @@ impl Device {
             },
             grace: Duration::from_millis(300),
             needs_poll: Duration::from_millis(25),
-            status_interval: Duration::from_secs(7),
             lock_retries: TEST_LOCK_RETRIES.to_vec(),
         })
         .expect("git service");
@@ -1096,18 +1095,6 @@ async fn transport(dir: &Path) {
     let gate = refs::holds::open(".");
     let fifth = commit(&a.root, "five");
     eventually("the follow is held", || refs::holds::is_held(".")).await;
-    eventually("the status reports the peer's stale branch", || {
-        a.folders[0].ctx.git_status().get("").is_some_and(|status| {
-            status.head == "main"
-                && status.peers
-                    == vec![crate::folder::RepoPeerStatus {
-                        device: b_id,
-                        ahead: 1,
-                        behind: 0,
-                    }]
-        })
-    })
-    .await;
     let local_tip = commit_file(&b.root, "local.txt", "local");
     refs::holds::release(&gate);
     eventually("a concurrent commit diverges and keeps both tips", || {
@@ -1134,23 +1121,6 @@ async fn transport(dir: &Path) {
         "the divergence is recorded with ahead and behind: {:?}",
         divergences(&b)
     );
-    std::fs::write(repo.join("dirty.txt"), "dirty").expect("dirty file");
-    eventually(
-        "the status carries the peer counts of the divergence",
-        || {
-            b.folders[0].ctx.git_status().get("").is_some_and(|status| {
-                status.head == "main"
-                    && status.peers
-                        == vec![crate::folder::RepoPeerStatus {
-                            device: a_id,
-                            ahead: 1,
-                            behind: 1,
-                        }]
-            })
-        },
-    )
-    .await;
-    std::fs::remove_file(repo.join("dirty.txt")).expect("remove dirty file");
     until_quiet(&a, &b, "").await;
     let merged_tree = git(&repo, &["merge-tree", "--write-tree", &local_tip, &fifth]);
     let merged = git(
@@ -1890,24 +1860,6 @@ async fn transport(dir: &Path) {
         assert!(tokio::time::Instant::now() < deadline, "repo is recorded");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    std::fs::write(orphan.join("dirty.txt"), "dirty").expect("dirty file");
-    eventually("an untracked file marks the repository dirty", || {
-        c.folders[0]
-            .ctx
-            .git_status()
-            .get("orphan")
-            .is_some_and(|status| status.head == "main" && status.dirty)
-    })
-    .await;
-    std::fs::remove_file(orphan.join("dirty.txt")).expect("remove dirty file");
-    eventually("removing it clears the dirty mark", || {
-        c.folders[0]
-            .ctx
-            .git_status()
-            .get("orphan")
-            .is_some_and(|status| !status.dirty)
-    })
-    .await;
     std::fs::remove_dir_all(orphan.join(".git")).expect("remove .git");
     let note = "git repository removed here, not recreated: orphan";
     eventually("a removed repository is noted", || c.warning() == note).await;

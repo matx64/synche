@@ -245,7 +245,7 @@ pub struct RepoPeerStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RepoStatus {
     pub head: String,
-    pub dirty: bool,
+    pub dirty: Option<bool>,
     pub peers: Vec<RepoPeerStatus>,
 }
 
@@ -426,26 +426,17 @@ impl FolderCtx {
     }
 
     pub fn set_git_status(&self, repo: &str, status: RepoStatus) {
-        let changed = {
-            let mut all = self.git_status.locked();
-            match all.get(repo) {
-                Some(current) if *current == status => false,
-                _ => {
-                    all.insert(repo.to_string(), status);
-                    true
-                }
+        let mut all = self.git_status.locked();
+        match all.get(repo) {
+            Some(current) if *current == status => {}
+            _ => {
+                all.insert(repo.to_string(), status);
             }
-        };
-        if changed {
-            self.notify_changed();
         }
     }
 
     pub fn clear_git_status(&self, repo: &str) {
-        let changed = self.git_status.locked().remove(repo).is_some();
-        if changed {
-            self.notify_changed();
-        }
+        self.git_status.locked().remove(repo);
     }
 
     pub fn git_divergences(&self) -> BTreeMap<String, BTreeMap<DeviceId, Vec<BranchDivergence>>> {

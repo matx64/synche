@@ -305,7 +305,7 @@ async fn update_repo_events(
             repo,
             RepoSnapshot {
                 head: (!snapshot.head.is_empty()).then_some(snapshot.head),
-                dirty: Some(snapshot.dirty),
+                dirty: snapshot.dirty,
                 peers,
             },
         );

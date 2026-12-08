@@ -379,7 +379,16 @@ async fn folders(State(state): State<Arc<HttpState>>) -> Response {
                     })
                 })
                 .collect();
-            repos.insert(path.clone(), json!({ "path": path, "diverged": diverged }));
+            repos.insert(
+                path.clone(),
+                json!({
+                    "path": path,
+                    "head": null,
+                    "dirty": null,
+                    "peers": [],
+                    "diverged": diverged
+                }),
+            );
         }
         for (repo, views) in worktrees {
             let path = if repo.is_empty() {
@@ -387,9 +396,15 @@ async fn folders(State(state): State<Arc<HttpState>>) -> Response {
             } else {
                 repo
             };
-            let entry = repos
-                .entry(path.clone())
-                .or_insert_with(|| json!({ "path": path, "diverged": [] }));
+            let entry = repos.entry(path.clone()).or_insert_with(|| {
+                json!({
+                    "path": path,
+                    "head": null,
+                    "dirty": null,
+                    "peers": [],
+                    "diverged": []
+                })
+            });
             entry["worktrees"] = json!(
                 views
                     .iter()
