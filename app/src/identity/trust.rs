@@ -320,6 +320,17 @@ impl TrustStore {
         }
     }
 
+    pub async fn local_worktrees(&self) -> Vec<(u128, String)> {
+        self.doc
+            .lock()
+            .await
+            .config()
+            .local_worktrees
+            .iter()
+            .map(|row| (row.folder, row.path.clone()))
+            .collect()
+    }
+
     pub async fn modify_config(
         &self,
         apply: impl FnOnce(&mut crate::config::ConfigDoc),
