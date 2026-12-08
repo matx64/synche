@@ -14,6 +14,7 @@ The single Cargo workspace member is `app` (binary name `synche`).
 - `just test` — full test gate (`cargo test -p synche --locked`); `just deny` — cargo-deny (advisories/licenses/bans/sources).
 - `just ci` — the full gate: `fmt-check`, `lint`, `test-budget`, `test`, `deny`. Run it before opening a PR.
 - `just dev` — restarts `cargo run -p synche` on changes (needs `just` + `watchexec`).
+- `packaging/install.sh [BINARY] [--uninstall]` — per-user service install: systemd user unit on Linux (`~/.config/systemd/user/synche.service`), LaunchAgent `dev.synche` on macOS (`~/Library/LaunchAgents/`), binary to `~/.local/bin/synche`; POSIX sh, idempotent, no sudo, never system paths. Windows has no service (documented manual start in docs/INSTALL.md).
 - `just setup-hooks` — installs the git pre-commit hook (run once after cloning).
 
 Running the binary serves the web GUI at `http://127.0.0.1:42880`. Defaults: HTTP `42880`, sync (UDP/QUIC) `42882` — `http::DEFAULT_HTTP_PORT`, `net::endpoint::DEFAULT_SYNC_PORT`. Ports resolve **CLI flag > `config.toml` > default** (`--http-port`, `--sync-port`, `--http-bind`).
@@ -107,6 +108,10 @@ Dependency rule: `model`/`util` know nothing about the rest; `git` (detect, prob
 - The announce read also refreshes `FolderCtx::git_status` per repo (`announce::repo_status`): head text from `state::head_text`, dirty from `git status --porcelain=v1 --untracked-files=normal -z` (`WorkTree::read` already sets `GIT_OPTIONAL_LOCKS=0`), and per-peer ahead/behind of the checked-out branch against `refs/remotes/<remote>/<branch>` via `rev-list --left-right --count`, only for devices the folder is shared with (rows from `store.git_remote_devices`), skipped when the remote branch is missing, `0/0` when tips match. The per-repo cost is bounded: the dirty read runs at most every `git::service::STATUS_INTERVAL` (30 s; `GitDeps::status_interval` shortens it in tests) and is forced fresh whenever the HEAD position or the local branch tips changed, each peer's `rev-list` reruns only when the checked-out tip or that peer's remote tip changed since the cached counts, and `refresh` skips spawning while a read for that key is still in flight (`GitService::reads`). The status is cleared with the divergences and worktrees when a repo disappears, diffed by `supervisor::observer` into `SseEvent::RepoStateChanged`, and rendered by `GET /api/folders` `repos[]`. Never run git from the HTTP layer.
 - Tests pass a hermetic git environment through `GitDeps::env`.
 - `<remote_name>` comes from `git::service::remotes` and is stored in `git_remotes`; once chosen it never changes.
+
+### Packaging
+
+`packaging/` holds the per-user service story: `systemd/synche.service` (user unit; `%h` and `%t` must stay writable — the git helper socket lives in `$XDG_RUNTIME_DIR/synche/` and the sync folders inside `$HOME`), `launchd/dev.synche.plist` (template with `__SYNCHE_BIN__`/`__SYNCHE_LOG_DIR__` placeholders substituted by install.sh, because launchd does not expand `~`), and `install.sh` (POSIX sh, `set -eu`, idempotent, no sudo; `--uninstall` removes only the service and the binary, never config, data or synced folders).
 
 ### Sharing
 
