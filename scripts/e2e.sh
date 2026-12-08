@@ -141,22 +141,43 @@ offer_visible() {
 }
 
 conflict_on() {
-  side_home="$2"
-  copy="$(curl -fsS "http://127.0.0.1:$1/api/conflicts" | jq -r '.conflicts[0].copy_path // empty')" || return 1
-  [ -n "$copy" ] || return 1
-  [ -f "$side_home/docs/$copy" ]
+  conflict_http="$1"
+  conflict_token="$2"
+  conflict_home="$3"
+  row="$(curl -fsS "http://127.0.0.1:$conflict_http/api/conflicts" | jq -c '.conflicts[0] // empty')" || return 1
+  [ -n "$row" ] || return 1
+  conflict_copy="$(printf '%s' "$row" | jq -r .copy_path)"
+  conflict_folder="$(printf '%s' "$row" | jq -r .folder_id)"
+  [ -n "$conflict_copy" ] || return 1
+  [ -f "$conflict_home/docs/$conflict_copy" ]
 }
 
 conflict_visible() {
-  if conflict_on "$http_a" "$home_a"; then
-    conflict_report="A: $copy"
+  if conflict_on "$http_a" "$token_a" "$home_a"; then
+    conflict_report="A: $conflict_copy"
     return 0
   fi
-  if conflict_on "$http_b" "$home_b"; then
-    conflict_report="B: $copy"
+  if conflict_on "$http_b" "$token_b" "$home_b"; then
+    conflict_report="B: $conflict_copy"
     return 0
   fi
   return 1
+}
+
+conflicts_empty_a() {
+  curl -fsS "http://127.0.0.1:$http_a/api/conflicts" | jq -e '(.conflicts | length) == 0' >/dev/null
+}
+
+conflicts_empty_b() {
+  curl -fsS "http://127.0.0.1:$http_b/api/conflicts" | jq -e '(.conflicts | length) == 0' >/dev/null
+}
+
+copies_gone() {
+  [ -z "$(find "$home_a/docs" "$home_b/docs" -name '*_CONFLICT_*' -print -quit)" ]
+}
+
+kept_matches() {
+  cmp -s "$home_a/docs/hello.txt" "$home_b/docs/hello.txt"
 }
 
 write_config() {
@@ -239,8 +260,18 @@ start_b
 wait_until 30 info_up "$http_b" || fail "B did not come back on port $http_b"
 wait_until 60 connected_a || fail "A does not see B connected after restart"
 conflict_report=""
+conflict_http=""
+conflict_token=""
+conflict_folder=""
+conflict_copy=""
 wait_until 60 conflict_visible || fail "no conflict appeared in /api/conflicts on either side"
 step "conflict copy visible ($conflict_report)"
+api "$conflict_http" POST /api/conflicts/resolve "$conflict_token" "{\"folder_id\":\"$conflict_folder\",\"copy_path\":\"$conflict_copy\",\"action\":\"keep-mine\"}" >/dev/null
+wait_until 30 conflicts_empty_a || fail "conflicts still listed on A after resolve"
+wait_until 30 conflicts_empty_b || fail "conflicts still listed on B after resolve"
+wait_until 30 copies_gone || fail "a conflict copy is still on disk after resolve"
+wait_until 30 kept_matches || fail "kept content differs between A and B after resolve"
+step "conflict resolved on $conflict_report side, copies gone, content matches"
 step "journey 3 ok"
 
 step "all journeys passed"
