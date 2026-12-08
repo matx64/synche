@@ -279,9 +279,9 @@ fn git_messages() {
             Some("head oid"),
         ),
         (
-            "head stamp counter above the store range",
+            "head stamp counter at the store boundary",
             RepoState {
-                head_stamp: (i64::MAX as u64 + 1, DeviceId::from_bytes([9; 32])),
+                head_stamp: (i64::MAX as u64, DeviceId::from_bytes([9; 32])),
                 ..state.clone()
             },
             Some("head stamp"),

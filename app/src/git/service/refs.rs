@@ -49,11 +49,27 @@ pub(super) fn head_position(head: &Head) -> (&'static str, &str) {
     }
 }
 
-pub(crate) async fn announced_branches(tree: &WorkTree) -> Result<BTreeSet<String>, GitError> {
+fn head_commit(head: &Head) -> Option<&str> {
+    match head {
+        Head::Branch(_, oid) | Head::Detached(oid) => Some(oid),
+        Head::Unborn(_) => None,
+    }
+}
+
+pub(crate) async fn announced_branches(
+    tree: &WorkTree,
+    remotes: &[String],
+) -> Result<BTreeSet<String>, GitError> {
     let tracked = list_refs(tree, "refs/remotes/").await?;
     Ok(tracked
         .into_keys()
-        .filter_map(|key| key.split_once('/').map(|(_, branch)| branch.to_string()))
+        .filter_map(|key| {
+            let (remote, branch) = key.split_once('/')?;
+            remotes
+                .iter()
+                .any(|name| name == remote)
+                .then(|| branch.to_string())
+        })
         .collect())
 }
 
@@ -73,10 +89,6 @@ async fn read_local(tree: &WorkTree, remote: &str) -> Result<LocalState, GitErro
         branches,
         head,
     })
-}
-
-fn head_targets(head: &Head, branch: &str) -> bool {
-    matches!(head, Head::Branch(name, _) | Head::Unborn(name) if name == branch)
 }
 
 pub(crate) async fn read_head(tree: &WorkTree) -> Result<Head, GitError> {
@@ -280,11 +292,33 @@ async fn diverged(tree: &WorkTree, tip: &str, local_tip: &str) -> Result<BranchO
     Ok(BranchOutcome::Diverged(ahead, behind))
 }
 
+async fn reachable(
+    tree: &WorkTree,
+    oid: &str,
+    tip: &str,
+    branches: &BTreeMap<String, String>,
+) -> Result<bool, GitError> {
+    if is_ancestor(tree, oid, tip).await? {
+        return Ok(true);
+    }
+    let mut seen = HashSet::new();
+    for value in branches.values() {
+        if value == oid {
+            return Ok(true);
+        }
+        if seen.insert(value.clone()) && is_ancestor(tree, oid, value).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 async fn follow_head(
     tree: &WorkTree,
     peer_head: &Head,
     start: &Head,
     head_now: &Head,
+    branches: &BTreeMap<String, String>,
 ) -> Result<HeadOutcome, GitError> {
     match peer_head {
         Head::Unborn(_) => Ok(HeadOutcome::Kept),
@@ -305,6 +339,9 @@ async fn follow_head(
                     .map(applied)
             }
             Head::Detached(oid) => {
+                if !reachable(tree, oid, tip, branches).await? {
+                    return Ok(HeadOutcome::Refused);
+                }
                 cas_symref_swap(tree, &format!("{HEADS}{branch}"), "oid", oid, "")
                     .await
                     .map(applied)
@@ -372,11 +409,9 @@ pub(super) async fn apply(
     let mut rows = Vec::new();
     let mut diverged_head = false;
     for _ in 0..PASSES {
-        let ours = match read_head(tree).await {
-            Ok(head) => service.observe_head(&key, &head).await.0,
-            Err(_) => (0, DeviceId::from_bytes([0; 32])),
-        };
         let local = read_local(tree, remote).await?;
+        let fresh = matches!(local.head, Head::Unborn(_)) && local.branches.is_empty();
+        let ours = service.observe_head(&key, &local.head, fresh).await.0;
         let mut recorded = stored.clone();
         let disk: BTreeSet<String> = local.branches.keys().cloned().collect();
         for branch in service.remembered_branches(&key).difference(&disk) {
@@ -391,14 +426,11 @@ pub(super) async fn apply(
         #[cfg(test)]
         holds::at(place(repo)).await;
         rows.clear();
-        let fresh = matches!(local.head, Head::Unborn(_)) && local.branches.is_empty();
         let mut lost = false;
         let mut moved_head = false;
-        let mut touched_checkout = false;
         let mut at_tip = false;
         let peer_branch = head_branch(state);
         for (branch, tip) in &local.tips {
-            let checked_out = head_targets(&local.head, branch);
             let outcome = move_branch(
                 tree,
                 branch,
@@ -411,7 +443,6 @@ pub(super) async fn apply(
             .await?;
             match outcome {
                 BranchOutcome::Created | BranchOutcome::Moved => {
-                    touched_checkout |= checked_out;
                     at_tip |= peer_branch == Some(branch.as_str());
                 }
                 BranchOutcome::Current | BranchOutcome::Behind => {
@@ -436,7 +467,7 @@ pub(super) async fn apply(
         };
         let mut adopted = false;
         if head_ready && state.head_stamp > ours {
-            match follow_head(tree, &state.head, &local.head, &head_now).await? {
+            match follow_head(tree, &state.head, &local.head, &head_now, &local.branches).await? {
                 HeadOutcome::Moved => {
                     moved_head = true;
                     adopted = true;
@@ -470,7 +501,13 @@ pub(super) async fn apply(
                 tracing::warn!("could not store the adopted head stamp: {error}");
             }
         }
-        if moved_head || touched_checkout || adopted {
+        let entry = head_commit(&local.head);
+        let now = if moved_head || adopted {
+            head_commit(&state.head)
+        } else {
+            head_commit(&head_now)
+        };
+        if now != entry {
             tree.write(&["reset", "--mixed", "--quiet", "HEAD"]).await?;
         }
         if !lost {

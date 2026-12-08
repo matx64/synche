@@ -231,7 +231,7 @@ impl RepoState {
     pub fn validate(&self) -> Result<(), &'static str> {
         validate_repo_path(&self.repo)?;
         self.head.validate(self.object_format)?;
-        if self.head_stamp.0 > i64::MAX as u64 {
+        if self.head_stamp.0 >= i64::MAX as u64 {
             return Err("head stamp");
         }
         if self.worktrees.len() > MAX_WORKTREES {

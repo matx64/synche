@@ -16,7 +16,6 @@ use tokio::time::MissedTickBehavior;
 
 const RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
-const RESTATES: usize = 4;
 
 pub(super) struct Local {
     pub tree: WorkTree,
@@ -257,9 +256,14 @@ impl GitService {
             .unwrap_or(0)
     }
 
-    pub(super) async fn observe_head(&self, key: &RepoKey, head: &Head) -> ((u64, DeviceId), bool) {
+    pub(super) async fn observe_head(
+        &self,
+        key: &RepoKey,
+        head: &Head,
+        fresh: bool,
+    ) -> ((u64, DeviceId), bool) {
         let zero = DeviceId::from_bytes([0; 32]);
-        if matches!(head, Head::Unborn(_)) {
+        if fresh {
             return ((0, zero), false);
         }
         let (kind, name) = super::refs::head_position(head);
@@ -284,7 +288,8 @@ impl GitService {
             .as_ref()
             .map_or(0, |(counter, ..)| (*counter).max(0) as u64)
             .max(self.heard_counter(key))
-            .saturating_add(1);
+            .saturating_add(1)
+            .min(i64::MAX as u64);
         if let Err(error) = self
             .store
             .set_git_stamp(
@@ -309,14 +314,23 @@ impl GitService {
         tree: &WorkTree,
         before: &BTreeSet<String>,
         now: &[String],
+        fresh: bool,
     ) {
         let current: BTreeSet<String> = now.iter().cloned().collect();
-        let announced = super::refs::announced_branches(tree)
+        let remotes = self.store.git_remote_names().await.unwrap_or_default();
+        let announced = super::refs::announced_branches(tree, &remotes)
             .await
             .unwrap_or_default();
         let Ok(recorded) = self.store.git_deleted(key.0, &key.1).await else {
             return;
         };
+        if before.is_empty() && !fresh {
+            for branch in announced.difference(&current) {
+                if let Err(error) = self.store.record_git_deleted(key.0, &key.1, branch).await {
+                    tracing::warn!("could not record a deleted branch: {error}");
+                }
+            }
+        }
         for branch in &recorded {
             let gone = current.contains(branch) || !announced.contains(branch);
             if gone && let Err(error) = self.store.forget_git_deleted(key.0, &key.1, branch).await {
@@ -336,33 +350,25 @@ impl GitService {
         }
         let lock = self.repo_lock(&key);
         let _guard = lock.lock().await;
-        let Ok((mut read, mut branches)) = state::read_state(&tree, key.0, &key.1).await else {
+        let Ok((mut read, branches)) = state::read_state(&tree, key.0, &key.1).await else {
             tracing::debug!("could not read the repository state of {:?}", key.1);
             return;
         };
-        for _ in 0..RESTATES {
-            let (stamp, moved) = self.observe_head(&key, &read.head).await;
-            read.head_stamp = stamp;
-            if !moved {
-                break;
-            }
-            let Ok((next, next_branches)) = state::read_state(&tree, key.0, &key.1).await else {
-                break;
-            };
-            let stable = next.head == read.head;
-            branches = next_branches;
-            read = next;
-            if stable {
-                break;
-            }
-        }
+        #[cfg(test)]
+        super::refs::holds::at(&format!("announce:{}", key.1)).await;
+        let fresh = matches!(read.head, Head::Unborn(_)) && branches.is_empty();
+        read.head_stamp = self.observe_head(&key, &read.head, fresh).await.0;
+        debug_assert!(
+            fresh || read.head_stamp != (0, DeviceId::from_bytes([0; 32])),
+            "a non-fresh frame carries the zero stamp"
+        );
         let before = self
             .repos
             .locked()
             .get(&key)
             .map(|local| local.branches.clone())
             .unwrap_or_default();
-        self.track_deleted_branches(&key, &tree, &before, &branches)
+        self.track_deleted_branches(&key, &tree, &before, &branches, fresh)
             .await;
         let mut repos = self.repos.locked();
         let Some(local) = repos.get_mut(&key) else {
