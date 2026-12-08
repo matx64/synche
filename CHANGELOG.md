@@ -14,7 +14,8 @@ Core v1 reworks the daemon end to end. The notes below cover the merged rework P
 - Git repository sync: repo detection and boundaries, read-only serving over upload-pack, fetches into `refs/remotes/`, a ref and HEAD follow policy, linked worktrees, and `.worktreeinclude` (#83, #84, #85, #90, #91, #93).
 - Per-repository git status in the API: head, dirty state, and per-device ahead/behind (#92).
 - Web GUI views for folders, devices, repositories, conflicts, and settings (#92, #94, #95).
-- Release pipeline: builds for five targets with SHA256 checksums, release notes taken from this file, and end-to-end journeys run by `scripts/e2e.sh` in CI and before a release.
+- Release pipeline: builds for five targets with SHA256 checksums, release notes taken from this file, and end-to-end journeys run by `scripts/e2e.sh` in CI and before a release (#96).
+- Per-user service packaging: `packaging/install.sh` installs the binary to `~/.local/bin/synche` and registers a systemd user unit on Linux or a LaunchAgent on macOS — no sudo, no system paths; `--uninstall` keeps config, data, and synced folders (#97).
 
 ### Changed
 - The whole daemon now lives in one crate, `app`, with the `synche` binary (#76).

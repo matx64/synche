@@ -1,50 +1,62 @@
 # Practical Example: Syncing a Project Between Two Devices
 
-This example demonstrates how to synchronize a directory named `my-project` between two devices on the same local network: a laptop and a desktop.
+This example synchronizes a directory named `my-project` between two devices on the same local network — a laptop and a desktop — first as files, then as a git repository. A [Tailscale](#syncing-over-tailscale) section covers devices that never share a network.
 
 ## What You'll Need
 
-- **Two devices** with Synche installed (Download a [Release](https://github.com/matx64/synche/releases/latest) or [Build from source](BUILD.md)).
-- Both devices must be connected to the **same local network** (e.g., the same Wi-Fi network).
+- **Two devices** with Synche installed ([download a release](https://github.com/matx64/synche/releases/latest) or [build from source](BUILD.md)).
+- Both devices connected to the **same local network** (for example, the same Wi-Fi).
 
 ---
 
-### Step 1: Configure the First Device (Laptop)
+### Step 1: Run Synche on both devices
 
-First, let's set up the shared directory on your laptop.
+Start Synche on the laptop and on the desktop — from a terminal, or as the per-user service installed by `packaging/install.sh` (see [INSTALL.md](INSTALL.md)). Then sign in to the web GUI on each device:
 
-1.  **Run Synche** on your laptop.
-2.  Open a web browser and navigate to the Synche Web GUI at **`http://localhost:42880`**.
-3.  In the GUI, click the **"Add"** button in the Directories panel.
-4.  Enter `my-project` as the directory name and save it.
+```sh
+synche open
+```
 
-Synche will create (if doesn't exist) a folder named `my-project` inside your Synche home directory (e.g., `~/Synche/my-project`).
+`synche open` opens `http://127.0.0.1:42880` in your browser and signs you in. The **Devices** view shows this device's id at the top — that is the id the other device pairs with.
 
-> **Note: Folders and `config.toml`**
->
-> Folders are not declared in `config.toml`; create them in the GUI or through the API (`POST /api/folders` — see [API.md](API.md)). A leftover 0.0.x `[[directory]]` entry is dropped with a warning and the folder is not synced.
+### Step 2: Pair the devices
 
-### Step 2: Configure the Second Device (Desktop)
+Devices do not trust each other until they pair. On the laptop's **Devices** view, the desktop appears under **Nearby, not paired** — click **Pair**. The desktop then lists the laptop under **Pairing requests** — click **Accept**. Either side can start the pairing; you can also pair by pasting the other device's id into **Pair by device id**.
 
-Now, repeat the process on your desktop. It is crucial that the directory name is **exactly the same** on both devices.
+### Step 3: Create and share the folder
 
-1.  **Run Synche** on your desktop.
-2.  Open the Web GUI at **`http://localhost:42880`**.
-3.  Click **"Add"** and enter the same name: `my-project`.
+1.  On the **laptop**, open the **Folders** view and click **Add folder**. Name it `my-project`. Synche creates the directory under the home path (`~/Synche/my-project`) and starts watching it.
 
-Your desktop will now also have a `my-project` folder ready to sync.
+    > **Note: Folders and `config.toml`**
+    >
+    > Folders are not declared in `config.toml`; create and share them in the GUI or through the API (`POST /api/folders` — see [API.md](API.md)). The name must not already exist under the home path: Synche refuses to add a folder over an existing directory. A leftover 0.0.x `[[directory]]` entry is dropped with a warning and the folder is not synced.
 
-### Step 3: Test the Synchronization
+2.  On the laptop, in the same **Folders** view, find `my-project` and share it with the desktop — pick the desktop's name in the **Share** control on the folder row.
+3.  On the **desktop**, the folder arrives as an offer: the **Folders** view lists it under **Offers**. Click **Review offer**, keep the suggested name, and click **Accept offer**. If a directory named `my-project` already exists on the desktop, the dialog asks you to confirm merging into it.
 
-With Synche running on both devices, they will automatically discover each other on the network and begin to sync.
+### Step 4: Test the synchronization
 
-1.  On your **laptop**, navigate to the `my-project` directory and create a new file.
-    -   Example location: `~/Synche/my-project/notes.txt`
+With the two devices paired and the folder shared, they discover each other and keep the folder equal.
 
-2.  Within moments, Synche will detect the new file on your laptop and transfer it to your desktop. The file will appear in the corresponding directory on the desktop.
-    -   Example location: `~/Synche/my-project/notes.txt`
+1.  On the **laptop**, create a file inside the folder.
+    -   Example: `~/Synche/my-project/notes.txt`
 
-Any changes, edits, or deletions made to files within the `my-project` directory on one device will now be automatically synchronized with the other.
+2.  Within moments the file appears on the desktop at the same path.
+
+Any change, edit, or deletion inside `my-project` now follows the same way. When both sides edit the same file while they cannot reach each other, the losing edit is kept as a conflict copy (`notes_CONFLICT_…`) that you resolve in the **Conflicts** view — nothing is silently overwritten.
+
+---
+
+## Syncing over Tailscale
+
+Devices that never share a network can sync through a [Tailscale](https://tailscale.com) tailnet. Both devices join the same tailnet, signed in as the same Tailscale user, and Synche does the rest: it talks to the local Tailscale daemon, learns the tailnet addresses of its peers, and dials them over the sync port.
+
+Pairing works differently here:
+
+- The **Nearby, not paired** list only shows LAN peers, so over Tailscale you pair by id: on one device, open the **Devices** view, click **Pair by device id**, and paste the other device's id. The other device accepts the pairing request as usual.
+- **Auto-approve** removes that step for your own devices. Turn it on in **Settings** ("Auto-approve Tailscale devices of the same user") or set `tailscale_auto_approve = true` in `config.toml`. When enabled, a connection that arrives on a tailnet address from a device of the same Tailscale user — with no Tailscale tags on either node — is paired automatically instead of asking. Devices introduced this way are still ordinary paired devices: revoke them like any other, and they still need the folder shared with them before anything syncs.
+
+Nothing else changes: create and share the folder as in [Step 3](#step-3-create-and-share-the-folder), and files follow the tailnet instead of the LAN.
 
 ---
 
@@ -93,8 +105,8 @@ synche [OPTIONS] [COMMAND]
   --http-port <PORT>       Port for the web GUI and API (default 42880)
   --sync-port <PORT>       UDP port for the sync transport (default 42882)
   --http-bind <IP>         Address the web GUI binds to (default 127.0.0.1)
-  -h, --help               Print usage
-  -V, --version            Print the version and exit
+  -h, --help               Print help
+  -V, --version            Print version
 
 Subcommands:
   open [--paste]           Open the web GUI in your browser and sign in

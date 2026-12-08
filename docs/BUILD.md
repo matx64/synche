@@ -51,7 +51,7 @@ To run the application, execute the binary from any directory (the web assets ar
 ./target/release/synche
 ```
 
-Once running, you can access the web interface at **`http://localhost:42880`** (bound to `127.0.0.1` only; use `--http-bind <ip>` to expose it on the LAN — the API has no authentication, hostname access like `machine.local` stays blocked, and an unspecified bind accepts any of the machine's IP addresses) to configure your synchronized directories, home path and monitor connected devices.
+Once running, you can access the web interface at **`http://localhost:42880`** (bound to `127.0.0.1` only; use `--http-bind <ip>` to expose it on the LAN — mutating endpoints require a session cookie that only `synche open` can mint from the API token, see [API.md](API.md); hostname access like `machine.local` stays blocked, and an unspecified bind accepts any of the machine's IP addresses) to configure your synchronized folders, home path and monitor connected devices.
 
 ## Configuration
 
@@ -72,17 +72,39 @@ Here is an example configuration file with explanations for each setting.
 # - Windows: C:\Users\<User>\Synche
 home_path = "/home/matx/Synche"
 
-# A list of directories to synchronize. Each directory listed here will be created
-# inside the `home_path` and synchronized with other devices that have a directory
-# with the same name.
-[[directory]]
-name = "Default Folder"
+# Optional: the web GUI and API port (default 42880) and the UDP sync
+# transport port (default 42882).
+[ports]
+http = 42880
+sync = 42882
 
-[[directory]]
-name = "A tiny Project"
+# Optional: the address the web GUI binds (default "127.0.0.1").
+# [http]
+# bind = "0.0.0.0"
+
+# Optional network settings: relays ("off" (default), "n0", or a relay URL)
+# and LAN discovery over mDNS (on unless set to false).
+# [network]
+# relays = "off"
+# mdns = true
+
+# Optional: pair devices of the same Tailscale user automatically.
+# [tailscale]
+# auto_approve_same_user = true
+
+# Paired devices are recorded here by Synche; add a static address to dial
+# a peer that LAN/Tailscale discovery cannot find.
+# [[device]]
+# id = "<52-character device id>"
+# name = "laptop"
+# addresses = ["192.168.1.10:42882"]
 ```
 
-**Note:** Changes are applied automatically without having to manually restart Synche. 
+Folders are not declared in `config.toml`; create and share them in the web GUI
+or through the API (see [EXAMPLE.md](EXAMPLE.md)).
+
+**Note:** `config.toml` is read at startup — restart Synche for file changes to
+take effect. Changes made in the GUI apply immediately.
 
 ## Feedback
 

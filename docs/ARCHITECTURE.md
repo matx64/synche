@@ -32,7 +32,7 @@ app/src/
 5. Bind the HTTP listener, start the folder actors, the accept loop (inbound connections → sessions), the dialed-link loop, the SSE observer, and the signal watcher.
 6. Run until a signal or a fatal error; shut down in reverse order and mark the store clean.
 
-Folder actors own their folder's disk and store rows. Sessions, the HTTP layer, and file serving only read from them. Remote batches enter an actor through its mailbox; local changes enter through coalesced watcher hints; the pull worker fetches missing content from peers. Conflicts materialize as `<stem>_CONFLICT_<ms>_<device-short>_<rand>.<ext>` copies — the system never overwrites a losing edit.
+Folder actors own their folder's disk and store rows. Sessions, the HTTP layer, and file serving only read from them. Remote batches enter an actor through its mailbox; local changes enter through coalesced watcher hints; the pull worker fetches missing content from peers. Conflicts materialize as `<stem>_CONFLICT_<ms>_<device-short>_<hash8>.<ext>` copies (`hash8` is the first eight hex characters of the losing content's hash) — the system never overwrites a losing edit.
 
 ## Git repositories
 
