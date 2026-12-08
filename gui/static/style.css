@@ -86,6 +86,28 @@ code {
     height: 24px;
 }
 
+.app-mark.mark-dark {
+    display: none;
+}
+
+[data-theme="dark"] .app-mark.mark-light {
+    display: none;
+}
+
+[data-theme="dark"] .app-mark.mark-dark {
+    display: block;
+}
+
+@media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) .app-mark.mark-light {
+        display: none;
+    }
+
+    :root:not([data-theme="light"]) .app-mark.mark-dark {
+        display: block;
+    }
+}
+
 .app-wordmark {
     font-weight: var(--weight-semibold);
     font-size: var(--text-md);
@@ -565,6 +587,9 @@ input::placeholder {
 }
 
 .share-x {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     border: 0;
     background: transparent;
     color: var(--color-muted);
@@ -572,9 +597,6 @@ input::placeholder {
     height: 16px;
     padding: 0;
     border-radius: var(--radius-full);
-    font: inherit;
-    font-size: var(--text-sm);
-    line-height: 1;
     cursor: pointer;
 }
 
@@ -660,6 +682,22 @@ input::placeholder {
 
 .repo-line .mono,
 .repo-line > span:last-child {
+    flex: none;
+}
+
+.ahead-behind {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+}
+
+.ab {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+}
+
+.ab svg {
     flex: none;
 }
 

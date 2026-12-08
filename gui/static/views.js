@@ -34,6 +34,20 @@ function nameOrShort(name, id) {
   return name || shortId(id);
 }
 
+const ICON_PATHS = {
+  "arrow-down": '<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>',
+  "arrow-up": '<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>',
+  x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+};
+
+function icon(name, size = 12) {
+  return `<svg fill="none" height="${size}" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewBox="0 0 24 24" width="${size}" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">${ICON_PATHS[name]}</svg>`;
+}
+
+function aheadBehind(ahead, behind) {
+  return `<span class="mono ahead-behind" role="img" aria-label="${Number(ahead)} ahead, ${Number(behind)} behind" title="ahead, behind"><span class="ab">${icon("arrow-up")}${escapeHtml(ahead)}</span><span class="ab">${icon("arrow-down")}${escapeHtml(behind)}</span></span>`;
+}
+
 function pill(kind, label) {
   return `<span class="pill pill-${kind}">${escapeHtml(label)}</span>`;
 }
@@ -139,13 +153,13 @@ function repoCard(repo, folderId) {
   const peers = (repo.peers || [])
     .map(
       (peer) =>
-        `<div class="repo-line"><span>${escapeHtml(nameOrShort(peer.name, peer.device))}</span><span class="mono" title="ahead, behind">↑${peer.ahead} ↓${peer.behind}</span></div>`,
+        `<div class="repo-line"><span>${escapeHtml(nameOrShort(peer.name, peer.device))}</span>${aheadBehind(peer.ahead, peer.behind)}</div>`,
     )
     .join("");
   const diverged = (repo.diverged || [])
     .map(
       (row) =>
-        `<div class="repo-line diverged"><span>${escapeHtml(nameOrShort(row.name, row.device))} · ${escapeHtml(row.branch)}</span><span class="mono" title="ahead, behind">↑${row.ahead} ↓${row.behind}</span></div>`,
+        `<div class="repo-line diverged"><span>${escapeHtml(nameOrShort(row.name, row.device))} · ${escapeHtml(row.branch)}</span>${aheadBehind(row.ahead, row.behind)}</div>`,
     )
     .join("");
   const worktrees = (repo.worktrees || [])
@@ -178,7 +192,7 @@ export function folderCard(folder, candidates, hasDevices) {
   const chips = shares
     .map(
       (share) =>
-        `<span class="share-chip"><span>${escapeHtml(share.name || share.short)}</span><button class="share-x" data-action="unshare-folder" data-folder-id="${escapeHtml(folder.id)}" data-device-id="${escapeHtml(share.id)}" aria-label="Stop sharing with ${escapeHtml(share.name || share.short)}" type="button">&times;</button></span>`,
+        `<span class="share-chip"><span>${escapeHtml(share.name || share.short)}</span><button class="share-x" data-action="unshare-folder" data-folder-id="${escapeHtml(folder.id)}" data-device-id="${escapeHtml(share.id)}" aria-label="Stop sharing with ${escapeHtml(share.name || share.short)}" type="button">${icon("x")}</button></span>`,
     )
     .join("");
   const shareForm = candidates.length

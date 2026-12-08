@@ -18,9 +18,9 @@
 > Synche is alpha software and may diverge or lose edits. Use it only with copies of your data — never as the only copy of anything you care about.
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://github.com/matx64/synche/releases/download/v0.0.6-alpha/ss-dark.png" />
-  <source media="(prefers-color-scheme: light)" srcset="https://github.com/matx64/synche/releases/download/v0.0.6-alpha/ss-light.png" />
-  <img alt="Synche GUI screenshot" src="https://github.com/matx64/synche/releases/download/v0.0.6-alpha/ss-light.png" />
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/screenshots/gui-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/screenshots/gui-light.png" />
+  <img alt="Synche GUI showing the Folders view" src="docs/assets/screenshots/gui-light.png" />
 </picture>
 
 ## Features
