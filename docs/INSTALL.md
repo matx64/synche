@@ -43,8 +43,8 @@ packaging/install.sh ./synche
 The script:
 
 -   installs the binary to `~/.local/bin/synche` (mode 0755);
--   **Linux**: copies a systemd **user** unit to `~/.config/systemd/user/synche.service` and starts it (`systemctl --user`). The unit runs Synche with conservative sandboxing: no new privileges, private `/tmp`, the system read-only with `$HOME` and `$XDG_RUNTIME_DIR` writable — your synced folders, wherever `home_path` points inside your home, stay fully accessible.
--   **macOS**: writes a LaunchAgent (`dev.synche`) to `~/Library/LaunchAgents/` and boots it; it restarts Synche if it exits with a failure.
+-   **Linux**: copies a systemd **user** unit to `~/.config/systemd/user/synche.service` and starts it (`systemctl --user`); systemd restarts Synche whenever it exits, except after `systemctl --user stop`. The unit runs Synche with conservative sandboxing: no new privileges, private `/tmp`, the system read-only with `$HOME` and `$XDG_RUNTIME_DIR` writable — your synced folders, wherever `home_path` points inside your home, stay fully accessible.
+-   **macOS**: writes a LaunchAgent (`dev.synche`) to `~/Library/LaunchAgents/` and boots it; launchd restarts Synche whenever it exits, until the agent is booted out.
 -   never uses `sudo` and never touches system paths; running it twice is safe — a reinstall replaces the binary and restarts the service so it runs the new version.
 
 Sign in with `synche open` (add `~/.local/bin` to your `PATH` if needed); the GUI is at `http://127.0.0.1:42880`, local-only like the manual run.

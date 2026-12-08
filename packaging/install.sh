@@ -1,6 +1,4 @@
 #!/bin/sh
-# Synche per-user service installer (systemd user unit on Linux, LaunchAgent
-# on macOS). POSIX sh, idempotent, never uses sudo or system paths.
 set -eu
 
 usage() {
