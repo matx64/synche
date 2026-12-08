@@ -37,6 +37,26 @@ jobs:
       - name: cargo test
         run: cargo test -p synche --locked
 
+  e2e:
+    name: e2e journeys (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Run e2e journeys
+        run: scripts/e2e.sh target/release/synche
+
   msrv:
     name: MSRV check
     runs-on: ubuntu-latest

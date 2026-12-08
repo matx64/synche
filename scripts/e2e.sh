@@ -1,0 +1,246 @@
+#!/usr/bin/env bash
+set -eu
+
+root="$(cd "$(dirname "$0")/.." && pwd)"
+bin="${1:-target/release/synche}"
+case "$bin" in
+  /*) ;;
+  *) bin="$root/$bin" ;;
+esac
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+[ -x "$bin" ] || fail "binary not found or not executable: $bin"
+command -v curl >/dev/null || fail "curl is required"
+command -v jq >/dev/null || fail "jq is required"
+command -v python3 >/dev/null || fail "python3 is required"
+
+tmp="$(mktemp -d "${TMPDIR:-/tmp}/synche-e2e.XXXXXX")"
+cfg_a="$tmp/a"
+cfg_b="$tmp/b"
+home_a="$tmp/home-a"
+home_b="$tmp/home-b"
+mkdir -p "$home_a" "$home_b" "$cfg_a/config" "$cfg_b/config"
+pid_a=""
+pid_b=""
+
+cleanup() {
+  status=$?
+  trap - EXIT
+  [ -n "$pid_a" ] && kill "$pid_a" 2>/dev/null
+  [ -n "$pid_b" ] && kill "$pid_b" 2>/dev/null
+  [ -n "$pid_a" ] && wait "$pid_a" 2>/dev/null
+  [ -n "$pid_b" ] && wait "$pid_b" 2>/dev/null
+  if [ "$status" -ne 0 ]; then
+    for f in "$tmp/a.log" "$tmp/b.log"; do
+      if [ -f "$f" ]; then
+        echo "=== $f ===" >&2
+        cat "$f" >&2
+      fi
+    done
+    echo "temp root kept: $tmp" >&2
+  else
+    rm -rf "$tmp"
+  fi
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+ports="$(python3 - <<'EOF'
+import socket
+used = set()
+def grab(kind):
+    while True:
+        s = socket.socket(socket.AF_INET, kind)
+        s.bind(("127.0.0.1", 0))
+        p = s.getsockname()[1]
+        s.close()
+        if p not in used:
+            used.add(p)
+            return p
+print(grab(socket.SOCK_STREAM), grab(socket.SOCK_DGRAM), grab(socket.SOCK_STREAM), grab(socket.SOCK_DGRAM))
+EOF
+)"
+read -r http_a sync_a http_b sync_b <<<"$ports"
+
+step() {
+  echo "== $*"
+}
+
+wait_until() {
+  timeout="$1"
+  shift
+  deadline=$(( $(date +%s) + timeout ))
+  while :; do
+    if "$@"; then
+      return 0
+    fi
+    if [ "$(date +%s)" -ge "$deadline" ]; then
+      return 1
+    fi
+    sleep 0.5
+  done
+}
+
+start_a() {
+  "$bin" --config-dir "$cfg_a" --http-port "$http_a" --sync-port "$sync_a" >>"$tmp/a.log" 2>&1 &
+  pid_a=$!
+}
+
+start_b() {
+  "$bin" --config-dir "$cfg_b" --http-port "$http_b" --sync-port "$sync_b" >>"$tmp/b.log" 2>&1 &
+  pid_b=$!
+}
+
+stop_instance() {
+  pid="$1"
+  kill -TERM "$pid" 2>/dev/null || return 0
+  i=0
+  while [ "$i" -lt 30 ]; do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.5
+    i=$(( i + 1 ))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -KILL "$pid" 2>/dev/null
+  fi
+  wait "$pid" 2>/dev/null || true
+}
+
+api() {
+  http="$1"
+  method="$2"
+  path="$3"
+  token="$4"
+  body="${5:-}"
+  if [ -n "$body" ]; then
+    curl -fsS -X "$method" -H "X-Synche-Token: $token" -H "Content-Type: application/json" -d "$body" "http://127.0.0.1:$http$path"
+  else
+    curl -fsS -X "$method" -H "X-Synche-Token: $token" "http://127.0.0.1:$http$path"
+  fi
+}
+
+info_up() {
+  curl -fsS "http://127.0.0.1:$1/api/info" >/dev/null
+}
+
+connected_a() {
+  curl -fsS "http://127.0.0.1:$http_a/api/devices" | jq -e --arg id "$id_b" 'any(.devices[]; .id == $id and .connected)' >/dev/null
+}
+
+connected_b() {
+  curl -fsS "http://127.0.0.1:$http_b/api/devices" | jq -e --arg id "$id_a" 'any(.devices[]; .id == $id and .connected)' >/dev/null
+}
+
+offer_visible() {
+  curl -fsS "http://127.0.0.1:$http_b/api/folders" | jq -e 'any(.offers[]; .name == "docs")' >/dev/null
+}
+
+conflict_on() {
+  side_home="$2"
+  copy="$(curl -fsS "http://127.0.0.1:$1/api/conflicts" | jq -r '.conflicts[0].copy_path // empty')" || return 1
+  [ -n "$copy" ] || return 1
+  [ -f "$side_home/docs/$copy" ]
+}
+
+conflict_visible() {
+  if conflict_on "$http_a" "$home_a"; then
+    conflict_report="A: $copy"
+    return 0
+  fi
+  if conflict_on "$http_b" "$home_b"; then
+    conflict_report="B: $copy"
+    return 0
+  fi
+  return 1
+}
+
+write_config() {
+  path="$1"
+  home="$2"
+  peer_id="$3"
+  peer_name="$4"
+  peer_sync="$5"
+  {
+    printf 'home_path = "%s"\n' "$home"
+    if [ -n "$peer_id" ]; then
+      printf '\n[[device]]\nid = "%s"\nname = "%s"\naddresses = ["127.0.0.1:%s"]\n' "$peer_id" "$peer_name" "$peer_sync"
+    fi
+  } >"$path"
+}
+
+step "binary: $bin"
+step "temp root: $tmp (http A $http_a, sync A $sync_a, http B $http_b, sync B $sync_b)"
+
+write_config "$cfg_a/config/config.toml" "$home_a" "" "" ""
+write_config "$cfg_b/config/config.toml" "$home_b" "" "" ""
+
+step "first start, capture device ids"
+start_a
+start_b
+wait_until 30 info_up "$http_a" || fail "A did not come up on port $http_a"
+wait_until 30 info_up "$http_b" || fail "B did not come up on port $http_b"
+token_a="$(od -An -v -tx1 "$cfg_a/data/api.token" | tr -d ' \n')"
+token_b="$(od -An -v -tx1 "$cfg_b/data/api.token" | tr -d ' \n')"
+[ -n "$token_a" ] || fail "A has no API token"
+[ -n "$token_b" ] || fail "B has no API token"
+id_a="$(curl -fsS "http://127.0.0.1:$http_a/api/info" | jq -r .device)"
+id_b="$(curl -fsS "http://127.0.0.1:$http_b/api/info" | jq -r .device)"
+[ -n "$id_a" ] && [ -n "$id_b" ] || fail "could not read device ids"
+
+step "pair A and B through the API"
+api "$http_a" POST /api/devices "$token_a" "{\"id\":\"$id_b\",\"name\":\"B\"}" >/dev/null
+api "$http_b" POST /api/devices "$token_b" "{\"id\":\"$id_a\",\"name\":\"A\"}" >/dev/null
+
+step "restart with static loopback addresses"
+stop_instance "$pid_a"
+pid_a=""
+stop_instance "$pid_b"
+pid_b=""
+write_config "$cfg_a/config/config.toml" "$home_a" "$id_b" B "$sync_b"
+write_config "$cfg_b/config/config.toml" "$home_b" "$id_a" A "$sync_a"
+start_a
+start_b
+wait_until 30 info_up "$http_a" || fail "A did not come back on port $http_a"
+wait_until 30 info_up "$http_b" || fail "B did not come back on port $http_b"
+
+step "create a folder on A, share it with B, accept the offer on B"
+folder_id="$(api "$http_a" POST /api/folders "$token_a" '{"name":"docs"}' | jq -r .id)"
+[ -n "$folder_id" ] || fail "folder creation on A failed"
+api "$http_a" POST "/api/folders/$folder_id/share" "$token_a" "{\"device\":\"$id_b\"}" >/dev/null
+wait_until 30 offer_visible || fail "B did not receive the folder offer"
+offer_id="$(curl -fsS "http://127.0.0.1:$http_b/api/folders" | jq -r '.offers[] | select(.name == "docs") | .id' | head -n 1)"
+[ -n "$offer_id" ] || fail "no offer id for docs on B"
+api "$http_b" POST "/api/folders/$offer_id/accept" "$token_b" '{"name":"docs"}' >/dev/null
+wait_until 60 connected_a || fail "A does not see B connected"
+wait_until 60 connected_b || fail "B does not see A connected"
+
+step "journey 1: a file written on A appears on B"
+mkdir -p "$home_a/docs"
+echo "hello from A" >"$home_a/docs/hello.txt"
+wait_until 30 cmp -s "$home_a/docs/hello.txt" "$home_b/docs/hello.txt" || fail "hello.txt did not reach B with the same content"
+step "journey 1 ok"
+
+step "journey 2: deleting it on A removes it on B"
+rm "$home_a/docs/hello.txt"
+wait_until 30 test ! -e "$home_b/docs/hello.txt" || fail "hello.txt still exists on B after deletion on A"
+step "journey 2 ok"
+
+step "journey 3: concurrent edits while B is stopped produce a conflict"
+stop_instance "$pid_b"
+pid_b=""
+echo "version A" >"$home_a/docs/hello.txt"
+echo "version B" >"$home_b/docs/hello.txt"
+start_b
+wait_until 30 info_up "$http_b" || fail "B did not come back on port $http_b"
+wait_until 60 connected_a || fail "A does not see B connected after restart"
+conflict_report=""
+wait_until 60 conflict_visible || fail "no conflict appeared in /api/conflicts on either side"
+step "conflict copy visible ($conflict_report)"
+step "journey 3 ok"
+
+step "all journeys passed"
