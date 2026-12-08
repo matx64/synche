@@ -30,7 +30,7 @@ A request with a valid `X-Synche-Token` header may skip the cookie (used by the 
 | POST | `/api/devices/{id}/accept` | yes | accept a pending pairing request |
 | POST | `/api/devices/{id}/reject` | yes | reject a pending pairing request |
 | DELETE | `/api/devices/{id}` | yes | revoke a device |
-| GET | `/api/folders` | | folders (state, counts, shares, warnings) and pending folder offers. With no other warning, `warning` carries git problems, for example `waiting for git lock in <repo>` or `git repository removed here, not recreated: <repo>` (`.` is the folder root). Each folder carries `repos: [{path, diverged: [{branch, device, name, ahead, behind}]}]`, listing every git repository that diverged from a peer on some branch; `path` is `"."` for the folder root |
+| GET | `/api/folders` | | folders (state, counts, shares, warnings) and pending folder offers. With no other warning, `warning` carries git problems, for example `waiting for git lock in <repo>` or `git repository removed here, not recreated: <repo>` (`.` is the folder root). Each folder carries `repos[]`, one entry per git repository in the folder (`path` is `"."` for the folder root): `head` (branch name, `detached <short oid>`, or the unborn branch name), `dirty` (`true` when `git status` reports changes; `null` until the first read), `peers` (`[{device, name, ahead, behind}]` for devices the folder is shared with — ahead/behind of the checked-out branch against their tracking refs), `diverged` (`[{branch, device, name, ahead, behind}]`), and, when the repository has worktrees, `worktrees` (`[{path, state, head, note}]`; `state` is `synced`, `pending`, `local` or `outside`; `head` and `note` are omitted when absent; `note` is for example `not announced by peers`) |
 | POST | `/api/folders` | yes | create a folder `{name}` → `201 {id}` |
 | DELETE | `/api/folders/{id}` | yes | stop syncing; rows purged, no disk change |
 | POST | `/api/folders/{id}/share` | yes | share with a paired device `{device}` |
@@ -39,6 +39,7 @@ A request with a valid `X-Synche-Token` header may skip the cookie (used by the 
 | POST | `/api/folders/{id}/rescan` | | full rescan |
 | POST | `/api/folders/{id}/adopt` | yes | re-adopt a paused folder |
 | POST | `/api/folders/{id}/vouches/clear` | yes | clear the folder's vouches; sharers rebuild on next handshake |
+| PUT | `/api/folders/{id}/worktrees/local` | yes | mark a worktree local-only on this device, body `{path, local}`; answers `{folder, local}` |
 | GET | `/api/folders/{id}/errors` | | per-item errors and failed needs |
 | GET | `/api/conflicts` | | conflict copies `{folder_id, folder, copy_path, origin_path}` |
 | POST | `/api/conflicts/resolve` | yes | `{folder_id, copy_path, action: "keep-mine" \| "keep-theirs"}` |
@@ -61,7 +62,7 @@ Named events; each `data` payload is JSON. The GUI refetches the affected list i
 | `FolderActivity` | `{folder, pulls, paths, bytes_done, bytes_total}` (throttled) |
 | `ItemFailed` | `{folder, path, error}` |
 | `ConflictDetected` / `ConflictResolved` | `{folder, copy_path, origin_path}` |
-| `RepoStateChanged` | `{folder, repo, diverged: [{branch, device, name, ahead, behind}]}` — repo is `"."` for the folder root |
+| `RepoStateChanged` | `{folder, repo, head, dirty, peers: [{device, name, ahead, behind}], diverged: [{branch, device, name, ahead, behind}], worktrees: [{path, head, state, note}]}` — repo is `"."` for the folder root; sent when a repository's divergences, worktrees or status view change |
 | `SettingsChanged` | `{keys}` |
 
 ## Security headers and guard

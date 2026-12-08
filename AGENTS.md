@@ -61,7 +61,7 @@ app/src/
   git/service/         unix only. mod (service, GitPeer), announce (repo list, RepoState,
                        removed repos), follow (fetch scheduling, backoff), refs (post-fetch
                        ref/HEAD follow policy), serve (upload-pack), worktrees (peer worktree
-                       create/remove, recovery),
+                       create, recovery),
                        fetch (init and fetch), helper (git-remote-synche), socket, pipe (stall
                        limit), command (locks, timeouts, environment), state (RepoState, refs
                        digest, worktree list), remotes (names), watch (HEAD and refs)

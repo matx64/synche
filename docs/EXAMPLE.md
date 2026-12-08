@@ -57,6 +57,36 @@ Any changes, edits, or deletions made to files within the `my-project` directory
 
 ---
 
+## Syncing a Git Repository
+
+If the synced folder contains a git repository, Synche syncs the repository itself — objects, branches, worktrees — alongside the working-tree files. The files still travel through the ordinary file engine (uncommitted edits included); nothing under `.git` is ever copied as a file. Both devices need **git 2.48 or newer**; Synche probes for it at startup and warns when it is missing.
+
+Continuing the example, clone a project into the shared folder on the laptop:
+
+```sh
+cd ~/Synche/my-project
+git clone https://github.com/example/project.git .
+```
+
+The desktop builds a repository of its own: Synche runs `git init` in the synced directory, fetches the objects and refs from the laptop over the Synche connection, and moves HEAD to the laptop's commit. After the files land, `git log` shows the project's history and `git status` is clean. From here on the two repositories stay in step on their own:
+
+- **A commit on the laptop** (`git commit`) reaches the desktop as a fast-forward of the same branch; `git log` there shows the new commit without touching the working tree (the files already arrived through the file engine).
+- **A branch switch on the laptop** (`git switch feature`) switches the desktop too. Synche moves refs only — never `git checkout` — so the working tree stays under the file engine's control; the index is refreshed afterwards.
+- **A linked worktree on the laptop** (`git worktree add -b render-branch render`) appears on the desktop at the same relative path, with the branch and its files. If the laptop later removes it, the desktop empties the directory through ordinary file deletes but keeps the worktree registered, flagged `not announced by peers` — Synche never removes a worktree on its own.
+- **A worktree can stay off the network on one device.** Mark it local-only in the GUI (the API call is `PUT /api/folders/{id}/worktrees/local` with body `{"path": "render", "local": true}`) or add to `config.toml` (read again at the next start), naming the worktree path and the folder's id (lowercase hex, as `GET /api/folders` returns it):
+
+  ```toml
+  [[folder.local_worktree]]
+  folder = "1a2b3c"
+  path = "render"
+  ```
+
+  A local-only worktree is not announced and its files never leave the device; unmarking publishes it again.
+- **If both devices commit to the same branch**, the branch diverges and Synche moves nothing on either side. The GUI lists the branch, the device and the ahead/behind counts (also in `GET /api/folders`, `repos[].diverged`, pushed as a `RepoStateChanged` event). Resolve as usual on one device — `git merge` or `git rebase` there — and the result fast-forwards the other.
+- **A `.env` file, or anything else `.gitignore` keeps out of git**, still syncs when a `.worktreeinclude` file at the repository root lists it (gitignore syntax). `.syncheignore` and config ignore patterns still win over it.
+
+---
+
 ## Configuration & CLI Flags
 
 Synche reads its settings from `config.toml` in the OS config dir, but ports and the
