@@ -23,13 +23,13 @@ Start the application from your terminal:
 synche
 ```
 
--   The Web GUI is available at **`http://localhost:42880`** and is reachable from the local machine only. To expose the GUI on your LAN, start Synche with `--http-bind 0.0.0.0` (or set `[http] bind` in `config.toml`) — the GUI is then reachable via the machine's IP addresses (e.g. `http://192.168.1.10:42880`), including addresses that appear after startup (VPN, Tailscale); accessing it by hostname (e.g. `machine.local`) stays blocked. Note that the web API has no authentication, so only expose it on a trusted network.
+-   The Web GUI is available at **`http://localhost:42880`** and is reachable from the local machine only. To expose the GUI on your LAN, start Synche with `--http-bind 0.0.0.0` (or set `[http] bind` in `config.toml`) — the GUI is then reachable via the machine's IP addresses (e.g. `http://192.168.1.10:42880`), including addresses that appear after startup (VPN, Tailscale); accessing it by hostname (e.g. `machine.local`) stays blocked. The API has no user accounts: mutating endpoints require a session cookie that only `synche open` can mint from the API token (see [API.md](API.md)); still, expose it only on a trusted network.
 -   Synche home directory is created by default at: `~/Synche` (Unix) or `C:\Users\<User>\Synche` (Windows).
 -   Stop the process with `Ctrl+C`.
 
 ### Firewall
 
-Peer-to-peer sync requires inbound traffic on `42881` (Presence/mDNS) and `42882` (Transport/TCP). The web GUI (`42880`) binds to `127.0.0.1` only, so it needs no firewall rule unless you expose it with `--http-bind`.
+Peer-to-peer sync requires inbound UDP traffic on `42882` (the sync transport, QUIC); LAN discovery speaks standard mDNS multicast (UDP 5353). The web GUI (`42880`) binds to `127.0.0.1` only, so it needs no firewall rule unless you expose it with `--http-bind`.
 
 ## 3. Configuration
 
@@ -39,4 +39,4 @@ On the first run, a `config.toml` file is created in the standard OS configurati
 -   **macOS**: `$HOME/Library/Application Support/synche`
 -   **Windows**: `%APPDATA%\synche`
 
-You can edit this file to configure the `home_path` and directories or manage everything in the Web GUI. Changes take effect immediately without restarting.
+You can edit this file to set `home_path`, ports, and network or device settings; folders and sharing are managed in the Web GUI. `config.toml` is read at startup — restart for file changes to take effect (changes made in the GUI apply immediately).

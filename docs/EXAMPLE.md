@@ -20,18 +20,9 @@ First, let's set up the shared directory on your laptop.
 
 Synche will create (if doesn't exist) a folder named `my-project` inside your Synche home directory (e.g., `~/Synche/my-project`).
 
-> **Alternative Method: Editing `config.toml`**
+> **Note: Folders and `config.toml`**
 >
-> You can also add the directory by editing your `config.toml` file directly. This is useful for advanced configuration.
->
-> **Laptop `config.toml`:**
-> ```toml
-> home_path = "/home/user/Synche" # Example path
->
-> # Add this block to sync the "my-project" directory.
-> [[directory]]
-> name = "my-project"
-> ```
+> Folders are not declared in `config.toml`; create them in the GUI or through the API (`POST /api/folders` — see [API.md](API.md)). A leftover 0.0.x `[[directory]]` entry is dropped with a warning and the folder is not synced.
 
 ### Step 2: Configure the Second Device (Desktop)
 
@@ -95,17 +86,19 @@ state location can also be overridden on the command line.
 ### CLI flags
 
 ```
-synche [OPTIONS]
+synche [OPTIONS] [COMMAND]
 
-  --config-dir <PATH>      Root directory for all Synche state (config, data, logs);
+  --config-dir <DIR>       Keep all state (config, data, logs) under DIR;
                            overrides the OS-default directories
-  --http-port <PORT>       Web GUI / HTTP API port (default 42880)
-  --presence-port <PORT>   mDNS presence/discovery port (default 42881)
-  --transport-port <PORT>  TCP peer-transport port (default 42882)
-  --http-bind <IP>         IP address the web GUI / HTTP API binds to
-                           (default 127.0.0.1)
+  --http-port <PORT>       Port for the web GUI and API (default 42880)
+  --sync-port <PORT>       UDP port for the sync transport (default 42882)
+  --http-bind <IP>         Address the web GUI binds to (default 127.0.0.1)
   -h, --help               Print usage
   -V, --version            Print the version and exit
+
+Subcommands:
+  open [--paste]           Open the web GUI in your browser and sign in
+  reset-identity           Replace this device's identity key (run while stopped)
 ```
 
 ### Configurable ports in `config.toml`
@@ -117,11 +110,7 @@ home_path = "/home/user/Synche"
 
 [ports]
 http = 42880
-presence = 42881
-transport = 42882
-
-[[directory]]
-name = "my-project"
+sync = 42882
 ```
 
 **Precedence:** CLI flag > `config.toml` > built-in default. Each port resolves
@@ -143,16 +132,18 @@ The default `127.0.0.1` keeps the GUI and API reachable from the local machine
 only. With an unspecified bind (`0.0.0.0`), the GUI is reachable via any of
 the machine's IP addresses — including VPN/Tailscale/DHCP addresses that
 appear after startup; hostnames (`machine.local`, MagicDNS) stay rejected.
-The API has no authentication — a non-loopback bind exposes it to the network
-and is logged as a warning.
+There are no user accounts: read-only endpoints answer without auth, and every
+mutating endpoint requires a session cookie that only `synche open` can mint
+from the API token (see [API.md](API.md)). A non-loopback bind is logged as
+a warning.
 
 ### Running two instances on one host
 
 Because `--config-dir` relocates *all* state (config, data, **and** the persistent
-`device_id`), you can run two fully independent instances on a single machine — useful
+device key), you can run two fully independent instances on a single machine — useful
 for testing. Give each a distinct config dir and a non-overlapping port set:
 
 ```sh
-synche --config-dir /tmp/synche-a --http-port 42880 --presence-port 42881 --transport-port 42882
-synche --config-dir /tmp/synche-b --http-port 52880 --presence-port 52881 --transport-port 52882
+synche --config-dir /tmp/synche-a --http-port 42880 --sync-port 42882
+synche --config-dir /tmp/synche-b --http-port 52880 --sync-port 52882
 ```
