@@ -218,12 +218,20 @@ export async function refreshFolders() {
   if (!list) return false;
   try {
     const data = await result.response.json();
+    const open = new Set();
     list
       .querySelectorAll('details[id^="dir-"]')
-      .forEach((el) => el.remove());
+      .forEach((el) => {
+        if (el.open) open.add(el.id);
+        el.remove();
+      });
     for (const dir of data.folders || []) {
       insertListItem(list, dirListItem(dir));
     }
+    open.forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.open = true;
+    });
     updateDirEmptyState(list);
     return true;
   } catch (err) {
