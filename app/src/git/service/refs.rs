@@ -411,7 +411,7 @@ pub(super) async fn apply(
     for _ in 0..PASSES {
         let local = read_local(tree, remote).await?;
         let fresh = matches!(local.head, Head::Unborn(_)) && local.branches.is_empty();
-        let ours = service.observe_head(&key, &local.head, fresh).await.0;
+        let ours = service.observe_head(&key, &local.head, fresh).await;
         let mut recorded = stored.clone();
         let disk: BTreeSet<String> = local.branches.keys().cloned().collect();
         for branch in service.remembered_branches(&key).difference(&disk) {
@@ -429,6 +429,8 @@ pub(super) async fn apply(
         let mut lost = false;
         let mut moved_head = false;
         let mut at_tip = false;
+        let mut checked_out_moved = false;
+        let mut latest = local.branches.clone();
         let peer_branch = head_branch(state);
         for (branch, tip) in &local.tips {
             let outcome = move_branch(
@@ -444,6 +446,11 @@ pub(super) async fn apply(
             match outcome {
                 BranchOutcome::Created | BranchOutcome::Moved => {
                     at_tip |= peer_branch == Some(branch.as_str());
+                    checked_out_moved |= matches!(
+                        &local.head,
+                        Head::Branch(name, _) | Head::Unborn(name) if name == branch
+                    );
+                    latest.insert(branch.clone(), tip.clone());
                 }
                 BranchOutcome::Current | BranchOutcome::Behind => {
                     at_tip |= peer_branch == Some(branch.as_str());
@@ -466,23 +473,25 @@ pub(super) async fn apply(
             Head::Unborn(_) => true,
         };
         let mut adopted = false;
-        if head_ready && state.head_stamp > ours {
-            match follow_head(tree, &state.head, &local.head, &head_now, &local.branches).await? {
-                HeadOutcome::Moved => {
-                    moved_head = true;
-                    adopted = true;
-                    diverged_head = false;
+        if let Some((ours, _)) = ours {
+            if head_ready && state.head_stamp > ours {
+                match follow_head(tree, &state.head, &local.head, &head_now, &latest).await? {
+                    HeadOutcome::Moved => {
+                        moved_head = true;
+                        adopted = true;
+                        diverged_head = false;
+                    }
+                    HeadOutcome::Adopted => {
+                        adopted = true;
+                        diverged_head = false;
+                    }
+                    HeadOutcome::Kept => {}
+                    HeadOutcome::Refused => diverged_head = true,
+                    HeadOutcome::Lost => lost = true,
                 }
-                HeadOutcome::Adopted => {
-                    adopted = true;
-                    diverged_head = false;
-                }
-                HeadOutcome::Kept => {}
-                HeadOutcome::Refused => diverged_head = true,
-                HeadOutcome::Lost => lost = true,
+            } else {
+                diverged_head &= !head_ready;
             }
-        } else {
-            diverged_head &= !head_ready;
         }
         if adopted {
             let (kind, name) = head_position(&state.head);
@@ -502,13 +511,11 @@ pub(super) async fn apply(
             }
         }
         let entry = head_commit(&local.head);
-        let now = if moved_head || adopted {
-            head_commit(&state.head)
-        } else {
-            head_commit(&head_now)
-        };
-        if now != entry {
-            tree.write(&["reset", "--mixed", "--quiet", "HEAD"]).await?;
+        if moved_head || adopted || checked_out_moved {
+            let head_after = read_head(tree).await?;
+            if head_commit(&head_after) != entry {
+                tree.write(&["reset", "--mixed", "--quiet", "HEAD"]).await?;
+            }
         }
         if !lost {
             break;

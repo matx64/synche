@@ -261,10 +261,10 @@ impl GitService {
         key: &RepoKey,
         head: &Head,
         fresh: bool,
-    ) -> ((u64, DeviceId), bool) {
+    ) -> Option<((u64, DeviceId), bool)> {
         let zero = DeviceId::from_bytes([0; 32]);
         if fresh {
-            return ((0, zero), false);
+            return Some(((0, zero), false));
         }
         let (kind, name) = super::refs::head_position(head);
         let stamped = self.store.git_stamp(key.0, &key.1).await.ok().flatten();
@@ -274,14 +274,16 @@ impl GitService {
                 (known_kind.as_str(), known_name.as_str()) != (kind, name)
             });
         if !moved {
-            return (
-                stamped.map_or((0, self.device), |(counter, device, ..)| {
+            return Some(
+                stamped.map_or(((0, self.device), false), |(counter, device, ..)| {
                     (
-                        counter.max(0) as u64,
-                        DeviceId::from_bytes(device.as_slice().try_into().unwrap_or([0; 32])),
+                        (
+                            counter.max(0) as u64,
+                            DeviceId::from_bytes(device.as_slice().try_into().unwrap_or([0; 32])),
+                        ),
+                        false,
                     )
                 }),
-                false,
             );
         }
         let counter = stamped
@@ -289,7 +291,7 @@ impl GitService {
             .map_or(0, |(counter, ..)| (*counter).max(0) as u64)
             .max(self.heard_counter(key))
             .saturating_add(1)
-            .min(i64::MAX as u64);
+            .min(i64::MAX as u64 - 1);
         if let Err(error) = self
             .store
             .set_git_stamp(
@@ -303,9 +305,9 @@ impl GitService {
             .await
         {
             tracing::warn!("could not store the head stamp: {error}");
-            return ((0, zero), true);
+            return None;
         }
-        ((counter, self.device), true)
+        Some(((counter, self.device), true))
     }
 
     async fn track_deleted_branches(
@@ -314,23 +316,25 @@ impl GitService {
         tree: &WorkTree,
         before: &BTreeSet<String>,
         now: &[String],
-        fresh: bool,
     ) {
         let current: BTreeSet<String> = now.iter().cloned().collect();
-        let remotes = self.store.git_remote_names().await.unwrap_or_default();
-        let announced = super::refs::announced_branches(tree, &remotes)
-            .await
-            .unwrap_or_default();
+        let remotes = match self.store.git_remote_names().await {
+            Ok(remotes) => remotes,
+            Err(error) => {
+                tracing::warn!("could not list the synche remotes: {error}");
+                return;
+            }
+        };
+        let announced = match super::refs::announced_branches(tree, &remotes).await {
+            Ok(announced) => announced,
+            Err(error) => {
+                tracing::warn!("could not list the tracked branches: {error}");
+                return;
+            }
+        };
         let Ok(recorded) = self.store.git_deleted(key.0, &key.1).await else {
             return;
         };
-        if before.is_empty() && !fresh {
-            for branch in announced.difference(&current) {
-                if let Err(error) = self.store.record_git_deleted(key.0, &key.1, branch).await {
-                    tracing::warn!("could not record a deleted branch: {error}");
-                }
-            }
-        }
         for branch in &recorded {
             let gone = current.contains(branch) || !announced.contains(branch);
             if gone && let Err(error) = self.store.forget_git_deleted(key.0, &key.1, branch).await {
@@ -357,7 +361,10 @@ impl GitService {
         #[cfg(test)]
         super::refs::holds::at(&format!("announce:{}", key.1)).await;
         let fresh = matches!(read.head, Head::Unborn(_)) && branches.is_empty();
-        read.head_stamp = self.observe_head(&key, &read.head, fresh).await.0;
+        let Some(stamp) = self.observe_head(&key, &read.head, fresh).await else {
+            return;
+        };
+        read.head_stamp = stamp.0;
         debug_assert!(
             fresh || read.head_stamp != (0, DeviceId::from_bytes([0; 32])),
             "a non-fresh frame carries the zero stamp"
@@ -368,7 +375,7 @@ impl GitService {
             .get(&key)
             .map(|local| local.branches.clone())
             .unwrap_or_default();
-        self.track_deleted_branches(&key, &tree, &before, &branches, fresh)
+        self.track_deleted_branches(&key, &tree, &before, &branches)
             .await;
         let mut repos = self.repos.locked();
         let Some(local) = repos.get_mut(&key) else {
