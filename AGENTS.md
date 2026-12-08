@@ -60,10 +60,11 @@ app/src/
   git/                 repo detection and boundaries, never-synced predicate, git version probe
   git/service/         unix only. mod (service, GitPeer), announce (repo list, RepoState,
                        removed repos), follow (fetch scheduling, backoff), refs (post-fetch
-                       ref/HEAD follow policy), serve (upload-pack),
+                       ref/HEAD follow policy), serve (upload-pack), worktrees (peer worktree
+                       create/remove, recovery),
                        fetch (init and fetch), helper (git-remote-synche), socket, pipe (stall
                        limit), command (locks, timeouts, environment), state (RepoState, refs
-                       digest), remotes (names), watch (HEAD and refs)
+                       digest, worktree list), remotes (names), watch (HEAD and refs)
   model/               FileInfo, Version, ReplicaRecord, compare/merge, hostile-peer rules
   util/                paths (RelativePath, conflict names, z-base-32 ids), hash (BLAKE3),
                        dirs (SyncheDirs), logging, sync (std lock accessors)
@@ -85,7 +86,8 @@ Dependency rule: `model`/`util` know nothing about the rest; `git` (detect, prob
 ### Git repositories (design §15)
 
 - `git::is_never_synced` (a `.git` path component) is the only lexical `.git` rule. `git::resolves_to` is the only reserved-name comparison, for `.git` (`git::is_dot_git`) and `.synche`: ASCII case-insensitive, folding U+017F to `s` and U+212A to `k`, and blind to the code points HFS+ ignores, on every platform. Never compare a peer or disk name to `".git"` or `".synche"` directly. `folder::is_permanently_excluded` adds `.synche/` at the folder root. A peer row it matches is a violation.
-- `git::within_boundary` / `git::boundary_kind`: a directory below the folder root whose `.git` file points at a linked worktree or a submodule is excluded as a whole, itself included. It is a device-local rule: `IgnoreRules::decide` applies it (rows are flagged, remote rows become `ignored` needs, never tombstones or violations, while the boundary stands; once it is gone the path rejoins sync like an un-ignored one), and `commit::check_ancestors` refuses to write or serve through it. The folder root is never a boundary, and a `.git` file pointing anywhere else (separate git dir) marks an ordinary repo.
+- `git::within_boundary` / `git::boundary_kind_under`: a directory below the folder root whose `.git` file points at a submodule, at a worktree rooted outside the folder, or anywhere else is excluded as a whole, itself included. A linked worktree whose `gitdir` resolves into a repository's own `.git/worktrees/<name>` under the same folder root is tracked and is NOT a boundary: its files sync through the file engine and it is announced in `RepoState.worktrees` (`git::service::state::worktree_list` parses `git worktree list --porcelain`; the tracked test is `git::tracked_worktree`). It is a device-local rule: `IgnoreRules::decide` applies it (rows are flagged, remote rows become `ignored` needs, never tombstones or violations, while the boundary stands; once it is gone the path rejoins sync like an un-ignored one), and `commit::check_ancestors` refuses to write or serve through it via `boundary_kind_under`. The folder root is never a boundary, and a `.git` file pointing anywhere else (separate git dir) marks an ordinary repo.
+- Worktrees (design §15.7): the follow applies announced worktrees after refs (`git::service::worktrees`): create with `git worktree add --relative-paths --no-checkout`, recover a files-first occupation through a temp add plus `worktree repair`, then `reset --mixed HEAD`. Rows under an announced-but-missing worktree path are held (`folder::needs::STATE_HELD`, deadline `FolderOptions::worktree_hold_ms`, 30 s) by `folder::apply::hold_for_worktree` and released by `folder::pull::release_worktree_holds`, which runs on the pull tick and after every batch; `reapply` drops the in-memory need first so the hold re-arms instead of vanishing. A worktree a peer dropped is removed only when the directory is gone, `status --porcelain` is empty, or only the `.git` pointer remains (`--force`); a dirty one stays and carries a `GitNote::WorktreeKeep` note until it is removed. A worktree marked local-only (`[[folder.local_worktree]]` config, `FolderCtx::local_worktrees`) is excluded from announcements, from the walk, and from serving rows (`apply` turns peer rows under it into ignored needs via `FolderCtx::local_worktree_covering`); unmarking releases what piled up and the conflict policy decides.
 - `git::probe` runs once at startup (git >= 2.48, 5 s timeout, any failure is `Missing` with a reason); the result reaches folder actors through `SupDeps::git` / `FolderOptions::git` (default: missing) and `/api/info`. Nothing is written under `.git` unless it is `Ready`, including the §9.4 `info/exclude` line.
 - Scans record the repo roots, worktrees and submodules they meet in `FolderCtx::repos()`. The watcher turns a `.git` entry appearing or disappearing into a hint for its parent directory.
 
@@ -127,7 +129,7 @@ Folder shares live in the store (`shares` table) and in each folder ctx (`set_sh
 - `unwrap` / `expect` on runtime paths: only for cases that cannot fail, as `expect("<why>")`; input, I/O and peer data return errors. A failing OS random source is an error too: fatal at startup (`KeyError::Entropy`), a 500 over HTTP.
 - Conflict copy names: `util::paths::conflict_file_name` / `is_conflict_file` / `conflict_origin`.
 - Content hash + signature retry: `util::hash`.
-- `.git` rules, `gitdir:` parsing, bare-repo detection and the git version: `git`.
+- `.git` rules, `gitdir:` parsing, bare-repo detection and the git version: `git`. The worktree porcelain parser: `git::service::state::worktree_list`.
 - Running git and its lock retries: `git::service::command`. Remote names: `git::service::remotes`.
 - Version compare/merge and the hostile-peer rules: `model`.
 - Replica record signatures: checked once, where a record enters (`store::VerifiedRecord::verify`). Stored records re-enter `model::Records` through `Store::stored_record` and `admit_attested`; only a `store` type implements `model::Attested`. `folder::apply` keeps one `Records` per batch and never verifies per row.
