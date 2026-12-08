@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use crate::config::RelayChoice;
 use crate::folder::{ApiCommand, FolderMsg, ResolveAction};
 use crate::http::HttpState;
@@ -107,6 +109,7 @@ pub fn routes(state: Arc<HttpState>) -> Router {
         .route("/api/folders/{id}/adopt", post(adopt_folder))
         .route("/api/folders/{id}/vouches/clear", post(clear_vouches))
         .route("/api/conflicts/resolve", post(resolve_conflict))
+        .route("/api/folders/{id}/worktrees/local", put(set_local_worktree))
         .route("/api/ticket/status", post(auth::ticket_status))
         .route("/api/settings", put(update_settings))
         .layer(middleware::from_fn(
@@ -349,33 +352,63 @@ async fn folders(State(state): State<Arc<HttpState>>) -> Response {
             .as_ref()
             .map(|ctx| ctx.git_divergences())
             .unwrap_or_default();
-        let repos: Vec<serde_json::Value> = divergences
-            .into_iter()
-            .map(|(repo, per_device)| {
-                let diverged: Vec<serde_json::Value> = per_device
-                    .into_iter()
-                    .flat_map(|(device, rows)| {
-                        let name = state.trust.device_name(&device);
-                        rows.into_iter().map(move |entry| {
-                            json!({
-                                "branch": entry.branch,
-                                "device": device_id_text(device),
-                                "name": name.clone(),
-                                "ahead": entry.ahead,
-                                "behind": entry.behind,
-                            })
+        let worktrees = ctx
+            .as_ref()
+            .map(|ctx| ctx.git_worktrees())
+            .unwrap_or_default();
+        let mut repos: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+        for (repo, per_device) in divergences {
+            let path = if repo.is_empty() {
+                ".".to_string()
+            } else {
+                repo
+            };
+            let diverged: Vec<serde_json::Value> = per_device
+                .into_iter()
+                .flat_map(|(device, rows)| {
+                    let name = state.trust.device_name(&device);
+                    rows.into_iter().map(move |entry| {
+                        json!({
+                            "branch": entry.branch,
+                            "device": device_id_text(device),
+                            "name": name.clone(),
+                            "ahead": entry.ahead,
+                            "behind": entry.behind,
                         })
                     })
-                    .collect();
-                let path = if repo.is_empty() {
-                    ".".to_string()
-                } else {
-                    repo
-                };
-                json!({ "path": path, "diverged": diverged })
-            })
-            .collect();
-        view["repos"] = json!(repos);
+                })
+                .collect();
+            repos.insert(path.clone(), json!({ "path": path, "diverged": diverged }));
+        }
+        for (repo, views) in worktrees {
+            let path = if repo.is_empty() {
+                ".".to_string()
+            } else {
+                repo
+            };
+            let entry = repos
+                .entry(path.clone())
+                .or_insert_with(|| json!({ "path": path, "diverged": [] }));
+            entry["worktrees"] = json!(
+                views
+                    .iter()
+                    .map(|view| {
+                        let mut row = json!({
+                            "path": view.path,
+                            "state": view.state.kind_text(),
+                        });
+                        if let Some(head) = &view.head {
+                            row["head"] = json!(head);
+                        }
+                        if let Some(note) = &view.note {
+                            row["note"] = json!(note);
+                        }
+                        row
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
+        view["repos"] = json!(repos.into_values().collect::<Vec<_>>());
         view["shares"] = json!(
             state
                 .store
@@ -525,6 +558,46 @@ async fn unshare_folder(
 struct AcceptOfferBody {
     name: String,
     merge_existing: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct LocalWorktreeBody {
+    path: String,
+    local: bool,
+}
+
+async fn set_local_worktree(
+    State(state): State<Arc<HttpState>>,
+    Path(id): Path<String>,
+    Json(body): Json<LocalWorktreeBody>,
+) -> Response {
+    let Some(folder) = parse_folder_id(&id) else {
+        return bad_request("id is not a folder id");
+    };
+    let (done, answer) = tokio::sync::oneshot::channel();
+    if state
+        .control
+        .send(SupCommand::SetLocalWorktree {
+            folder,
+            path: body.path,
+            local: body.local,
+            done,
+        })
+        .await
+        .is_err()
+    {
+        return supervisor_down();
+    }
+    match answer.await {
+        Ok(Ok(())) => ok_json(json!({ "folder": format!("{folder:x}"), "local": body.local })),
+        Ok(Err(message)) if message == "folder not found" => not_found(&message),
+        Ok(Err(message)) => bad_request(&message),
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "supervisor",
+            "the supervisor dropped the command",
+        ),
+    }
 }
 
 async fn accept_offer(

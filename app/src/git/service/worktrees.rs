@@ -1,0 +1,297 @@
+use super::command::{GitEnv, GitError, WorkTree};
+use super::fetch::SyncError;
+use super::state::note_key;
+use super::{GitService, RepoKey};
+use crate::folder::commit::check_ancestors;
+use crate::folder::{FolderCtx, GitNote, is_permanently_excluded};
+use crate::git::{RepoKind, repo_kind};
+use crate::net::messages::{Head, RepoState};
+use crate::util::paths::RelativePath;
+use crate::util::sync::MutexExt as _;
+use getrandom::fill as random_bytes;
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+const TMP_PREFIX: &str = "wt-";
+
+fn random_suffix() -> Result<String, getrandom::Error> {
+    let mut bytes = [0u8; 8];
+    random_bytes(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn target_of(head: &Head) -> Option<(String, bool)> {
+    match head {
+        Head::Branch(name, _) => Some((name.clone(), false)),
+        Head::Detached(oid) => Some((oid.clone(), true)),
+        Head::Unborn(_) => None,
+    }
+}
+
+fn refused(ctx: &FolderCtx, repo: &str, path: &RelativePath, why: &str) {
+    ctx.set_git_note(
+        GitNote::Worktree,
+        &note_key(repo, path.as_str()),
+        Some(format!("worktree not linked: {}: {why}", path.as_str())),
+    );
+}
+
+fn inside_repo(repo: &str, rel: &RelativePath) -> bool {
+    if repo.is_empty() {
+        return true;
+    }
+    match RelativePath::try_new(repo) {
+        Ok(repo) => rel.starts_with_dir(&repo) && rel.as_str() != repo.as_str(),
+        Err(_) => false,
+    }
+}
+
+fn target_allowed(ctx: &FolderCtx, repo: &str, rel: &RelativePath) -> Result<(), String> {
+    if crate::git::is_never_synced(rel) {
+        return Err("the path contains .git".to_string());
+    }
+    if is_permanently_excluded(rel) {
+        return Err("the path is permanently excluded".to_string());
+    }
+    if !inside_repo(repo, rel) {
+        return Err("the path is outside the announcing repository".to_string());
+    }
+    check_ancestors(&ctx.root, rel)?;
+    if std::fs::symlink_metadata(ctx.abs(rel)).is_ok_and(|meta| !meta.is_dir()) {
+        return Err(format!("{} is a symlink or not a directory", rel.as_str()));
+    }
+    Ok(())
+}
+
+async fn add_worktree(
+    tree: &WorkTree,
+    ctx: &FolderCtx,
+    repo: &str,
+    rel: &RelativePath,
+    target: &(String, bool),
+    at: &Path,
+) -> Result<(), GitError> {
+    let (reference, detach) = target;
+    let mut args: Vec<&str> = vec!["worktree", "add", "--relative-paths", "--no-checkout"];
+    if *detach {
+        args.push("--detach");
+    }
+    let text = at.to_string_lossy().into_owned();
+    args.push(&text);
+    args.push(reference);
+    match tree.write(&args).await {
+        Ok(_) => return Ok(()),
+        Err(error) => {
+            let occupied = std::fs::symlink_metadata(at).is_ok()
+                || error.to_string().contains("already exists");
+            if !occupied {
+                return Err(error);
+            }
+        }
+    }
+    if std::fs::symlink_metadata(at.join(".git")).is_ok() {
+        return Err(GitError::Failed(format!(
+            "{} already holds a .git entry",
+            text
+        )));
+    }
+    if let Err(why) = target_allowed(ctx, repo, rel) {
+        return Err(GitError::Failed(why));
+    }
+    let suffix = random_suffix().map_err(|error| GitError::Failed(error.to_string()))?;
+    let temp = ctx.tmp_dir().join(format!("{TMP_PREFIX}{suffix}"));
+    let _ = std::fs::create_dir_all(ctx.tmp_dir());
+    let mut recovery: Vec<&str> = vec!["worktree", "add", "--relative-paths", "--no-checkout"];
+    if *detach {
+        recovery.push("--detach");
+    }
+    let temp_text = temp.to_string_lossy().into_owned();
+    recovery.push(&temp_text);
+    recovery.push(reference);
+    if let Err(error) = tree.write(&recovery).await {
+        let _ = tree
+            .write(&["worktree", "remove", "--force", &temp_text])
+            .await;
+        let _ = tree.write(&["worktree", "prune"]).await;
+        return Err(error);
+    }
+    if let Err(why) = target_allowed(ctx, repo, rel) {
+        let _ = tree
+            .write(&["worktree", "remove", "--force", &temp_text])
+            .await;
+        let _ = tree.write(&["worktree", "prune"]).await;
+        return Err(GitError::Failed(why));
+    }
+    let placed = at.join(".git");
+    let moved = std::fs::rename(temp.join(".git"), &placed);
+    if moved.is_err() {
+        let _ = tree
+            .write(&["worktree", "remove", "--force", &temp_text])
+            .await;
+        let _ = tree.write(&["worktree", "prune"]).await;
+        return Err(GitError::Failed(format!(
+            "could not move the worktree pointer into {text}"
+        )));
+    }
+    let _ = std::fs::remove_dir(&temp);
+    if let Err(why) = target_allowed(ctx, repo, rel) {
+        let _ = std::fs::remove_file(&placed);
+        let _ = tree.write(&["worktree", "prune"]).await;
+        return Err(GitError::Failed(why));
+    }
+    if let Err(error) = tree
+        .write(&["worktree", "repair", "--relative-paths", &text])
+        .await
+    {
+        let _ = std::fs::remove_file(&placed);
+        let _ = tree.write(&["worktree", "prune"]).await;
+        return Err(error);
+    }
+    if repo_kind(at) != Some(RepoKind::LinkedWorktree) {
+        return Err(GitError::Failed("the worktree did not link".to_string()));
+    }
+    Ok(())
+}
+
+async fn refresh_index(at: &Path, env: &GitEnv, retries: &Arc<[Duration]>) {
+    let worktree = WorkTree::with_retries(at.to_path_buf(), env.clone(), retries.clone());
+    if let Err(error) = worktree
+        .write(&["reset", "--mixed", "--quiet", "HEAD"])
+        .await
+    {
+        tracing::debug!("worktree index refresh failed: {error}");
+    }
+}
+
+impl GitService {
+    pub(crate) fn announced_worktrees(&self, key: &RepoKey) -> Vec<String> {
+        self.peers
+            .locked()
+            .values()
+            .flat_map(|peer| peer.heard.get(key))
+            .flat_map(|heard| heard.state.worktrees.iter().map(|w| w.path.clone()))
+            .collect()
+    }
+
+    pub(crate) fn refresh_pending(&self, folder_id: crate::model::FolderId) {
+        let Some(ctx) = self.registry.get(folder_id) else {
+            return;
+        };
+        let mut paths = BTreeSet::new();
+        {
+            let peers = self.peers.locked();
+            for peer in peers.values() {
+                for (key, heard) in &peer.heard {
+                    if key.0 != folder_id {
+                        continue;
+                    }
+                    for worktree in &heard.state.worktrees {
+                        if let Ok(rel) = RelativePath::try_new(&worktree.path) {
+                            paths.insert(rel);
+                        }
+                    }
+                }
+            }
+        }
+        paths.retain(|rel| {
+            !ctx.is_local_worktree(rel)
+                && std::fs::symlink_metadata(ctx.abs(rel).join(".git")).is_err()
+        });
+        ctx.set_pending_worktrees(paths);
+    }
+
+    pub(super) async fn apply(
+        &self,
+        tree: &WorkTree,
+        ctx: &FolderCtx,
+        key: &RepoKey,
+        state: &RepoState,
+        env: &GitEnv,
+        retries: &Arc<[Duration]>,
+    ) -> Result<(), SyncError> {
+        let mut failed = false;
+        for worktree in &state.worktrees {
+            let Ok(rel) = RelativePath::try_new(&worktree.path) else {
+                continue;
+            };
+            if ctx.is_local_worktree(&rel) {
+                continue;
+            }
+            let Some((reference, detach)) = target_of(&worktree.head) else {
+                continue;
+            };
+            if let Err(why) = target_allowed(ctx, &key.1, &rel) {
+                refused(ctx, &key.1, &rel, &why);
+                self.track_refused(key, &rel);
+                continue;
+            }
+            self.forget_refused(ctx, key, &rel);
+            let abs = ctx.abs(&rel);
+            if repo_kind(&abs).is_some() {
+                self.clear_note(ctx, &key.1, rel.as_str());
+                continue;
+            }
+            match add_worktree(tree, ctx, &key.1, &rel, &(reference, detach), &abs).await {
+                Ok(()) => {
+                    refresh_index(&abs, env, retries).await;
+                    self.forget_refused(ctx, key, &rel);
+                }
+                Err(error) => {
+                    failed = true;
+                    refused(ctx, &key.1, &rel, &error.to_string());
+                }
+            }
+        }
+        let announced = self.announced_worktrees(key);
+        self.sweep_refused(ctx, key, &announced);
+        self.refresh_pending(ctx.spec.folder_id);
+        if failed {
+            return Err(SyncError::Worktree(key.1.clone()));
+        }
+        Ok(())
+    }
+
+    fn clear_note(&self, ctx: &FolderCtx, repo: &str, path: &str) {
+        ctx.set_git_note(GitNote::Worktree, &note_key(repo, path), None);
+    }
+
+    fn track_refused(&self, key: &RepoKey, rel: &RelativePath) {
+        self.refused
+            .locked()
+            .entry(key.clone())
+            .or_default()
+            .insert(rel.clone());
+    }
+
+    fn forget_refused(&self, ctx: &FolderCtx, key: &RepoKey, rel: &RelativePath) {
+        {
+            let mut map = self.refused.locked();
+            if let Some(paths) = map.get_mut(key) {
+                paths.remove(rel);
+                if paths.is_empty() {
+                    map.remove(key);
+                }
+            }
+        }
+        self.clear_note(ctx, &key.1, rel.as_str());
+    }
+
+    fn sweep_refused(&self, ctx: &FolderCtx, key: &RepoKey, announced: &[String]) {
+        let mut map = self.refused.locked();
+        let Some(paths) = map.get_mut(key) else {
+            return;
+        };
+        paths.retain(|rel| {
+            let still = announced.iter().any(|path| path == rel.as_str());
+            if !still {
+                ctx.set_git_note(GitNote::Worktree, &note_key(&key.1, rel.as_str()), None);
+            }
+            still
+        });
+        if paths.is_empty() {
+            map.remove(key);
+        }
+    }
+}

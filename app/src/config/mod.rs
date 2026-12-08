@@ -20,7 +20,7 @@ fn section_mut<'a>(doc: &'a mut DocumentMut, name: &str) -> &'a mut dyn TableLik
 const CONFIG_FILE: &str = "config.toml";
 const LEGACY_BAK_SUFFIX: &str = ".0.0.x.bak";
 
-const KNOWN_TOP_LEVEL: [&str; 7] = [
+const KNOWN_TOP_LEVEL: [&str; 8] = [
     "home_path",
     "ports",
     "http",
@@ -28,12 +28,14 @@ const KNOWN_TOP_LEVEL: [&str; 7] = [
     "revoked",
     "tailscale",
     "network",
+    "folder",
 ];
 const KNOWN_PORTS: [&str; 2] = ["sync", "http"];
 const LEGACY_PORTS: [&str; 2] = ["presence", "transport"];
 const KNOWN_HTTP: [&str; 1] = ["bind"];
 const KNOWN_TAILSCALE: [&str; 1] = ["auto_approve_same_user"];
 const KNOWN_NETWORK: [&str; 2] = ["relays", "mdns"];
+const KNOWN_FOLDER: [&str; 1] = ["local_worktree"];
 
 #[derive(Error, Debug)]
 pub enum ConfigError {
@@ -125,6 +127,13 @@ pub struct Config {
     pub tailscale_auto_approve: bool,
     pub relays: RelayChoice,
     pub lan_discovery: bool,
+    pub local_worktrees: Vec<LocalWorktree>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalWorktree {
+    pub folder: u128,
+    pub path: String,
 }
 
 #[derive(Debug)]
@@ -223,6 +232,58 @@ impl ConfigDoc {
             }
         }
         self.doc.remove("http");
+    }
+
+    pub fn set_local_worktree(&mut self, folder: u128, path: &str, on: bool) {
+        let folder_text = format!("{folder:x}");
+        {
+            let section = section_mut(&mut self.doc, "folder");
+            if !on {
+                if let Some(list) = section
+                    .get_mut("local_worktree")
+                    .and_then(Item::as_array_of_tables_mut)
+                {
+                    let position = list.iter().position(|entry| {
+                        entry.get("folder").and_then(Item::as_str) == Some(&folder_text)
+                            && entry.get("path").and_then(Item::as_str) == Some(path)
+                    });
+                    if let Some(position) = position {
+                        list.remove(position);
+                    }
+                }
+            } else {
+                let present = section
+                    .get("local_worktree")
+                    .and_then(Item::as_array_of_tables)
+                    .is_some_and(|list| {
+                        list.iter().any(|entry| {
+                            entry.get("folder").and_then(Item::as_str) == Some(&folder_text)
+                                && entry.get("path").and_then(Item::as_str) == Some(path)
+                        })
+                    });
+                if !present {
+                    let item = section
+                        .entry("local_worktree")
+                        .or_insert(Item::ArrayOfTables(toml_edit::ArrayOfTables::new()));
+                    if !item.is_array_of_tables() {
+                        *item = Item::ArrayOfTables(toml_edit::ArrayOfTables::new());
+                    }
+                    let list = item
+                        .as_array_of_tables_mut()
+                        .expect("a non-array local_worktree item was just replaced by an array");
+                    let mut table = Table::new();
+                    table.insert("folder", value(folder_text.clone()));
+                    table.insert("path", value(path));
+                    list.push(table);
+                }
+            }
+            if !section.is_empty() {
+                self.config.local_worktrees = local_worktree_list(&self.doc);
+                return;
+            }
+        }
+        self.doc.remove("folder");
+        self.config.local_worktrees = Vec::new();
     }
 
     pub fn add_device(
@@ -483,6 +544,7 @@ fn warn_unknown_keys(doc: &DocumentMut, warnings: &mut Vec<String>) {
         ("http", &KNOWN_HTTP[..]),
         ("tailscale", &KNOWN_TAILSCALE[..]),
         ("network", &KNOWN_NETWORK[..]),
+        ("folder", &KNOWN_FOLDER[..]),
     ] {
         let Some(item) = doc.get(table).and_then(Item::as_table) else {
             continue;
@@ -578,7 +640,30 @@ fn config_from_doc(doc: &DocumentMut) -> Result<Config, ConfigError> {
         tailscale_auto_approve,
         relays,
         lan_discovery,
+        local_worktrees: local_worktree_list(doc),
     })
+}
+
+fn local_worktree_list(doc: &DocumentMut) -> Vec<LocalWorktree> {
+    let Some(item) = doc.get("folder") else {
+        return Vec::new();
+    };
+    let Some(list) = item
+        .get("local_worktree")
+        .and_then(Item::as_array_of_tables)
+    else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|entry| {
+            let folder = entry
+                .get("folder")
+                .and_then(Item::as_str)
+                .and_then(|text| u128::from_str_radix(text, 16).ok())?;
+            let path = entry.get("path").and_then(Item::as_str)?.to_string();
+            Some(LocalWorktree { folder, path })
+        })
+        .collect()
 }
 
 fn device_list(doc: &DocumentMut) -> Result<Vec<TrustedDevice>, ConfigError> {

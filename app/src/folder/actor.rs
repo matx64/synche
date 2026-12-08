@@ -156,6 +156,7 @@ impl FolderActor {
                     self.drain_hints().await;
                     self.check_resets().await;
                     self.release_unblocked().await;
+                    self.release_worktree_holds().await;
                     self.retry_under_new_dirs().await;
                     self.dispatch_due_pulls();
                     self.retry_failed(None, false).await;

@@ -1,6 +1,7 @@
 use super::command::{GitEnv, GitError, WorkTree};
 use super::fetch::{self, HelperPaths, SyncError};
 use super::refs;
+use super::state::note_key;
 use super::{Backoff, GitDeps, GitService, helper, pipe, remotes, socket};
 use crate::util::sync::MutexExt;
 
@@ -16,8 +17,9 @@ use crate::git::GitCapability;
 use crate::identity::{DeviceKey, NoWhois, TrustStore, fresh_instance, now_unix_ms};
 use crate::model::{DeviceId, FolderId};
 use crate::net::codec::{self, TAG_GIT_OPEN, TAG_GIT_REPLY};
+use crate::net::git_port::GitPeer as _;
 use crate::net::messages::{
-    GitOpen, GitReply, GitService as Service, Head, ObjectFormat, RepoState,
+    GitOpen, GitReply, GitService as Service, Head, ObjectFormat, RepoState, WorktreeInfo,
 };
 use crate::net::registry::SessionSet;
 use crate::net::session::{SessionConfig, SessionDeps};
@@ -25,6 +27,7 @@ use crate::net::session_types::CloseSignal;
 use crate::net::sim::pair;
 use crate::net::transfer::STREAM_GIT;
 use crate::store::{Store, StoreLimits};
+use crate::util::paths::RelativePath;
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -41,6 +44,24 @@ const PRIVATE: FolderId = 0xB2;
 const ORPHANS: FolderId = 0xC3;
 const WAIT: Duration = Duration::from_secs(30);
 
+struct TestClock(std::sync::atomic::AtomicI64);
+
+impl TestClock {
+    fn start() -> Arc<Self> {
+        Arc::new(TestClock(std::sync::atomic::AtomicI64::new(0)))
+    }
+
+    fn advance(&self, ms: i64) {
+        self.0.fetch_add(ms, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl crate::folder::WallClock for TestClock {
+    fn now_ms(&self) -> i64 {
+        crate::identity::now_unix_ms() + self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 struct Device {
     id: DeviceId,
     root: PathBuf,
@@ -52,6 +73,7 @@ struct Device {
     exchange: Arc<LocalFolderExchange>,
     files: Arc<FolderFileServer>,
     git: Arc<GitService>,
+    clock: Arc<TestClock>,
     folders: Vec<FolderHandle>,
 }
 
@@ -68,6 +90,7 @@ impl Device {
             format!("home_path = \"{}\"\n", base.display()),
         )
         .expect("config");
+        let clock = TestClock::start();
         let key = DeviceKey::load_or_create(&data).await.expect("key");
         let store = Arc::new(
             Store::open(
@@ -96,7 +119,7 @@ impl Device {
             store: store.clone(),
             trust: trust.clone(),
             offers: Arc::new(Offers::default()),
-            clock: Arc::new(crate::folder::SystemClock),
+            clock: clock.clone(),
         });
         let files = Arc::new(FolderFileServer {
             store: store.clone(),
@@ -133,6 +156,7 @@ impl Device {
             exchange,
             files,
             git,
+            clock: clock.clone(),
             folders: Vec::new(),
         }
     }
@@ -158,6 +182,8 @@ impl Device {
             options: FolderOptions {
                 puller: Some(self.puller.clone()),
                 git: ready(),
+                worktree_hold_ms: 3_000,
+                clock: self.clock.clone(),
                 ..FolderOptions::default()
             },
             mailbox: 128,
@@ -166,6 +192,10 @@ impl Device {
             handle.ctx.set_shared(peer, true);
         }
         self.folders.push(handle);
+    }
+
+    fn advance_clock(&self, ms: i64) {
+        self.clock.advance(ms);
     }
 
     fn session_deps(&self) -> SessionDeps {
@@ -426,7 +456,8 @@ async fn quiet(x: &Device, y: &Device, repo: &str) -> bool {
     for (me, other) in [(x, y), (y, x)] {
         let key = (me.folders[0].ctx.spec.folder_id, repo.to_string());
         let tree = me.git.work_tree(me.root.join(repo));
-        let Ok((mut now, _)) = super::state::read_state(&tree, key.0, &key.1).await else {
+        let Ok((mut now, _, _)) = super::state::read_state(&tree, &me.folders[0].ctx, &key.1).await
+        else {
             return false;
         };
         let Ok(Some((counter, device, _, _))) = me.store.git_stamp(key.0, &key.1).await else {
@@ -459,7 +490,8 @@ async fn quiet(x: &Device, y: &Device, repo: &str) -> bool {
 async fn heard_catches(x: &Device, y: &Device, repo: &str) -> bool {
     let key = (x.folders[0].ctx.spec.folder_id, repo.to_string());
     let tree = y.git.work_tree(y.root.join(repo));
-    let Ok((mut now, _)) = super::state::read_state(&tree, key.0, &key.1).await else {
+    let Ok((mut now, _, _)) = super::state::read_state(&tree, &x.folders[0].ctx, &key.1).await
+    else {
         return false;
     };
     let Ok(Some((counter, device, _, _))) = y.store.git_stamp(key.0, &key.1).await else {
@@ -1210,7 +1242,7 @@ async fn transport(dir: &Path) {
         b.warning().contains("already configured")
     })
     .await;
-    assert_eq!(tracked("other"), Some(first));
+    assert_eq!(tracked("other"), Some(first.clone()));
     assert_eq!(tracked("main"), Some(ninth));
     git(&repo, &["remote", "remove", "alpha-box"]);
     eventually("the fetch resumes", || {
@@ -1534,6 +1566,289 @@ async fn transport(dir: &Path) {
     assert_eq!(b.ask(a.id, SHARED, "later").await, GitReply::NotARepo);
 
     refused_bootstraps(a.id, &b).await;
+
+    let worktrees_of = |dir: &std::path::Path| {
+        git(dir, &["worktree", "list", "--porcelain"])
+            .lines()
+            .filter_map(|line| line.strip_prefix("worktree "))
+            .map(str::to_string)
+            .collect::<Vec<String>>()
+    };
+    let bwt = b.root.join("wt");
+    eventually("an announced worktree exists on the peer", || {
+        std::fs::symlink_metadata(bwt.join(".git")).is_ok()
+            && symbolic(&bwt).as_deref() == Some("refs/heads/linked")
+            && oid(&bwt, "HEAD").as_ref() == Some(&first)
+            && std::fs::read_to_string(bwt.join("notes.txt")).is_ok_and(|content| content == "one")
+    })
+    .await;
+
+    until_quiet(&a, &b, "").await;
+    let repo_key = (SHARED, String::new());
+    let grove_tip = git(&a.root, &["rev-parse", "refs/heads/main"]);
+    let gate_follow = refs::holds::open(".");
+    let mut injected = a
+        .git
+        .repos
+        .locked()
+        .get(&repo_key)
+        .and_then(|local| local.state.clone())
+        .expect("the announced state");
+    injected.worktrees.push(WorktreeInfo {
+        path: "gtree".to_string(),
+        head: Head::Branch("grove".to_string(), grove_tip.clone()),
+    });
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !refs::holds::is_held(".") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out: the follow parks on the injected worktree"
+        );
+        b.git.received(&a.id, injected.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let gate_announce = refs::holds::open("announce:");
+    git(
+        &a.root,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--relative-paths",
+            "-b",
+            "grove",
+            "gtree",
+        ],
+    );
+    eventually("the announce read parks with the worktree", || {
+        refs::holds::is_held("announce:")
+    })
+    .await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let mut held = 0usize;
+    while held == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out: rows under the missing worktree are held"
+        );
+        held = b
+            .store
+            .needs_for_folder(SHARED)
+            .await
+            .expect("needs")
+            .into_iter()
+            .filter(|row| row.state == "held" && row.path.as_str().starts_with("gtree/"))
+            .count();
+        if held == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    let updated = commit_file(&a.root.join("gtree"), "notes.txt", "one two three");
+    let updated_size = std::fs::metadata(a.root.join("gtree/notes.txt"))
+        .expect("updated file")
+        .len();
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        let stored = b
+            .store
+            .needs_for_folder(SHARED)
+            .await
+            .expect("needs")
+            .into_iter()
+            .find(|row| row.state == "held" && row.path.as_str() == "gtree/notes.txt");
+        if stored.is_some_and(|row| row.target.size == updated_size) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out: a newer target replaces the held row"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let old = b.folders.remove(0);
+    old.shutdown().await;
+    b.add_folder(SHARED, b.root.clone(), "skipped/", Some(a.id));
+    assert!(
+        b.store
+            .needs_for_folder(SHARED)
+            .await
+            .expect("needs")
+            .iter()
+            .any(|row| row.state == "held" && row.path.as_str().starts_with("gtree/")),
+        "held rows survive the restart"
+    );
+    b.advance_clock(4_000);
+    eventually(
+        "the expired holdback applies the newer files without git",
+        || {
+            std::fs::symlink_metadata(b.root.join("gtree/notes.txt"))
+                .is_ok_and(|meta| meta.is_file())
+                && std::fs::read_to_string(b.root.join("gtree/notes.txt"))
+                    .is_ok_and(|content| content == "one two three")
+                && !b.root.join("gtree/.git").exists()
+        },
+    )
+    .await;
+    refs::holds::release(&gate_announce);
+    refs::holds::release(&gate_follow);
+    eventually("the worktree is repaired from the applied files", || {
+        std::fs::symlink_metadata(b.root.join("gtree/.git")).is_ok()
+            && symbolic(&b.root.join("gtree")).as_deref() == Some("refs/heads/grove")
+            && oid(&b.root.join("gtree"), "HEAD").as_ref() == Some(&updated)
+            && !b.root.join(".git/worktrees/gtree").exists()
+    })
+    .await;
+    until_quiet(&a, &b, "").await;
+
+    std::fs::create_dir_all(b.root.join("wt/kept")).expect("ignored directory");
+    std::fs::write(b.root.join("wt/kept/inner.txt"), "keep").expect("ignored file");
+    git(&a.root, &["worktree", "remove", "wt"]);
+    eventually(
+        "the dropped worktree's files empty through the file engine",
+        || {
+            std::fs::symlink_metadata(b.root.join("wt/.git")).is_ok()
+                && std::fs::symlink_metadata(b.root.join("wt/notes.txt")).is_err()
+        },
+    )
+    .await;
+    assert!(
+        worktrees_of(&b.root)
+            .iter()
+            .any(|path| path.ends_with("/wt")),
+        "the dropped worktree stays registered"
+    );
+    assert_eq!(
+        std::fs::read_to_string(b.root.join("wt/kept/inner.txt"))
+            .as_deref()
+            .ok(),
+        Some("keep"),
+        "the ignored file survives the drop"
+    );
+
+    until_quiet(&a, &b, "").await;
+    let evil_tip = git(&a.root, &["rev-parse", "refs/heads/main"]);
+    let outside = dir.join("outside");
+    std::fs::create_dir_all(&outside).expect("outside directory");
+    std::fs::create_dir_all(b.root.join("leafdir")).expect("leaf directory");
+    #[cfg(unix)]
+    {
+        let _ = std::fs::remove_file(b.root.join("esc"));
+        std::os::unix::fs::symlink(&outside, b.root.join("esc")).expect("symlink");
+        let _ = std::fs::remove_dir_all(b.root.join("leafdir"));
+        std::os::unix::fs::symlink(&outside, b.root.join("leafdir")).expect("leaf symlink");
+    }
+    let mut crafted = a
+        .git
+        .repos
+        .locked()
+        .get(&repo_key)
+        .and_then(|local| local.state.clone())
+        .expect("the announced state");
+    crafted.worktrees = vec![
+        WorktreeInfo {
+            path: "esc/wt".to_string(),
+            head: Head::Branch("main".to_string(), evil_tip.clone()),
+        },
+        WorktreeInfo {
+            path: ".git/x".to_string(),
+            head: Head::Branch("main".to_string(), evil_tip.clone()),
+        },
+        WorktreeInfo {
+            path: "leafdir".to_string(),
+            head: Head::Branch("main".to_string(), evil_tip.clone()),
+        },
+    ];
+    b.git.received(&a.id, crafted);
+    eventually("a symlinked ancestor path is refused", || {
+        b.folders[0]
+            .ctx
+            .git_note(crate::folder::GitNote::Worktree, &note_key("", "esc/wt"))
+            .is_some_and(|note| note.contains("symlink or not a directory"))
+    })
+    .await;
+    eventually("a symlinked worktree leaf is refused", || {
+        b.folders[0]
+            .ctx
+            .git_note(crate::folder::GitNote::Worktree, &note_key("", "leafdir"))
+            .is_some_and(|note| note.contains("symlink or not a directory"))
+    })
+    .await;
+    assert!(
+        std::fs::symlink_metadata(outside.join(".git")).is_err(),
+        "the symlinked leaf never reached the victim directory"
+    );
+    eventually("a .git component path is refused", || {
+        b.folders[0]
+            .ctx
+            .git_note(crate::folder::GitNote::Worktree, &note_key("", ".git/x"))
+            .is_some_and(|note| note.contains("path contains .git"))
+    })
+    .await;
+    assert!(
+        std::fs::symlink_metadata(b.root.join("esc/wt")).is_err(),
+        "the symlinked path never reached git"
+    );
+    assert!(
+        std::fs::symlink_metadata(b.root.join(".git/x")).is_err(),
+        "the .git path never reached git"
+    );
+    let restored = a
+        .git
+        .repos
+        .locked()
+        .get(&repo_key)
+        .and_then(|local| local.state.clone())
+        .expect("the announced state");
+    b.git.received(&a.id, restored);
+
+    until_quiet(&a, &b, "").await;
+    git(&a.root, &["worktree", "add", "--quiet", "pvt"]);
+    let pvt_tip = git(&a.root, &["rev-parse", "refs/heads/pvt"]);
+    let private_file = std::fs::read_to_string(a.root.join("pvt/notes.txt")).expect("pvt file");
+    eventually("the private worktree syncs to the peer", || {
+        std::fs::symlink_metadata(b.root.join("pvt/.git")).is_ok()
+            && std::fs::read_to_string(b.root.join("pvt/notes.txt"))
+                .is_ok_and(|content| content == private_file)
+    })
+    .await;
+    b.trust
+        .modify_config(|doc| doc.set_local_worktree(SHARED, "pvt", true))
+        .await
+        .expect("config");
+    b.folders[0]
+        .ctx
+        .set_local_worktrees(vec![RelativePath::try_new("pvt").expect("path")]);
+    until_quiet(&a, &b, "").await;
+    assert!(
+        std::fs::symlink_metadata(a.root.join("pvt/.git")).is_ok()
+            && std::fs::read_to_string(a.root.join("pvt/notes.txt"))
+                .is_ok_and(|content| content == private_file)
+            && worktrees_of(&a.root)
+                .iter()
+                .any(|path| path.ends_with("/pvt")),
+        "marking local-only leaves the peer's worktree alone"
+    );
+    assert!(
+        std::fs::symlink_metadata(b.root.join("pvt/.git")).is_ok()
+            && std::fs::read_to_string(b.root.join("pvt/notes.txt"))
+                .is_ok_and(|content| content == private_file),
+        "the local-only files survive"
+    );
+    b.trust
+        .modify_config(|doc| doc.set_local_worktree(SHARED, "pvt", false))
+        .await
+        .expect("config");
+    b.folders[0].ctx.set_local_worktrees(vec![]);
+    until_quiet(&a, &b, "").await;
+    assert!(
+        std::fs::symlink_metadata(a.root.join("pvt/.git")).is_ok()
+            && oid(&a.root.join("pvt"), "HEAD").as_ref() == Some(&pvt_tip)
+            && std::fs::symlink_metadata(b.root.join("pvt/.git")).is_ok()
+            && oid(&b.root.join("pvt"), "HEAD").as_ref() == Some(&pvt_tip),
+        "unmarking leaves both copies registered"
+    );
+
+    until_quiet(&a, &b, "").await;
 
     let mut c = Device::start(&dir.join("c"), &script, Path::new("/dev/null")).await;
     let orphan = c.root.join("orphan");

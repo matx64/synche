@@ -1,6 +1,8 @@
 use super::actor::FolderActor;
 use super::apply::{BatchState, IndexRow, copy_hash_of};
-use super::needs::{STATE_BLOCKED, STATE_COPY, STATE_FAILED, STATE_IGNORED, STATE_PULL};
+use super::needs::{
+    STATE_BLOCKED, STATE_COPY, STATE_FAILED, STATE_HELD, STATE_IGNORED, STATE_PULL,
+};
 use crate::folder::commit::{
     DeleteOutcome, check_ancestors, materialize_copy, materialize_symlink_copy, stage_symlink,
 };
@@ -466,6 +468,30 @@ impl FolderActor {
         let path = target.path.clone();
         let need = needs::new_row(path, STATE_IGNORED, target, None, self.wall_now_ms());
         bs.put_need(need);
+    }
+
+    pub(crate) fn hold_for_worktree(&mut self, target: &FileInfo, bs: &mut BatchState) -> bool {
+        let wall_now = self.wall_now_ms();
+        if let Some(existing) = self.needs.get_mut(&target.path)
+            && existing.row.state == STATE_HELD
+        {
+            if existing.row.next_retry_at <= wall_now {
+                return false;
+            }
+            existing.row.target = target.clone();
+            bs.put_need(existing.row.clone());
+            return true;
+        }
+        let mut need = needs::new_row(
+            target.path.clone(),
+            STATE_HELD,
+            target.clone(),
+            None,
+            wall_now,
+        );
+        need.next_retry_at = wall_now.saturating_add(self.options.worktree_hold_ms);
+        bs.put_need(need);
+        true
     }
 
     pub(crate) fn record_failed_need(

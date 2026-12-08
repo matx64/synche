@@ -10,6 +10,7 @@ mod serve;
 mod socket;
 mod state;
 mod watch;
+mod worktrees;
 
 #[cfg(test)]
 mod tests;
@@ -107,14 +108,25 @@ pub struct GitService {
     locks: Mutex<HashMap<RepoKey, Arc<TokioMutex<()>>>>,
     peers: Mutex<HashMap<DeviceId, Peer>>,
     grudges: Mutex<HashMap<(DeviceId, RepoKey), Failed>>,
+    refused: Mutex<
+        std::collections::BTreeMap<
+            RepoKey,
+            std::collections::BTreeSet<crate::util::paths::RelativePath>,
+        >,
+    >,
     sessions: Mutex<u64>,
     tasks: Mutex<Option<JoinSet<()>>>,
 }
 
 impl GitService {
     pub(super) fn forget_peer(self: &Arc<Self>, device: &DeviceId) {
+        let mut folders = Vec::new();
         for ctx in self.registry.all() {
             ctx.clear_device_git(*device);
+            folders.push(ctx.spec.folder_id);
+        }
+        for folder in folders {
+            self.refresh_pending(folder);
         }
     }
 
@@ -150,6 +162,7 @@ impl GitService {
             locks: Mutex::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
             grudges: Mutex::new(HashMap::new()),
+            refused: Mutex::new(std::collections::BTreeMap::new()),
             sessions: Mutex::new(0),
             tasks: Mutex::new(Some(JoinSet::new())),
         });

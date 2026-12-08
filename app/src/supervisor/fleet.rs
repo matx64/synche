@@ -1,6 +1,6 @@
 use crate::folder::pull_worker::PullWorker;
 use crate::folder::{
-    FolderHandle, FolderOptions, FolderRegistry, FolderSpec, SpawnArgs, WallClock,
+    FolderHandle, FolderMsg, FolderOptions, FolderRegistry, FolderSpec, SpawnArgs, WallClock,
 };
 use crate::git::GitCapability;
 use crate::identity::TrustStore;
@@ -40,6 +40,12 @@ pub enum SupCommand {
     },
     DeleteFolder {
         folder: u128,
+        done: oneshot::Sender<Result<(), String>>,
+    },
+    SetLocalWorktree {
+        folder: u128,
+        path: String,
+        local: bool,
         done: oneshot::Sender<Result<(), String>>,
     },
 }
@@ -240,6 +246,14 @@ async fn spawn_folder_actor(
         .shares_for(folder_id)
         .await
         .map_err(|e| e.to_string())?;
+    let local = deps
+        .trust
+        .local_worktrees()
+        .await
+        .into_iter()
+        .filter(|(folder, _)| *folder == folder_id)
+        .filter_map(|(_, path)| crate::util::paths::RelativePath::try_new(&path).ok())
+        .collect();
     let handle = crate::folder::spawn(SpawnArgs {
         spec: FolderSpec {
             folder_id,
@@ -261,6 +275,7 @@ async fn spawn_folder_actor(
         },
         mailbox: deps.mailbox,
     });
+    handle.ctx.set_local_worktrees(local);
     for peer in shares {
         handle.ctx.set_shared(peer, true);
     }
@@ -291,7 +306,48 @@ pub async fn handle_command(deps: &SupDeps, fleet: &mut Fleet, command: SupComma
             let outcome = delete_folder(deps, fleet, folder).await;
             let _ = done.send(outcome);
         }
+        SupCommand::SetLocalWorktree {
+            folder,
+            path,
+            local,
+            done,
+        } => {
+            let outcome = set_local_worktree(deps, fleet, folder, &path, local).await;
+            let _ = done.send(outcome);
+        }
     }
+}
+
+async fn set_local_worktree(
+    deps: &SupDeps,
+    fleet: &Fleet,
+    folder: u128,
+    path: &str,
+    local: bool,
+) -> Result<(), String> {
+    let relative = crate::util::paths::RelativePath::try_new(path).map_err(|e| e.to_string())?;
+    if deps.registry.get(folder).is_none() {
+        return Err("folder not found".to_string());
+    }
+    deps.trust
+        .modify_config(|doc| doc.set_local_worktree(folder, relative.as_str(), local))
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(handle) = fleet.handles.get(&folder) else {
+        return Ok(());
+    };
+    let paths: Vec<crate::util::paths::RelativePath> = deps
+        .trust
+        .local_worktrees()
+        .await
+        .into_iter()
+        .filter(|(id, _)| *id == folder)
+        .filter_map(|(_, path)| crate::util::paths::RelativePath::try_new(&path).ok())
+        .collect();
+    handle.ctx.set_local_worktrees(paths);
+    handle.ctx.push_hints(true, []);
+    let _ = handle.msgs.try_send(FolderMsg::Rescan);
+    Ok(())
 }
 
 async fn reload_home(deps: &SupDeps, fleet: &mut Fleet, path: PathBuf) -> Result<(), String> {

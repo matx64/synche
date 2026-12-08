@@ -24,7 +24,7 @@ use crate::git::{GitCapability, Repo};
 use crate::model::{DeviceId, FolderId};
 use crate::util::paths::RelativePath;
 use crate::util::sync::{MutexExt, RwLockExt};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
@@ -175,19 +175,55 @@ pub struct FolderCtx {
     pub shared_with: StdRwLock<HashSet<DeviceId>>,
     hints: StdMutex<HintBuffer>,
     repos: StdRwLock<Vec<Repo>>,
+    local_worktrees: StdRwLock<Arc<[RelativePath]>>,
+    pending_worktrees: StdMutex<BTreeSet<RelativePath>>,
+    git_worktrees: StdMutex<BTreeMap<String, Vec<WorktreeView>>>,
     git_notes: StdMutex<BTreeMap<(GitNote, String), String>>,
     git_divergences: StdMutex<BTreeMap<String, BTreeMap<DeviceId, Vec<BranchDivergence>>>>,
     watch_limit: AtomicBool,
     changes: std::sync::OnceLock<tokio_watch::Sender<u64>>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeState {
+    Synced,
+    Pending,
+    Local,
+    Outside,
+}
+
+impl WorktreeState {
+    pub fn kind_text(&self) -> &'static str {
+        match self {
+            WorktreeState::Synced => "synced",
+            WorktreeState::Pending => "pending",
+            WorktreeState::Local => "local",
+            WorktreeState::Outside => "outside",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeView {
+    pub path: String,
+    pub head: Option<String>,
+    pub state: WorktreeState,
+    pub note: Option<String>,
+}
+
 const HINT_PATH_CAP: usize = 4096;
+
+pub(crate) fn covers_local_worktree(list: &[RelativePath], path: &RelativePath) -> bool {
+    list.iter()
+        .any(|root| path == root || path.starts_with_dir(root))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GitNote {
     Removed,
     Fetch,
     Head,
+    Worktree,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -227,6 +263,9 @@ impl FolderCtx {
             shared_with: StdRwLock::new(HashSet::new()),
             hints: StdMutex::new(HintBuffer::default()),
             repos: StdRwLock::new(Vec::new()),
+            local_worktrees: StdRwLock::new(Vec::new().into()),
+            pending_worktrees: StdMutex::new(BTreeSet::new()),
+            git_worktrees: StdMutex::new(BTreeMap::new()),
             git_notes: StdMutex::new(BTreeMap::new()),
             git_divergences: StdMutex::new(BTreeMap::new()),
             watch_limit: AtomicBool::new(false),
@@ -290,6 +329,79 @@ impl FolderCtx {
         if changed {
             self.notify_changed();
         }
+    }
+
+    pub fn git_note(&self, kind: GitNote, key: &str) -> Option<String> {
+        self.git_notes
+            .locked()
+            .get(&(kind, key.to_string()))
+            .cloned()
+    }
+
+    pub fn set_local_worktrees(&self, paths: Vec<RelativePath>) {
+        let mut next: Vec<RelativePath> = paths;
+        next.sort();
+        next.dedup();
+        let changed = self.local_worktrees.reading().iter().ne(next.iter());
+        if changed {
+            *self.local_worktrees.writing() = next.into();
+            self.notify_changed();
+        }
+    }
+
+    pub fn local_worktrees(&self) -> Arc<[RelativePath]> {
+        self.local_worktrees.reading().clone()
+    }
+
+    pub fn is_local_worktree(&self, path: &RelativePath) -> bool {
+        covers_local_worktree(&self.local_worktrees.reading(), path)
+    }
+
+    pub fn set_pending_worktrees(&self, paths: BTreeSet<RelativePath>) {
+        let mut pending = self.pending_worktrees.locked();
+        if *pending != paths {
+            *pending = paths;
+            drop(pending);
+            self.notify_changed();
+        }
+    }
+
+    pub fn pending_worktree_covering(&self, path: &RelativePath) -> bool {
+        self.pending_worktrees
+            .locked()
+            .iter()
+            .any(|root| path == root || path.starts_with_dir(root))
+    }
+
+    pub fn pending_worktrees(&self) -> BTreeSet<RelativePath> {
+        self.pending_worktrees.locked().clone()
+    }
+
+    pub fn set_git_worktrees(&self, repo: &str, views: Vec<WorktreeView>) {
+        let changed = {
+            let mut all = self.git_worktrees.locked();
+            match all.get(repo) {
+                Some(current) if *current == views => false,
+                _ => {
+                    all.insert(repo.to_string(), views);
+                    true
+                }
+            }
+        };
+        if changed {
+            self.notify_changed();
+        }
+    }
+
+    pub fn clear_git_worktrees(&self, repo: &str) {
+        let changed = self.git_worktrees.locked().remove(repo).is_some();
+        if changed {
+            self.notify_changed();
+        }
+    }
+
+    pub fn git_worktrees(&self) -> BTreeMap<String, Vec<WorktreeView>> {
+        self.git_worktrees.locked().clone()
     }
 
     pub fn git_divergences(&self) -> BTreeMap<String, BTreeMap<DeviceId, Vec<BranchDivergence>>> {
@@ -441,6 +553,7 @@ pub struct FolderOptions {
     pub puller: Option<Arc<dyn Puller>>,
     pub holdoff: Arc<AtomicBool>,
     pub git: GitCapability,
+    pub worktree_hold_ms: i64,
 }
 
 impl Default for FolderOptions {
@@ -454,6 +567,7 @@ impl Default for FolderOptions {
             puller: None,
             holdoff: Arc::new(AtomicBool::new(false)),
             git: GitCapability::default(),
+            worktree_hold_ms: needs::WORKTREE_HOLD_MS,
         }
     }
 }

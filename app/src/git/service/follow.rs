@@ -89,7 +89,7 @@ enum Next {
 impl GitService {
     pub(super) fn heard(&self, device: &DeviceId, state: RepoState) {
         let key = (state.folder_id, state.repo.clone());
-        let serial = {
+        let (folder, running, serial) = {
             let mut peers = self.peers.locked();
             let Some(peer) = peers.get_mut(device) else {
                 return;
@@ -112,13 +112,16 @@ impl GitService {
                 heard.poke.send_replace(());
             }
             heard.done = false;
-            if heard.running {
-                return;
+            let (folder, running, serial) = (key.0, heard.running, peer.serial);
+            if !running {
+                heard.running = true;
             }
-            heard.running = true;
-            peer.serial
+            (folder, running, serial)
         };
-        self.start_fetching(*device, serial, key);
+        self.refresh_pending(folder);
+        if !running {
+            self.start_fetching(*device, serial, key);
+        }
     }
 
     pub(super) fn announced(&self, key: &RepoKey) -> bool {
@@ -198,7 +201,9 @@ impl GitService {
             Err(error) => {
                 let blocked = matches!(
                     error,
-                    SyncError::Git(GitError::Locked { ran: false }) | SyncError::RemoteTaken(_)
+                    SyncError::Git(GitError::Locked { ran: false })
+                        | SyncError::RemoteTaken(_)
+                        | SyncError::Worktree(_)
                 );
                 let now = Instant::now();
                 let mut grudges = self.grudges.locked();
@@ -344,6 +349,8 @@ impl GitService {
             fetch::fetch(&tree, &url, &remote, &self.helper).await?;
         }
         refs::apply(&tree, &ctx, self, *device, &remote, &state).await?;
+        self.apply(&tree, &ctx, key, &state, &self.env, &self.lock_retries)
+            .await?;
         Ok(())
     }
 
@@ -377,6 +384,10 @@ impl GitService {
                 Some(format!("{error} in {place}"))
             }
             Err(error @ SyncError::RemoteTaken(_)) => Some(format!("{error} in {place}")),
+            Err(SyncError::Worktree(_)) => {
+                tracing::debug!("a worktree of {place:?} is not linked yet; retrying");
+                return;
+            }
             Err(error) => {
                 tracing::warn!("fetch into {place:?} failed: {error}");
                 return;

@@ -1,7 +1,8 @@
 use super::SupDeps;
 use crate::discovery::Source;
+use crate::folder::WorktreeView;
 use crate::folder::serve::Offers;
-use crate::http::{RepoDivergence, SseEvent};
+use crate::http::{RepoDivergence, RepoWorktree, SseEvent};
 use crate::identity::now_unix_ms;
 use crate::model::DeviceId;
 use crate::net::session_types::CloseSignal;
@@ -41,6 +42,7 @@ pub(super) async fn observe(
     let mut folder_errors: HashMap<u128, Vec<String>> = HashMap::new();
     let mut conflicts: HashMap<u128, Vec<String>> = HashMap::new();
     let mut repo_divergences: HashMap<u128, BTreeMap<String, Vec<RepoDivergence>>> = HashMap::new();
+    let mut repo_worktrees: HashMap<u128, BTreeMap<String, Vec<RepoWorktree>>> = HashMap::new();
     let mut tick: u32 = 0;
     loop {
         tokio::select! {
@@ -172,7 +174,15 @@ pub(super) async fn observe(
                     .ok();
             }
             *previous = errors_now;
-            update_repo_events(&deps, id, ctx.clone(), &mut repo_divergences, &events).await;
+            update_repo_events(
+                &deps,
+                id,
+                ctx.clone(),
+                &mut repo_divergences,
+                &mut repo_worktrees,
+                &events,
+            )
+            .await;
             if tick.is_multiple_of(CONFLICT_TICKS) {
                 update_conflict_events(&deps, id, &mut conflicts, &events).await;
             }
@@ -245,14 +255,15 @@ async fn update_repo_events(
     deps: &SupDeps,
     folder: u128,
     ctx: Arc<crate::folder::FolderCtx>,
-    known: &mut HashMap<u128, BTreeMap<String, Vec<RepoDivergence>>>,
+    divergences: &mut HashMap<u128, BTreeMap<String, Vec<RepoDivergence>>>,
+    worktrees: &mut HashMap<u128, BTreeMap<String, Vec<RepoWorktree>>>,
     events: &tokio::sync::broadcast::Sender<SseEvent>,
 ) {
     let mut current: BTreeMap<String, Vec<RepoDivergence>> = BTreeMap::new();
     for (repo, per_device) in ctx.git_divergences() {
         let mut rows: Vec<RepoDivergence> = Vec::new();
-        for (device, divergences) in per_device {
-            for row in divergences {
+        for (device, rows_of) in per_device {
+            for row in rows_of {
                 rows.push(RepoDivergence {
                     branch: row.branch,
                     device: device_id_text(device),
@@ -265,11 +276,28 @@ async fn update_repo_events(
         rows.sort_by(|a, b| (&a.branch, &a.device).cmp(&(&b.branch, &b.device)));
         current.insert(repo, rows);
     }
-    let previous = known.entry(folder).or_default();
-    let touched: std::collections::BTreeSet<&String> =
-        previous.keys().chain(current.keys()).collect();
+    let mut current_worktrees: BTreeMap<String, Vec<RepoWorktree>> = BTreeMap::new();
+    for (repo, views) in ctx.git_worktrees() {
+        let rows: Vec<RepoWorktree> = views
+            .into_iter()
+            .map(|view| RepoWorktree::of(&view))
+            .collect();
+        if !rows.is_empty() {
+            current_worktrees.insert(repo, rows);
+        }
+    }
+    let known = divergences.entry(folder).or_default();
+    let known_worktrees = worktrees.entry(folder).or_default();
+    let touched: std::collections::BTreeSet<&String> = known
+        .keys()
+        .chain(current.keys())
+        .chain(known_worktrees.keys())
+        .chain(current_worktrees.keys())
+        .collect();
     for repo in touched {
-        if previous.get(repo) == current.get(repo) {
+        let diverged_unchanged = known.get(repo) == current.get(repo);
+        let worktrees_unchanged = known_worktrees.get(repo) == current_worktrees.get(repo);
+        if diverged_unchanged && worktrees_unchanged {
             continue;
         }
         let _ = events
@@ -277,10 +305,23 @@ async fn update_repo_events(
                 folder: format!("{folder:x}"),
                 repo: place(repo),
                 diverged: current.get(repo).cloned().unwrap_or_default(),
+                worktrees: current_worktrees.get(repo).cloned().unwrap_or_default(),
             })
             .ok();
     }
-    *previous = current;
+    *known = current;
+    *known_worktrees = current_worktrees;
+}
+
+impl RepoWorktree {
+    fn of(view: &WorktreeView) -> RepoWorktree {
+        RepoWorktree {
+            path: view.path.clone(),
+            head: view.head.clone(),
+            state: view.state.kind_text().to_string(),
+            note: view.note.clone(),
+        }
+    }
 }
 
 pub fn folder_state_text(state: &crate::folder::FolderStateKind) -> String {

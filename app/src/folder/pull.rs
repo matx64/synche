@@ -2,7 +2,7 @@ use crate::folder::apply::{BatchState, Compared, IndexRow, map_compare};
 use crate::folder::author::Recheck;
 use crate::folder::commit::{self, check_ancestors, materialize_copy, prepare_staged};
 use crate::folder::needs::{
-    self, NeedRow, STATE_BLOCKED, STATE_COPY, STATE_FAILED, STATE_PULL, TrackedNeed,
+    self, NeedRow, STATE_BLOCKED, STATE_COPY, STATE_FAILED, STATE_HELD, STATE_PULL, TrackedNeed,
 };
 use crate::folder::sys::lstat;
 use crate::model::DeviceId;
@@ -483,6 +483,26 @@ impl FolderActor {
             if self.c3_blocked(&target.path, &target.version, &bs).await {
                 continue;
             }
+            self.reapply(target).await;
+        }
+    }
+
+    pub(crate) async fn release_worktree_holds(&mut self) {
+        if self.state.paused() {
+            return;
+        }
+        let wall_now = self.wall_now_ms();
+        let due: Vec<FileInfo> = self
+            .needs
+            .values()
+            .filter(|tracked| tracked.row.state == STATE_HELD)
+            .filter(|tracked| {
+                tracked.row.next_retry_at <= wall_now
+                    || !self.ctx.pending_worktree_covering(&tracked.row.path)
+            })
+            .map(|tracked| tracked.row.target.clone())
+            .collect();
+        for target in due {
             self.reapply(target).await;
         }
     }

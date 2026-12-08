@@ -79,7 +79,7 @@ pub fn within_boundary(
         let boundary = *cache
             .entries
             .entry(current.clone())
-            .or_insert_with(|| boundary_kind(&current).is_some());
+            .or_insert_with(|| boundary_kind_under(root, &current).is_some());
         if boundary {
             return true;
         }
@@ -92,6 +92,82 @@ pub fn boundary_kind(dir: &Path) -> Option<RepoKind> {
     std::fs::symlink_metadata(dir)
         .is_ok_and(|meta| meta.is_dir())
         .then_some(kind)
+}
+
+pub fn boundary_kind_under(root: &Path, dir: &Path) -> Option<RepoKind> {
+    match boundary_kind(dir) {
+        Some(RepoKind::LinkedWorktree) if tracked_worktree(root, dir) => None,
+        other => other,
+    }
+}
+
+pub fn tracked_worktree(root: &Path, dir: &Path) -> bool {
+    if repo_kind(dir) != Some(RepoKind::LinkedWorktree) {
+        return false;
+    }
+    let Some(target) = gitdir_target(dir) else {
+        return false;
+    };
+    let common = normalize(&target);
+    let total = common.components().count();
+    if total < 3 {
+        return false;
+    }
+    let mut parts = common.components().skip(total - 3);
+    let parent = parts.next();
+    let worktrees = parts.next();
+    let name = parts.next();
+    match (parent, worktrees, name) {
+        (Some(parent), Some(worktrees), Some(_)) => {
+            if worktrees.as_os_str() != OsStr::new("worktrees")
+                || parent.as_os_str() == OsStr::new("modules")
+            {
+                return false;
+            }
+        }
+        _ => return false,
+    }
+    let mut common_dir = PathBuf::new();
+    for component in common.components().take(total - 2) {
+        common_dir.push(component.as_os_str());
+    }
+    let Ok(rest) = common_dir.strip_prefix(root) else {
+        return false;
+    };
+    let mut current = root.to_path_buf();
+    let mut depth = 0usize;
+    for component in rest.components() {
+        current.push(component);
+        depth += 1;
+        if !std::fs::symlink_metadata(&current).is_ok_and(|meta| meta.is_dir()) {
+            return false;
+        }
+        if boundary_kind(&current).is_some() {
+            return false;
+        }
+    }
+    if depth < 1 || !current.file_name().is_some_and(is_dot_git) {
+        return false;
+    }
+    let repo = match current.parent() {
+        Some(repo) => repo.to_path_buf(),
+        None => return false,
+    };
+    repo_kind(&repo) == Some(RepoKind::Repository)
+}
+
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 pub fn repo_kind(dir: &Path) -> Option<RepoKind> {

@@ -106,7 +106,7 @@ pub fn check_ancestors(root: &Path, rel: &RelativePath) -> Result<(), String> {
         if crate::git::is_bare_repository(&current) {
             return Err(format!("bare repository at {}", current.display()));
         }
-        if crate::git::boundary_kind(&current).is_some() {
+        if crate::git::boundary_kind_under(root, &current).is_some() {
             return Err(format!("repository boundary at {}", current.display()));
         }
     }
