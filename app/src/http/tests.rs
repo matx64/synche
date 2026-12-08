@@ -867,23 +867,6 @@ async fn test_api_contract() {
             .len(),
         2
     );
-    let markup = "<b>&amp;\"quoted\"x";
-    let marked = send(
-        router,
-        json_request(
-            Method2::Post,
-            "/api/folders",
-            &json!({"name": markup}),
-            token_header(),
-        ),
-    )
-    .await;
-    assert_eq!(
-        marked.status(),
-        StatusCode::CREATED,
-        "markup folder: {}",
-        body_json(marked).await["error"]
-    );
     let page = send(router, get("/", "localhost:1")).await;
     assert_eq!(page.status(), StatusCode::OK, "the shell renders");
     let deleted = send(

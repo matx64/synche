@@ -112,10 +112,9 @@ function renderOverview() {
       `Version ${info.version}`;
 
     const git = document.getElementById('overview-git');
-    git.classList.remove('git-ok', 'git-missing');
+    git.classList.remove('git-missing');
     if (info.git && info.git.supported) {
       git.textContent = `git ${info.git.version || 'available'}. Repositories sync between devices.`;
-      git.classList.add('git-ok');
     } else {
       git.textContent = 'git is not available. Folders sync files only.';
       git.classList.add('git-missing');
@@ -148,6 +147,14 @@ function renderOffers() {
 function renderFolders() {
   const container = document.getElementById('folder-list');
   if (!container) return;
+  const active = document.activeElement;
+  if (
+    active &&
+    container.contains(active) &&
+    (active.closest('form') || active.tagName === 'SELECT')
+  ) {
+    return;
+  }
   const itemsEl = container.querySelector('.list-items');
   const emptyEl = container.querySelector('.empty-state');
   const open = new Set();
@@ -160,10 +167,7 @@ function renderFolders() {
   for (const folder of cache.folders) {
     if (!open.has(String(folder.id))) continue;
     const el = itemsEl.querySelector(`details[data-folder-id="${folder.id}"]`);
-    if (el) {
-      el.open = true;
-      loadFolderErrors(folder.id);
-    }
+    if (el) el.open = true;
   }
   if (emptyEl) emptyEl.hidden = cache.folders.length > 0;
 }
@@ -228,6 +232,7 @@ export async function refreshDevices() {
   cache.pending = data.pending || [];
   cache.nearby = data.nearby || [];
   renderDevices();
+  renderFolders();
   renderOverview();
 }
 
@@ -406,11 +411,19 @@ async function submitHome(form) {
 }
 
 async function submitNetwork(form) {
-  const body = {
-    relays: form.elements['relays'].value.trim(),
-    lan_discovery: form.elements['lan-discovery'].checked,
-    tailscale_auto_approve: form.elements['tailscale-approve'].checked,
-  };
+  if (!cache.settings) return;
+  const body = {};
+  const relays = form.elements['relays'].value.trim();
+  if (relays !== cache.settings.relays) body.relays = relays;
+  const lanDiscovery = form.elements['lan-discovery'].checked;
+  if (lanDiscovery !== (cache.settings.lan_discovery === true)) {
+    body.lan_discovery = lanDiscovery;
+  }
+  const autoApprove = form.elements['tailscale-approve'].checked;
+  if (autoApprove !== (cache.settings.tailscale_auto_approve === true)) {
+    body.tailscale_auto_approve = autoApprove;
+  }
+  if (Object.keys(body).length === 0) return;
   const submitBtn = form.querySelector('button[type="submit"]');
   submitBtn.disabled = true;
   const result = await requestApi(
@@ -553,6 +566,28 @@ async function deleteFolder(id) {
   return true;
 }
 
+async function clearVouches(id) {
+  const result = await requestApi(
+    `/api/folders/${encodeURIComponent(id)}/vouches/clear`,
+    { method: 'POST' },
+    {
+      expectedStatus: 200,
+      inlineError: document.getElementById('confirm-error'),
+      statusMessages: {
+        400: 'This folder id is not valid.',
+        404: 'This folder is already gone.',
+        500: 'Could not clear the vouches.',
+      },
+    },
+  );
+  if (!result.ok) return false;
+  const data = await jsonOf(result);
+  if (data) {
+    showToast(data.removed === 1 ? 'Cleared 1 vouch.' : `Cleared ${data.removed} vouches.`);
+  }
+  return true;
+}
+
 async function runAction(btn) {
   const ds = btn.dataset;
   switch (ds.action) {
@@ -636,7 +671,7 @@ async function runAction(btn) {
     }
     case 'rescan-folder': {
       btn.disabled = true;
-      await requestApi(
+      const result = await requestApi(
         `/api/folders/${encodeURIComponent(ds.folderId)}/rescan`,
         { method: 'POST' },
         {
@@ -648,7 +683,10 @@ async function runAction(btn) {
           },
         },
       );
-      showToast('Rescan started.');
+      btn.disabled = false;
+      if (result.ok) {
+        showToast('Rescan started.');
+      }
       break;
     }
     case 'adopt-folder': {
@@ -665,6 +703,7 @@ async function runAction(btn) {
           },
         },
       );
+      btn.disabled = false;
       if (result.ok) {
         showToast('Folder re-adopted. A scan runs now.');
         await refreshFolders();
@@ -677,6 +716,14 @@ async function runAction(btn) {
         text: `Stop syncing ${ds.folderName}? The folder is removed from Synche; files on disk are not deleted.`,
         label: 'Stop syncing',
         run: () => deleteFolder(ds.folderId),
+      });
+      break;
+    case 'clear-vouches':
+      openConfirm({
+        title: 'Clear vouches',
+        text: `Forget the vouches kept for ${ds.folderName}? Devices sharing this folder re-send them on their next folder handshake.`,
+        label: 'Clear',
+        run: () => clearVouches(ds.folderId),
       });
       break;
     case 'unshare-folder': {
@@ -697,6 +744,7 @@ async function runAction(btn) {
           },
         },
       );
+      btn.disabled = false;
       if (result.ok) {
         await refreshFolders();
       }
@@ -724,6 +772,7 @@ async function runAction(btn) {
           },
         },
       );
+      btn.disabled = false;
       if (result.ok) {
         showToast('Conflict resolved.');
         await refreshConflicts();
@@ -749,6 +798,7 @@ async function runAction(btn) {
           },
         },
       );
+      btn.disabled = false;
       if (result.ok) {
         await refreshFolders();
       }

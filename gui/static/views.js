@@ -65,7 +65,7 @@ export function deviceRow(device) {
   return `<div class="list-item">
     <div class="row-main">
       <span class="row-title"><span class="item-name">${escapeHtml(device.name)}</span>${devicePill(device)}</span>
-      <span class="row-meta mono">${escapeHtml(device.short)}</span>
+      <span class="row-meta mono" title="${escapeHtml(device.id)}">${escapeHtml(device.short)}<span class="sr-only">${escapeHtml(device.id)}</span></span>
       ${path}
     </div>
     <div class="row-actions">
@@ -215,6 +215,7 @@ export function folderCard(folder, candidates, hasDevices) {
       <div class="row-actions">
         <button class="btn btn-ghost btn-sm" data-action="rescan-folder" data-folder-id="${escapeHtml(folder.id)}" type="button">Rescan</button>
         ${adopt}
+        <button class="btn btn-ghost btn-sm" data-action="clear-vouches" data-folder-id="${escapeHtml(folder.id)}" data-folder-name="${escapeHtml(folder.name)}" type="button">Clear vouches</button>
         <button class="btn btn-danger-soft btn-sm" data-action="remove-folder" data-folder-id="${escapeHtml(folder.id)}" data-folder-name="${escapeHtml(folder.name)}" type="button">Stop syncing</button>
       </div>
     </div>

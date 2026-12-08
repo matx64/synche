@@ -10,7 +10,6 @@ axum = "0.8.6"
 hostname = "0.4.1"
 ignore = "0.4.23"
 mime_guess = "2"
-minijinja = { version = "3", features = ["serde"] }
 notify = "9"
 rust-embed = "8"
 serde = { version = "1.0.219", features = ["derive"] }

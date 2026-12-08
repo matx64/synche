@@ -430,8 +430,8 @@
             </section>
         </main>
 
-        <dialog id="add-folder-dialog">
-            <h2>Add folder</h2>
+        <dialog id="add-folder-dialog" aria-labelledby="add-folder-title">
+            <h2 id="add-folder-title">Add folder</h2>
             <p class="muted">
                 The folder is a direct child of the home path and is created
                 when it does not exist yet.
@@ -466,7 +466,7 @@
             </form>
         </dialog>
 
-        <dialog id="confirm-dialog">
+        <dialog id="confirm-dialog" aria-labelledby="confirm-title">
             <h2 id="confirm-title"></h2>
             <p class="muted" id="confirm-text"></p>
             <p
@@ -482,6 +482,7 @@
                     type="button"
                 ></button>
                 <button
+                    autofocus
                     class="btn btn-ghost"
                     data-action="close-dialog"
                     type="button"
@@ -491,8 +492,8 @@
             </div>
         </dialog>
 
-        <dialog id="offer-dialog">
-            <h2>Accept folder offer</h2>
+        <dialog id="offer-dialog" aria-labelledby="offer-title">
+            <h2 id="offer-title">Accept folder offer</h2>
             <p class="muted" id="offer-text"></p>
             <form id="offer-form">
                 <input
