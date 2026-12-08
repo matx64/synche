@@ -266,21 +266,16 @@ impl GitService {
     }
 
     fn forget_refused(&self, ctx: &FolderCtx, key: &RepoKey, rel: &RelativePath) {
-        let dropped = {
+        {
             let mut map = self.refused.locked();
-            let mut empty = false;
             if let Some(paths) = map.get_mut(key) {
                 paths.remove(rel);
-                empty = paths.is_empty();
+                if paths.is_empty() {
+                    map.remove(key);
+                }
             }
-            if empty {
-                map.remove(key);
-            }
-            true
-        };
-        if dropped {
-            self.clear_note(ctx, &key.1, rel.as_str());
         }
+        self.clear_note(ctx, &key.1, rel.as_str());
     }
 
     fn sweep_refused(&self, ctx: &FolderCtx, key: &RepoKey, announced: &[String]) {

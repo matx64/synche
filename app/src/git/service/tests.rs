@@ -1577,7 +1577,7 @@ async fn transport(dir: &Path) {
     let bwt = b.root.join("wt");
     eventually("an announced worktree exists on the peer", || {
         std::fs::symlink_metadata(bwt.join(".git")).is_ok()
-            && git(&bwt, &["symbolic-ref", "HEAD"]) == "refs/heads/linked"
+            && symbolic(&bwt).as_deref() == Some("refs/heads/linked")
             && oid(&bwt, "HEAD").as_ref() == Some(&first)
             && std::fs::read_to_string(bwt.join("notes.txt")).is_ok_and(|content| content == "one")
     })
@@ -1693,7 +1693,7 @@ async fn transport(dir: &Path) {
     refs::holds::release(&gate_follow);
     eventually("the worktree is repaired from the applied files", || {
         std::fs::symlink_metadata(b.root.join("gtree/.git")).is_ok()
-            && git(&b.root.join("gtree"), &["symbolic-ref", "HEAD"]) == "refs/heads/grove"
+            && symbolic(&b.root.join("gtree")).as_deref() == Some("refs/heads/grove")
             && oid(&b.root.join("gtree"), "HEAD").as_ref() == Some(&updated)
             && !b.root.join(".git/worktrees/gtree").exists()
     })
