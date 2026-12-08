@@ -645,6 +645,77 @@ details.list-item ul {
     color: var(--danger-color);
 }
 
+.dir-warning {
+    margin: var(--space-3) 0 0;
+    padding: var(--space-3);
+    border: 1px solid color-mix(in srgb, var(--accent-amber) 22%, var(--border-color));
+    border-radius: var(--radius-md);
+    background-color: var(--accent-amber-soft);
+    color: var(--text-muted);
+    font-size: var(--font-size-sm);
+}
+
+.repo-list {
+    margin: var(--space-3) 0 0;
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+}
+
+.repo-item {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-1);
+    padding: var(--space-3);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-md);
+    background-color: var(--surface-muted);
+    font-size: var(--font-size-sm);
+}
+
+.repo-line {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--space-3);
+    min-width: 0;
+    color: var(--text-muted);
+}
+
+.repo-line .repo-path {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.repo-line .repo-path code {
+    font-family: var(--font-mono);
+    font-size: var(--font-size-sm);
+}
+
+.repo-line .repo-branch,
+.repo-line .repo-peer-name,
+.repo-line .repo-counts {
+    white-space: nowrap;
+}
+
+.repo-line .repo-peer-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.repo-dirty.is-dirty,
+.repo-diverged .repo-counts {
+    color: var(--accent-amber);
+}
+
+.repo-local-btn {
+    min-height: 1.6rem;
+    padding: 0 var(--space-3);
+    font-size: var(--font-size-xs);
+    flex: none;
+}
+
 dialog {
     width: min(520px, calc(100vw - 2rem));
     padding: var(--space-6);

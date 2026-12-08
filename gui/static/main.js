@@ -63,6 +63,39 @@ el_dir_list.addEventListener("click", async (e) => {
     if (dir_id) {
       await delete_dir(dir_id, dir_name);
     }
+    return;
+  }
+
+  const localBtn = e.target.closest(".repo-local-btn");
+  if (localBtn) {
+    const dir_el = localBtn.closest("details");
+    const dir_id = dir_el?.id?.replace(/^dir-/, "") ?? null;
+    const path = localBtn.dataset.path;
+    const local = localBtn.dataset.local === "true";
+    if (!dir_id || !path) return;
+
+    localBtn.disabled = true;
+    const result = await requestApi(
+      `/api/folders/${encodeURIComponent(dir_id)}/worktrees/local`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ path, local }),
+      },
+      {
+        expectedStatus: 200,
+        statusMessages: {
+          400: "This worktree cannot change.",
+          404: "This folder is gone.",
+          500: "Could not update the worktree.",
+        },
+      },
+    );
+    localBtn.disabled = false;
+
+    if (result.ok) {
+      await refreshFolders();
+    }
   }
 });
 

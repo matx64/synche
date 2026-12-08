@@ -1,7 +1,9 @@
 use super::command::WorkTree;
 use super::watch::RepoWatcher;
 use super::{GitService, RepoKey, state, until_stopped};
-use crate::folder::{FolderCtx, FolderStateKind, GitNote, WorktreeState, WorktreeView};
+use crate::folder::{
+    FolderCtx, FolderStateKind, GitNote, RepoPeerStatus, RepoStatus, WorktreeState, WorktreeView,
+};
 use crate::git::RepoKind;
 use crate::model::DeviceId;
 use crate::net::messages::{Head, RepoState};
@@ -177,6 +179,7 @@ impl GitService {
                 ctx.set_git_note(GitNote::Fetch, &key.1, None);
                 ctx.clear_git_divergences(&key.1);
                 ctx.clear_git_worktrees(&key.1);
+                ctx.clear_git_status(&key.1);
             }
         }
         if !gone.is_empty() {
@@ -363,6 +366,84 @@ impl GitService {
         }
     }
 
+    async fn repo_status(&self, ctx: &FolderCtx, tree: &WorkTree, head: &Head) -> RepoStatus {
+        let dirty = tree
+            .read(&["status", "--porcelain=v1", "--untracked-files=normal", "-z"])
+            .await
+            .map(|finished| {
+                finished
+                    .success()
+                    .is_ok_and(|finished| !finished.stdout.is_empty())
+            })
+            .unwrap_or_else(|error| {
+                tracing::debug!("could not read the dirty state: {error}");
+                false
+            });
+        let mut peers = Vec::new();
+        if let Head::Branch(branch, tip) = head
+            && let Ok(remotes) = self.store.git_remote_devices().await
+        {
+            let shared: Vec<_> = remotes
+                .into_iter()
+                .filter(|(device, _)| ctx.shared(device))
+                .collect();
+            if !shared.is_empty()
+                && let Ok(tracked) = super::refs::list_refs(tree, "refs/remotes/").await
+            {
+                for (device, name) in shared {
+                    let reference = format!("{name}/{branch}");
+                    let Some(remote_tip) = tracked.get(&reference) else {
+                        continue;
+                    };
+                    let Some((ahead, behind)) = (if remote_tip == tip {
+                        Some((0, 0))
+                    } else {
+                        self.branch_counts(tree, branch, &reference).await
+                    }) else {
+                        continue;
+                    };
+                    peers.push(RepoPeerStatus {
+                        device,
+                        ahead,
+                        behind,
+                    });
+                }
+            }
+        }
+        peers.sort_by_key(|peer| peer.device);
+        RepoStatus {
+            head: state::head_text(head),
+            dirty,
+            peers,
+        }
+    }
+
+    async fn branch_counts(
+        &self,
+        tree: &WorkTree,
+        branch: &str,
+        reference: &str,
+    ) -> Option<(u32, u32)> {
+        let range = format!("{branch}...{reference}");
+        let counted = tree
+            .read(&["rev-list", "--left-right", "--count", &range])
+            .await;
+        let finished = counted
+            .inspect_err(|error| {
+                tracing::debug!("could not count {range}: {error}");
+            })
+            .ok()?
+            .success()
+            .inspect_err(|error| {
+                tracing::debug!("could not count {range}: {error}");
+            })
+            .ok()?;
+        let line = finished.line();
+        line.split_once('\t')
+            .or_else(|| line.split_once(' '))
+            .and_then(|(left, right)| Some((left.trim().parse().ok()?, right.trim().parse().ok()?)))
+    }
+
     async fn read_repo(&self, key: RepoKey, tree: WorkTree) {
         if self.stopped() {
             return;
@@ -377,6 +458,8 @@ impl GitService {
             tracing::debug!("could not read the repository state of {:?}", key.1);
             return;
         };
+        let status = self.repo_status(&ctx, &tree, &read.head).await;
+        ctx.set_git_status(&key.1, status);
         #[cfg(test)]
         super::refs::holds::at(&format!("announce:{}", key.1)).await;
         let fresh = matches!(read.head, Head::Unborn(_)) && branches.is_empty();

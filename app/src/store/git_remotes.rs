@@ -38,4 +38,24 @@ impl Store {
             .map(|row| row.try_get("remote_name").map_err(Into::into))
             .collect()
     }
+
+    pub async fn git_remote_devices(&self) -> Result<Vec<(DeviceId, String)>, StoreError> {
+        let rows = sqlx::query("SELECT device, remote_name FROM git_remotes ORDER BY remote_name")
+            .fetch_all(&self.pool)
+            .await?;
+        rows.into_iter()
+            .map(|row| {
+                let device: Vec<u8> = row.try_get("device")?;
+                Ok((
+                    DeviceId::from_bytes(device.try_into().map_err(|_| {
+                        StoreError::Sql(sqlx::Error::ColumnDecode {
+                            index: "device".into(),
+                            source: "git remote device must be 32 bytes".into(),
+                        })
+                    })?),
+                    row.try_get("remote_name")?,
+                ))
+            })
+            .collect()
+    }
 }

@@ -2,7 +2,7 @@ use super::SupDeps;
 use crate::discovery::Source;
 use crate::folder::WorktreeView;
 use crate::folder::serve::Offers;
-use crate::http::{RepoDivergence, RepoWorktree, SseEvent};
+use crate::http::{RepoDivergence, RepoPeer, RepoWorktree, SseEvent};
 use crate::identity::now_unix_ms;
 use crate::model::DeviceId;
 use crate::net::session_types::CloseSignal;
@@ -43,6 +43,7 @@ pub(super) async fn observe(
     let mut conflicts: HashMap<u128, Vec<String>> = HashMap::new();
     let mut repo_divergences: HashMap<u128, BTreeMap<String, Vec<RepoDivergence>>> = HashMap::new();
     let mut repo_worktrees: HashMap<u128, BTreeMap<String, Vec<RepoWorktree>>> = HashMap::new();
+    let mut repo_status: HashMap<u128, BTreeMap<String, RepoSnapshot>> = HashMap::new();
     let mut tick: u32 = 0;
     loop {
         tokio::select! {
@@ -180,6 +181,7 @@ pub(super) async fn observe(
                 ctx.clone(),
                 &mut repo_divergences,
                 &mut repo_worktrees,
+                &mut repo_status,
                 &events,
             )
             .await;
@@ -257,6 +259,7 @@ async fn update_repo_events(
     ctx: Arc<crate::folder::FolderCtx>,
     divergences: &mut HashMap<u128, BTreeMap<String, Vec<RepoDivergence>>>,
     worktrees: &mut HashMap<u128, BTreeMap<String, Vec<RepoWorktree>>>,
+    status: &mut HashMap<u128, BTreeMap<String, RepoSnapshot>>,
     events: &tokio::sync::broadcast::Sender<SseEvent>,
 ) {
     let mut current: BTreeMap<String, Vec<RepoDivergence>> = BTreeMap::new();
@@ -286,24 +289,55 @@ async fn update_repo_events(
             current_worktrees.insert(repo, rows);
         }
     }
+    let mut current_status: BTreeMap<String, RepoSnapshot> = BTreeMap::new();
+    for (repo, snapshot) in ctx.git_status() {
+        let peers: Vec<RepoPeer> = snapshot
+            .peers
+            .iter()
+            .map(|peer| RepoPeer {
+                device: device_id_text(peer.device),
+                name: deps.trust.device_name(&peer.device),
+                ahead: peer.ahead,
+                behind: peer.behind,
+            })
+            .collect();
+        current_status.insert(
+            repo,
+            RepoSnapshot {
+                head: (!snapshot.head.is_empty()).then_some(snapshot.head),
+                dirty: Some(snapshot.dirty),
+                peers,
+            },
+        );
+    }
     let known = divergences.entry(folder).or_default();
     let known_worktrees = worktrees.entry(folder).or_default();
+    let known_status = status.entry(folder).or_default();
     let touched: std::collections::BTreeSet<&String> = known
         .keys()
         .chain(current.keys())
         .chain(known_worktrees.keys())
         .chain(current_worktrees.keys())
+        .chain(known_status.keys())
+        .chain(current_status.keys())
         .collect();
     for repo in touched {
         let diverged_unchanged = known.get(repo) == current.get(repo);
         let worktrees_unchanged = known_worktrees.get(repo) == current_worktrees.get(repo);
-        if diverged_unchanged && worktrees_unchanged {
+        let status_unchanged = known_status.get(repo) == current_status.get(repo);
+        if diverged_unchanged && worktrees_unchanged && status_unchanged {
             continue;
         }
+        let snapshot = current_status.get(repo);
         let _ = events
             .send(SseEvent::RepoStateChanged {
                 folder: format!("{folder:x}"),
                 repo: place(repo),
+                head: snapshot.and_then(|status| status.head.clone()),
+                dirty: snapshot.and_then(|status| status.dirty),
+                peers: snapshot
+                    .map(|status| status.peers.clone())
+                    .unwrap_or_default(),
                 diverged: current.get(repo).cloned().unwrap_or_default(),
                 worktrees: current_worktrees.get(repo).cloned().unwrap_or_default(),
             })
@@ -311,6 +345,14 @@ async fn update_repo_events(
     }
     *known = current;
     *known_worktrees = current_worktrees;
+    *known_status = current_status;
+}
+
+#[derive(PartialEq, Eq)]
+struct RepoSnapshot {
+    head: Option<String>,
+    dirty: Option<bool>,
+    peers: Vec<RepoPeer>,
 }
 
 impl RepoWorktree {

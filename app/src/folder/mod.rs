@@ -178,6 +178,7 @@ pub struct FolderCtx {
     local_worktrees: StdRwLock<Arc<[RelativePath]>>,
     pending_worktrees: StdMutex<BTreeSet<RelativePath>>,
     git_worktrees: StdMutex<BTreeMap<String, Vec<WorktreeView>>>,
+    git_status: StdMutex<BTreeMap<String, RepoStatus>>,
     git_notes: StdMutex<BTreeMap<(GitNote, String), String>>,
     git_divergences: StdMutex<BTreeMap<String, BTreeMap<DeviceId, Vec<BranchDivergence>>>>,
     watch_limit: AtomicBool,
@@ -220,6 +221,7 @@ pub(crate) fn covers_local_worktree(list: &[RelativePath], path: &RelativePath) 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GitNote {
+    Capability,
     Removed,
     Fetch,
     Head,
@@ -231,6 +233,20 @@ pub struct BranchDivergence {
     pub branch: String,
     pub ahead: u32,
     pub behind: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoPeerStatus {
+    pub device: DeviceId,
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RepoStatus {
+    pub head: String,
+    pub dirty: bool,
+    pub peers: Vec<RepoPeerStatus>,
 }
 
 #[derive(Default)]
@@ -266,6 +282,7 @@ impl FolderCtx {
             local_worktrees: StdRwLock::new(Vec::new().into()),
             pending_worktrees: StdMutex::new(BTreeSet::new()),
             git_worktrees: StdMutex::new(BTreeMap::new()),
+            git_status: StdMutex::new(BTreeMap::new()),
             git_notes: StdMutex::new(BTreeMap::new()),
             git_divergences: StdMutex::new(BTreeMap::new()),
             watch_limit: AtomicBool::new(false),
@@ -402,6 +419,33 @@ impl FolderCtx {
 
     pub fn git_worktrees(&self) -> BTreeMap<String, Vec<WorktreeView>> {
         self.git_worktrees.locked().clone()
+    }
+
+    pub fn git_status(&self) -> BTreeMap<String, RepoStatus> {
+        self.git_status.locked().clone()
+    }
+
+    pub fn set_git_status(&self, repo: &str, status: RepoStatus) {
+        let changed = {
+            let mut all = self.git_status.locked();
+            match all.get(repo) {
+                Some(current) if *current == status => false,
+                _ => {
+                    all.insert(repo.to_string(), status);
+                    true
+                }
+            }
+        };
+        if changed {
+            self.notify_changed();
+        }
+    }
+
+    pub fn clear_git_status(&self, repo: &str) {
+        let changed = self.git_status.locked().remove(repo).is_some();
+        if changed {
+            self.notify_changed();
+        }
     }
 
     pub fn git_divergences(&self) -> BTreeMap<String, BTreeMap<DeviceId, Vec<BranchDivergence>>> {

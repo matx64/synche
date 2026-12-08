@@ -115,7 +115,10 @@ pub(crate) async fn read_head(tree: &WorkTree) -> Result<Head, GitError> {
     }
 }
 
-async fn list_refs(tree: &WorkTree, prefix: &str) -> Result<BTreeMap<String, String>, GitError> {
+pub(super) async fn list_refs(
+    tree: &WorkTree,
+    prefix: &str,
+) -> Result<BTreeMap<String, String>, GitError> {
     let listed = tree
         .read(&[
             "for-each-ref",
