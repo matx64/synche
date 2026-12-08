@@ -15,7 +15,7 @@ First, let's set up the shared directory on your laptop.
 
 1.  **Run Synche** on your laptop.
 2.  Open a web browser and navigate to the Synche Web GUI at **`http://localhost:42880`**.
-3.  In the GUI, click the **"Add Directory"** button.
+3.  In the GUI, click the **"Add"** button in the Directories panel.
 4.  Enter `my-project` as the directory name and save it.
 
 Synche will create (if doesn't exist) a folder named `my-project` inside your Synche home directory (e.g., `~/Synche/my-project`).
@@ -30,7 +30,7 @@ Now, repeat the process on your desktop. It is crucial that the directory name i
 
 1.  **Run Synche** on your desktop.
 2.  Open the Web GUI at **`http://localhost:42880`**.
-3.  Click **"Add Directory"** and enter the same name: `my-project`.
+3.  Click **"Add"** and enter the same name: `my-project`.
 
 Your desktop will now also have a `my-project` folder ready to sync.
 
