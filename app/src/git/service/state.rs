@@ -3,7 +3,7 @@ use crate::folder::{FolderCtx, WorktreeState, WorktreeView};
 use crate::model::DeviceId;
 use crate::net::messages::{Head, MAX_WORKTREES, ObjectFormat, RepoState};
 use crate::util::paths::RelativePath;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 const HEADS: &str = "refs/heads/";
 const ZERO_STAMP: (u64, DeviceId) = (0, DeviceId::from_bytes([0; 32]));
@@ -79,11 +79,6 @@ pub(super) async fn worktree_list(tree: &WorkTree) -> Result<Vec<RawWorktree>, G
     Ok(out)
 }
 
-pub(super) fn relative_to(ctx: &FolderCtx, abs: &Path) -> Option<RelativePath> {
-    let rest = abs.strip_prefix(&ctx.root).ok()?;
-    RelativePath::try_new(rest.to_str()?).ok()
-}
-
 pub(super) async fn read_state(
     tree: &WorkTree,
     ctx: &FolderCtx,
@@ -95,6 +90,7 @@ pub(super) async fn read_state(
         .success()?;
     let object_format = ObjectFormat::parse(&format.line())
         .ok_or_else(|| GitError::Failed("unknown object format".to_string()))?;
+    let root = std::fs::canonicalize(&ctx.root).unwrap_or_else(|_| ctx.root.clone());
     let symbolic = tree.read(&["symbolic-ref", "--quiet", "HEAD"]).await?;
     let branch = match symbolic.code {
         Some(0) => {
@@ -118,10 +114,16 @@ pub(super) async fn read_state(
     let mut worktrees = Vec::new();
     let mut views = Vec::new();
     for raw in worktree_list(tree).await? {
-        if raw.bare || raw.prunable || raw.abs == tree.0 {
+        if raw.bare || raw.prunable || raw.abs == root.join(path) {
             continue;
         }
-        let Some(rel) = relative_to(ctx, &raw.abs) else {
+        let rel = raw
+            .abs
+            .strip_prefix(&root)
+            .ok()
+            .and_then(|rest| rest.to_str())
+            .and_then(|rest| RelativePath::try_new(rest).ok());
+        let Some(rel) = rel else {
             if let Some(head) = &raw.head {
                 views.push(WorktreeView {
                     path: raw.abs.to_string_lossy().into_owned(),

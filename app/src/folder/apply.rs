@@ -375,7 +375,7 @@ impl FolderActor {
         }
         let local = self.read_row(&row.path, bs).await;
         let ignored = local.as_ref().is_some_and(|local| local.ignored)
-            || self.ctx.local_worktree_covering(&row.path)
+            || self.ctx.is_local_worktree(&row.path)
             || self
                 .ignore_rules
                 .decide(

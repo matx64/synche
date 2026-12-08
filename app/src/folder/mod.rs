@@ -213,13 +213,17 @@ pub struct WorktreeView {
 
 const HINT_PATH_CAP: usize = 4096;
 
+pub(crate) fn covers_local_worktree(list: &[RelativePath], path: &RelativePath) -> bool {
+    list.iter()
+        .any(|root| path == root || path.starts_with_dir(root))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum GitNote {
     Removed,
     Fetch,
     Head,
     Worktree,
-    WorktreeKeep,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -350,10 +354,7 @@ impl FolderCtx {
     }
 
     pub fn is_local_worktree(&self, path: &RelativePath) -> bool {
-        self.local_worktrees
-            .reading()
-            .iter()
-            .any(|root| path == root || path.starts_with_dir(root))
+        covers_local_worktree(&self.local_worktrees.reading(), path)
     }
 
     pub fn set_pending_worktrees(&self, paths: BTreeSet<RelativePath>) {
@@ -368,12 +369,6 @@ impl FolderCtx {
     pub fn pending_worktree_covering(&self, path: &RelativePath) -> bool {
         self.pending_worktrees
             .locked()
-            .iter()
-            .any(|root| path == root || path.starts_with_dir(root))
-    }
-
-    pub fn local_worktree_covering(&self, path: &RelativePath) -> bool {
-        self.local_worktrees()
             .iter()
             .any(|root| path == root || path.starts_with_dir(root))
     }

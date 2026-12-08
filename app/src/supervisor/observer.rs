@@ -1,7 +1,7 @@
 use super::SupDeps;
 use crate::discovery::Source;
+use crate::folder::WorktreeView;
 use crate::folder::serve::Offers;
-use crate::folder::{WorktreeState, WorktreeView};
 use crate::http::{RepoDivergence, RepoWorktree, SseEvent};
 use crate::identity::now_unix_ms;
 use crate::model::DeviceId;
@@ -318,13 +318,7 @@ impl RepoWorktree {
         RepoWorktree {
             path: view.path.clone(),
             head: view.head.clone(),
-            state: match view.state {
-                WorktreeState::Synced => "synced",
-                WorktreeState::Pending => "pending",
-                WorktreeState::Local => "local",
-                WorktreeState::Outside => "outside",
-            }
-            .to_string(),
+            state: view.state.kind_text().to_string(),
             note: view.note.clone(),
         }
     }

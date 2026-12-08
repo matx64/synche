@@ -109,7 +109,7 @@ pub fn routes(state: Arc<HttpState>) -> Router {
         .route("/api/folders/{id}/adopt", post(adopt_folder))
         .route("/api/folders/{id}/vouches/clear", post(clear_vouches))
         .route("/api/conflicts/resolve", post(resolve_conflict))
-        .route("/api/repos/worktrees/local", post(set_local_worktree))
+        .route("/api/folders/{id}/worktrees/local", put(set_local_worktree))
         .route("/api/ticket/status", post(auth::ticket_status))
         .route("/api/settings", put(update_settings))
         .layer(middleware::from_fn(

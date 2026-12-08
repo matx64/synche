@@ -1,9 +1,9 @@
 use super::command::{GitEnv, GitError, WorkTree};
 use super::fetch::SyncError;
-use super::state::{RawWorktree, note_key, relative_to, worktree_list};
+use super::state::note_key;
 use super::{GitService, RepoKey};
-use crate::folder::FolderCtx;
-use crate::folder::GitNote;
+use crate::folder::commit::check_ancestors;
+use crate::folder::{FolderCtx, GitNote, is_permanently_excluded};
 use crate::git::{RepoKind, repo_kind};
 use crate::net::messages::{Head, RepoState};
 use crate::util::paths::RelativePath;
@@ -16,14 +16,10 @@ use std::time::Duration;
 
 const TMP_PREFIX: &str = "wt-";
 
-fn kept_note(path: &str, why: &str) -> String {
-    format!("worktree not linked: {path}: {why}")
-}
-
-fn random_suffix() -> String {
+fn random_suffix() -> Result<String, getrandom::Error> {
     let mut bytes = [0u8; 8];
-    random_bytes(&mut bytes).ok();
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    random_bytes(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn target_of(head: &Head) -> Option<(String, bool)> {
@@ -32,6 +28,37 @@ fn target_of(head: &Head) -> Option<(String, bool)> {
         Head::Detached(oid) => Some((oid.clone(), true)),
         Head::Unborn(_) => None,
     }
+}
+
+fn refused(ctx: &FolderCtx, repo: &str, path: &RelativePath, why: &str) {
+    ctx.set_git_note(
+        GitNote::Worktree,
+        &note_key(repo, path.as_str()),
+        Some(format!("worktree not linked: {}: {why}", path.as_str())),
+    );
+}
+
+fn inside_repo(repo: &str, rel: &RelativePath) -> bool {
+    if repo.is_empty() {
+        return true;
+    }
+    match RelativePath::try_new(repo) {
+        Ok(repo) => rel.starts_with_dir(&repo) && rel.as_str() != repo.as_str(),
+        Err(_) => false,
+    }
+}
+
+fn target_allowed(ctx: &FolderCtx, repo: &str, rel: &RelativePath) -> Result<(), String> {
+    if crate::git::is_never_synced(rel) {
+        return Err("the path contains .git".to_string());
+    }
+    if is_permanently_excluded(rel) {
+        return Err("the path is permanently excluded".to_string());
+    }
+    if !inside_repo(repo, rel) {
+        return Err("the path is outside the announcing repository".to_string());
+    }
+    check_ancestors(&ctx.root, rel)
 }
 
 async fn add_worktree(
@@ -58,9 +85,14 @@ async fn add_worktree(
             }
         }
     }
-    let temp = ctx
-        .tmp_dir()
-        .join(format!("{TMP_PREFIX}{}", random_suffix()));
+    if std::fs::symlink_metadata(at.join(".git")).is_ok() {
+        return Err(GitError::Failed(format!(
+            "{} already holds a .git entry",
+            text
+        )));
+    }
+    let suffix = random_suffix().map_err(|error| GitError::Failed(error.to_string()))?;
+    let temp = ctx.tmp_dir().join(format!("{TMP_PREFIX}{suffix}"));
     let _ = std::fs::create_dir_all(ctx.tmp_dir());
     let mut recovery: Vec<&str> = vec!["worktree", "add", "--relative-paths", "--no-checkout"];
     if *detach {
@@ -69,16 +101,33 @@ async fn add_worktree(
     let temp_text = temp.to_string_lossy().into_owned();
     recovery.push(&temp_text);
     recovery.push(reference);
-    tree.write(&recovery).await?;
-    let pointer = temp.join(".git");
+    if let Err(error) = tree.write(&recovery).await {
+        let _ = tree
+            .write(&["worktree", "remove", "--force", &temp_text])
+            .await;
+        let _ = tree.write(&["worktree", "prune"]).await;
+        return Err(error);
+    }
     let placed = at.join(".git");
-    if std::fs::rename(&pointer, &placed).is_err() {
-        let _ = std::fs::remove_file(&placed);
-        std::fs::rename(&pointer, &placed).map_err(GitError::Io)?;
+    let moved = std::fs::rename(temp.join(".git"), &placed);
+    if moved.is_err() {
+        let _ = tree
+            .write(&["worktree", "remove", "--force", &temp_text])
+            .await;
+        let _ = tree.write(&["worktree", "prune"]).await;
+        return Err(GitError::Failed(format!(
+            "could not move the worktree pointer into {text}"
+        )));
     }
     let _ = std::fs::remove_dir(&temp);
-    tree.write(&["worktree", "repair", "--relative-paths", &text])
-        .await?;
+    if let Err(error) = tree
+        .write(&["worktree", "repair", "--relative-paths", &text])
+        .await
+    {
+        let _ = tree.write(&["worktree", "remove", "--force", &text]).await;
+        let _ = tree.write(&["worktree", "prune"]).await;
+        return Err(error);
+    }
     if repo_kind(at) != Some(RepoKind::LinkedWorktree) {
         return Err(GitError::Failed("the worktree did not link".to_string()));
     }
@@ -95,26 +144,8 @@ async fn refresh_index(at: &Path, env: &GitEnv, retries: &Arc<[Duration]>) {
     }
 }
 
-async fn is_clean(at: &Path, env: &GitEnv, retries: &Arc<[Duration]>) -> bool {
-    let worktree = WorkTree::with_retries(at.to_path_buf(), env.clone(), retries.clone());
-    worktree
-        .read(&["status", "--porcelain"])
-        .await
-        .and_then(|status| status.success())
-        .is_ok_and(|status| status.stdout.iter().all(|byte| byte.is_ascii_whitespace()))
-}
-
-fn only_git_pointer(at: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(at) else {
-        return false;
-    };
-    entries
-        .filter_map(|entry| entry.ok())
-        .all(|entry| entry.file_name() == *".git")
-}
-
 impl GitService {
-    pub(super) fn announced_worktrees(&self, key: &RepoKey) -> Vec<String> {
+    pub(crate) fn announced_worktrees(&self, key: &RepoKey) -> Vec<String> {
         self.peers
             .locked()
             .values()
@@ -170,9 +201,13 @@ impl GitService {
             let Some((reference, detach)) = target_of(&worktree.head) else {
                 continue;
             };
+            if let Err(why) = target_allowed(ctx, &key.1, &rel) {
+                refused(ctx, &key.1, &rel, &why);
+                continue;
+            }
             let abs = ctx.abs(&rel);
             if repo_kind(&abs).is_some() {
-                ctx.set_git_note(GitNote::Worktree, &note_key(&key.1, rel.as_str()), None);
+                self.clear_note(ctx, &key.1, rel.as_str());
                 continue;
             }
             match add_worktree(tree, ctx, &(reference, detach), &abs).await {
@@ -182,18 +217,11 @@ impl GitService {
                 }
                 Err(error) => {
                     failed = true;
-                    ctx.set_git_note(
-                        GitNote::Worktree,
-                        &note_key(&key.1, rel.as_str()),
-                        Some(kept_note(rel.as_str(), &error.to_string())),
-                    );
+                    refused(ctx, &key.1, &rel, &error.to_string());
                 }
             }
         }
         self.refresh_pending(ctx.spec.folder_id);
-        if self.announced(key) {
-            self.remove_unannounced(tree, ctx, key, env, retries).await;
-        }
         if failed {
             return Err(SyncError::Worktree(key.1.clone()));
         }
@@ -202,72 +230,5 @@ impl GitService {
 
     fn clear_note(&self, ctx: &FolderCtx, repo: &str, path: &str) {
         ctx.set_git_note(GitNote::Worktree, &note_key(repo, path), None);
-        ctx.set_git_note(GitNote::WorktreeKeep, &note_key(repo, path), None);
-    }
-
-    async fn remove_unannounced(
-        &self,
-        tree: &WorkTree,
-        ctx: &FolderCtx,
-        key: &RepoKey,
-        env: &GitEnv,
-        retries: &Arc<[Duration]>,
-    ) {
-        let listed = match worktree_list(tree).await {
-            Ok(listed) => listed,
-            Err(_) => return,
-        };
-        let announced = self.announced_worktrees(key);
-        eprintln!(
-            "REMOVAL listed={:?} announced={announced:?}",
-            listed
-                .iter()
-                .map(|raw| (raw.abs.to_string_lossy().into_owned(), raw.prunable))
-                .collect::<Vec<_>>()
-        );
-        for RawWorktree { abs, bare, .. } in listed {
-            let Some(rel) = relative_to(ctx, &abs) else {
-                continue;
-            };
-            if bare
-                || abs == tree.0
-                || !abs.starts_with(&ctx.root)
-                || ctx.is_local_worktree(&rel)
-                || announced.iter().any(|path| *path == rel.as_str())
-            {
-                continue;
-            }
-            let gone = std::fs::symlink_metadata(&abs).is_err();
-            let pointer_only = !gone && only_git_pointer(&abs);
-            let clean = !gone && !pointer_only && is_clean(&abs, env, retries).await;
-            if !gone && !pointer_only && !clean {
-                ctx.set_git_note(
-                    GitNote::WorktreeKeep,
-                    &note_key(&key.1, rel.as_str()),
-                    Some(format!("worktree kept, not clean: {}", rel.as_str())),
-                );
-                continue;
-            }
-            let text = abs.to_string_lossy().into_owned();
-            let mut args: Vec<&str> = vec!["worktree", "remove"];
-            if pointer_only {
-                args.push("--force");
-            }
-            args.push(&text);
-            match tree.write(&args).await {
-                Ok(_) => {
-                    self.clear_note(ctx, &key.1, rel.as_str());
-                    tracing::info!("removed the unannounced worktree {}", rel.as_str());
-                }
-                Err(error) => {
-                    ctx.set_git_note(
-                        GitNote::WorktreeKeep,
-                        &note_key(&key.1, rel.as_str()),
-                        Some(format!("worktree kept: {}: {error}", rel.as_str())),
-                    );
-                }
-            }
-        }
-        self.refresh_pending(ctx.spec.folder_id);
     }
 }

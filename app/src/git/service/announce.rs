@@ -5,6 +5,7 @@ use crate::folder::{FolderCtx, FolderStateKind, GitNote, WorktreeState, Worktree
 use crate::git::RepoKind;
 use crate::model::DeviceId;
 use crate::net::messages::{Head, RepoState};
+use crate::util::paths::RelativePath;
 use crate::util::sync::MutexExt;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
@@ -17,9 +18,9 @@ use tokio::time::MissedTickBehavior;
 const RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 
-fn ctx_pending_under(ctx: &FolderCtx, repo: &str) -> Vec<crate::util::paths::RelativePath> {
+fn ctx_pending_under(ctx: &FolderCtx, repo: &str) -> Vec<RelativePath> {
     let prefix = (!repo.is_empty())
-        .then(|| crate::util::paths::RelativePath::try_new(repo).ok())
+        .then(|| RelativePath::try_new(repo).ok())
         .flatten();
     ctx.pending_worktrees()
         .into_iter()
@@ -398,11 +399,14 @@ impl GitService {
                 note: None,
             });
         }
+        let announced = self.announced_worktrees(&key);
         for view in &mut views {
             let note_key = state::note_key(&key.1, &view.path);
-            view.note = ctx
-                .git_note(GitNote::Worktree, &note_key)
-                .or_else(|| ctx.git_note(GitNote::WorktreeKeep, &note_key));
+            view.note = ctx.git_note(GitNote::Worktree, &note_key).or_else(|| {
+                (view.state == WorktreeState::Synced
+                    && !announced.iter().any(|path| path == &view.path))
+                .then(|| "not announced by peers".to_string())
+            });
         }
         views.sort_by(|a, b| a.path.cmp(&b.path));
         ctx.set_git_worktrees(&key.1, views);

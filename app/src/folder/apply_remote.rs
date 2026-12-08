@@ -472,10 +472,15 @@ impl FolderActor {
 
     pub(crate) fn hold_for_worktree(&mut self, target: &FileInfo, bs: &mut BatchState) -> bool {
         let wall_now = self.wall_now_ms();
-        if let Some(existing) = self.needs.get(&target.path)
+        if let Some(existing) = self.needs.get_mut(&target.path)
             && existing.row.state == STATE_HELD
         {
-            return existing.row.next_retry_at > wall_now;
+            if existing.row.next_retry_at <= wall_now {
+                return false;
+            }
+            existing.row.target = target.clone();
+            bs.put_need(existing.row.clone());
+            return true;
         }
         let mut need = needs::new_row(
             target.path.clone(),

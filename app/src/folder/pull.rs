@@ -462,8 +462,6 @@ impl FolderActor {
     pub(crate) async fn reapply(&mut self, target: FileInfo) {
         let mut bs = BatchState::new();
         bs.need_deletes.push(target.path.clone());
-        self.needs.remove(&target.path);
-        self.sources.remove(&target.path);
         if let Err(error) = self.apply_one(target, &mut bs).await {
             tracing::warn!("reapply dropped a row: {error}");
         }
