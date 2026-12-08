@@ -16,8 +16,9 @@ use crate::git::GitCapability;
 use crate::identity::{DeviceKey, NoWhois, TrustStore, fresh_instance, now_unix_ms};
 use crate::model::{DeviceId, FolderId};
 use crate::net::codec::{self, TAG_GIT_OPEN, TAG_GIT_REPLY};
+use crate::net::git_port::GitPeer as _;
 use crate::net::messages::{
-    GitOpen, GitReply, GitService as Service, Head, ObjectFormat, RepoState,
+    GitOpen, GitReply, GitService as Service, Head, ObjectFormat, RepoState, WorktreeInfo,
 };
 use crate::net::registry::SessionSet;
 use crate::net::session::{SessionConfig, SessionDeps};
@@ -25,6 +26,7 @@ use crate::net::session_types::CloseSignal;
 use crate::net::sim::pair;
 use crate::net::transfer::STREAM_GIT;
 use crate::store::{Store, StoreLimits};
+use crate::util::paths::RelativePath;
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -158,6 +160,7 @@ impl Device {
             options: FolderOptions {
                 puller: Some(self.puller.clone()),
                 git: ready(),
+                worktree_hold_ms: 3_000,
                 ..FolderOptions::default()
             },
             mailbox: 128,
@@ -426,7 +429,8 @@ async fn quiet(x: &Device, y: &Device, repo: &str) -> bool {
     for (me, other) in [(x, y), (y, x)] {
         let key = (me.folders[0].ctx.spec.folder_id, repo.to_string());
         let tree = me.git.work_tree(me.root.join(repo));
-        let Ok((mut now, _)) = super::state::read_state(&tree, key.0, &key.1).await else {
+        let Ok((mut now, _, _)) = super::state::read_state(&tree, &me.folders[0].ctx, &key.1).await
+        else {
             return false;
         };
         let Ok(Some((counter, device, _, _))) = me.store.git_stamp(key.0, &key.1).await else {
@@ -459,7 +463,8 @@ async fn quiet(x: &Device, y: &Device, repo: &str) -> bool {
 async fn heard_catches(x: &Device, y: &Device, repo: &str) -> bool {
     let key = (x.folders[0].ctx.spec.folder_id, repo.to_string());
     let tree = y.git.work_tree(y.root.join(repo));
-    let Ok((mut now, _)) = super::state::read_state(&tree, key.0, &key.1).await else {
+    let Ok((mut now, _, _)) = super::state::read_state(&tree, &x.folders[0].ctx, &key.1).await
+    else {
         return false;
     };
     let Ok(Some((counter, device, _, _))) = y.store.git_stamp(key.0, &key.1).await else {
@@ -1210,7 +1215,7 @@ async fn transport(dir: &Path) {
         b.warning().contains("already configured")
     })
     .await;
-    assert_eq!(tracked("other"), Some(first));
+    assert_eq!(tracked("other"), Some(first.clone()));
     assert_eq!(tracked("main"), Some(ninth));
     git(&repo, &["remote", "remove", "alpha-box"]);
     eventually("the fetch resumes", || {
@@ -1534,6 +1539,245 @@ async fn transport(dir: &Path) {
     assert_eq!(b.ask(a.id, SHARED, "later").await, GitReply::NotARepo);
 
     refused_bootstraps(a.id, &b).await;
+
+    let worktrees_of = |dir: &std::path::Path| {
+        git(dir, &["worktree", "list", "--porcelain"])
+            .lines()
+            .filter_map(|line| line.strip_prefix("worktree "))
+            .map(str::to_string)
+            .collect::<Vec<String>>()
+    };
+    let bwt = b.root.join("wt");
+    let bwt_text = bwt.to_string_lossy().into_owned();
+    eventually("an announced worktree exists on the peer", || {
+        std::fs::symlink_metadata(bwt.join(".git")).is_ok()
+            && git(&bwt, &["symbolic-ref", "HEAD"]) == "refs/heads/linked"
+            && oid(&bwt, "HEAD").as_ref() == Some(&first)
+            && std::fs::read_to_string(bwt.join("notes.txt")).is_ok_and(|content| content == "one")
+    })
+    .await;
+
+    until_quiet(&a, &b, "").await;
+    let repo_key = (SHARED, String::new());
+    let grove_tip = git(&a.root, &["rev-parse", "refs/heads/main"]);
+    let gate_follow = refs::holds::open(".");
+    let mut injected = a
+        .git
+        .repos
+        .locked()
+        .get(&repo_key)
+        .and_then(|local| local.state.clone())
+        .expect("the announced state");
+    injected.worktrees.push(WorktreeInfo {
+        path: "gtree".to_string(),
+        head: Head::Branch("grove".to_string(), grove_tip.clone()),
+    });
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while !refs::holds::is_held(".") {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out: the follow parks on the injected worktree"
+        );
+        b.git.received(&a.id, injected.clone());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let gate_announce = refs::holds::open("announce:");
+    git(
+        &a.root,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--relative-paths",
+            "-b",
+            "grove",
+            "gtree",
+        ],
+    );
+    let want = std::fs::read_to_string(a.root.join("gtree/notes.txt")).expect("grove file");
+    eventually("the announce read parks with the worktree", || {
+        refs::holds::is_held("announce:")
+    })
+    .await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let mut held = 0usize;
+    while held == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out: rows under the missing worktree are held"
+        );
+        held = b
+            .store
+            .needs_for_folder(SHARED)
+            .await
+            .expect("needs")
+            .into_iter()
+            .filter(|row| row.state == "held" && row.path.as_str().starts_with("gtree/"))
+            .count();
+        if held == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    let old = b.folders.remove(0);
+    old.shutdown().await;
+    b.add_folder(SHARED, b.root.clone(), "skipped/", Some(a.id));
+    assert!(
+        b.store
+            .needs_for_folder(SHARED)
+            .await
+            .expect("needs")
+            .iter()
+            .any(|row| row.state == "held" && row.path.as_str().starts_with("gtree/")),
+        "held rows survive the restart"
+    );
+    eventually("the expired holdback applies the files without git", || {
+        std::fs::symlink_metadata(b.root.join("gtree/notes.txt")).is_ok_and(|meta| meta.is_file())
+            && std::fs::read_to_string(b.root.join("gtree/notes.txt"))
+                .is_ok_and(|content| content == want)
+            && !b.root.join("gtree/.git").exists()
+    })
+    .await;
+    refs::holds::release(&gate_announce);
+    refs::holds::release(&gate_follow);
+    eventually("the worktree is repaired from the applied files", || {
+        std::fs::symlink_metadata(b.root.join("gtree/.git")).is_ok()
+            && git(&b.root.join("gtree"), &["symbolic-ref", "HEAD"]) == "refs/heads/grove"
+            && oid(&b.root.join("gtree"), "HEAD").as_ref() == Some(&grove_tip)
+            && !b.root.join(".git/worktrees/gtree").exists()
+    })
+    .await;
+    until_quiet(&a, &b, "").await;
+
+    git(&a.root, &["worktree", "remove", "wt"]);
+    eventually("a worktree removed by the peer is removed here", || {
+        !b.root.join("wt/.git").exists() && !worktrees_of(&b.root).contains(&bwt_text)
+    })
+    .await;
+    eventually("the removal leaves no note", || b.warning().is_empty()).await;
+
+    until_quiet(&a, &b, "").await;
+    git(&a.root, &["worktree", "add", "--quiet", "sticky"]);
+    let sticky_tip = git(&a.root, &["rev-parse", "refs/heads/sticky"]);
+    eventually("the sticky worktree syncs to the peer", || {
+        std::fs::symlink_metadata(b.root.join("sticky/.git")).is_ok()
+            && oid(&b.root.join("sticky"), "HEAD").as_ref() == Some(&sticky_tip)
+    })
+    .await;
+    std::fs::create_dir_all(b.root.join("sticky/skipped")).expect("ignored directory");
+    std::fs::write(b.root.join("sticky/skipped/inner.txt"), "keep").expect("ignored file");
+    git(&a.root, &["worktree", "remove", "sticky"]);
+    let mut dropped = a
+        .git
+        .repos
+        .locked()
+        .get(&repo_key)
+        .and_then(|local| local.state.clone())
+        .expect("the announced state");
+    dropped.worktrees.clear();
+    b.git.received(&a.id, dropped);
+    eventually("a dirty worktree is kept and flagged", || {
+        b.warning().contains("worktree kept, not clean: sticky")
+    })
+    .await;
+    std::fs::remove_dir_all(b.root.join("sticky/skipped")).expect("clear the ignored files");
+    let nudged = commit_file(&a.root, "nudge.txt", "nudge");
+    eventually("the nudge commit reaches the peer", || {
+        oid(&b.root, "refs/heads/main").as_ref() == Some(&nudged)
+    })
+    .await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        if a.root.join("sticky/.git").exists() {
+            let output = command(&a.root, &["worktree", "remove", "--force", "sticky"])
+                .output()
+                .expect("git runs");
+            let _ = output.status;
+        }
+        let a_gone = !a.root.join("sticky/.git").exists();
+        let b_gone = !worktrees_of(&b.root)
+            .iter()
+            .any(|path| path.ends_with("/sticky"));
+        if a_gone && b_gone && b.warning().is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out: a removed flagged worktree clears the note; warning={:?}",
+            b.warning()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    until_quiet(&a, &b, "").await;
+    git(&a.root, &["worktree", "add", "--quiet", "pvt"]);
+    let pvt_tip = git(&a.root, &["rev-parse", "refs/heads/pvt"]);
+    let private_file = std::fs::read_to_string(a.root.join("pvt/notes.txt")).expect("pvt file");
+    eventually("the private worktree syncs to the peer", || {
+        std::fs::symlink_metadata(b.root.join("pvt/.git")).is_ok()
+            && std::fs::read_to_string(b.root.join("pvt/notes.txt"))
+                .is_ok_and(|content| content == private_file)
+    })
+    .await;
+    b.trust
+        .modify_config(|doc| doc.set_local_worktree(SHARED, "pvt", true))
+        .await
+        .expect("config");
+    b.folders[0]
+        .ctx
+        .set_local_worktrees(vec![RelativePath::try_new("pvt").expect("path")]);
+    eventually("marking local-only removes the peer's clean copy", || {
+        !worktrees_of(&a.root)
+            .iter()
+            .any(|path| path.ends_with("/pvt"))
+    })
+    .await;
+    assert!(
+        std::fs::symlink_metadata(b.root.join("pvt/.git")).is_ok(),
+        "the local-only copy stays linked"
+    );
+    assert!(
+        std::fs::read_to_string(b.root.join("pvt/notes.txt"))
+            .is_ok_and(|content| content == private_file),
+        "the local-only files survive the peer's tombstones"
+    );
+    b.trust
+        .modify_config(|doc| doc.set_local_worktree(SHARED, "pvt", false))
+        .await
+        .expect("config");
+    std::fs::write(b.root.join("pvt/local.txt"), "kept").expect("untracked file");
+    b.folders[0].ctx.set_local_worktrees(vec![]);
+    eventually("unmarking lets the peer recreate the worktree", || {
+        std::fs::symlink_metadata(a.root.join("pvt/.git")).is_ok()
+            && git(&a.root.join("pvt"), &["symbolic-ref", "HEAD"]) == "refs/heads/pvt"
+            && oid(&a.root.join("pvt"), "HEAD").as_ref() == Some(&pvt_tip)
+    })
+    .await;
+    until_quiet(&a, &b, "").await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        if a.root.join("pvt/.git").exists() {
+            let output = command(&a.root, &["worktree", "remove", "--force", "pvt"])
+                .output()
+                .expect("git runs");
+            let _ = output.status;
+        }
+        if b.root.join("pvt").exists() {
+            std::fs::remove_dir_all(b.root.join("pvt")).expect("clear the local worktree");
+        }
+        let a_gone = !a.root.join("pvt/.git").exists();
+        let b_gone = !worktrees_of(&b.root)
+            .iter()
+            .any(|path| path.ends_with("/pvt"));
+        if a_gone && b_gone && b.warning().is_empty() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out: the local worktree cleanup converges; warning={:?}",
+            b.warning()
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 
     let mut c = Device::start(&dir.join("c"), &script, Path::new("/dev/null")).await;
     let orphan = c.root.join("orphan");

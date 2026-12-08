@@ -363,7 +363,8 @@ const T5_ROWS: &[&str] = &[
     "ignore files above the folder root are not applied",
     "repo exclude and linked worktree apply",
     "symlinked ignore file outside the root is refused",
-    "worktree and submodule boundaries are never synced",
+    "submodules stay boundaries, worktrees of the folder repo sync",
+    "a local-only worktree is excluded from the walk",
     "a worktree .git file is never synced",
     "reserved names in any spelling are never synced",
     "a separate git directory and a worktree folder root stay synced",
@@ -495,6 +496,7 @@ fn run_t5_row(name: &str) {
                 live,
                 scopes: vec![Scope::All],
                 root_dev: super::sys::lstat(&root).expect("stat").dev,
+                local_worktrees: Vec::new().into(),
             });
             assert!(
                 output.missing.is_empty(),
@@ -619,18 +621,19 @@ fn run_t5_row(name: &str) {
             );
             assert!(inroot.is_ignored(), "an in-folder symlink still applies");
         }
-        "worktree and submodule boundaries are never synced" => {
+        "submodules stay boundaries, worktrees of the folder repo sync" => {
             std::fs::create_dir_all(root.join(".git")).expect("repository");
             write("main.rs", "main");
             write("wt/.git", "gitdir: ../.git/worktrees/wt\n");
             write("wt/src/lib.rs", "worktree");
+            write("foreign/.git", "gitdir: /srv/main/.git/worktrees/foreign\n");
+            write("foreign/src/lib.rs", "foreign");
             write("vendor/lib/.git", "gitdir: ../../.git/modules/vendor/lib\n");
             write("vendor/lib/lib.rs", "submodule");
             let rules = IgnoreRules::new(vec![]);
             for (rel, is_dir) in [
-                ("wt", true),
-                ("wt", false),
-                ("wt/src/lib.rs", false),
+                ("foreign", true),
+                ("foreign/src/lib.rs", false),
                 ("vendor/lib", true),
                 ("vendor/lib/lib.rs", false),
             ] {
@@ -639,19 +642,105 @@ fn run_t5_row(name: &str) {
                     "{rel:?} lies in a repository boundary"
                 );
             }
-            for (rel, is_dir) in [("main.rs", false), ("vendor", true), ("gone/a.rs", false)] {
+            for (rel, is_dir) in [
+                ("main.rs", false),
+                ("wt", true),
+                ("wt/src/lib.rs", false),
+                ("vendor", true),
+                ("gone/a.rs", false),
+            ] {
                 assert!(!ignored(&rules, rel, is_dir), "{rel:?} must stay synced");
             }
-            for rel in ["wt/new.rs", "vendor/lib/new.rs"] {
-                assert!(
+            for (rel, ok) in [
+                ("wt/new.rs", true),
+                ("foreign/new.rs", false),
+                ("vendor/lib/new.rs", false),
+            ] {
+                assert_eq!(
                     super::commit::check_ancestors(
                         &root,
                         &RelativePath::try_new(rel).expect("path")
                     )
-                    .is_err(),
+                    .is_ok(),
+                    ok,
                     "nothing is written or served through a boundary: {rel}"
                 );
             }
+            let rows = [
+                ("wt", crate::model::Kind::Dir, None),
+                ("wt/src", crate::model::Kind::Dir, None),
+                (
+                    "wt/src/lib.rs",
+                    crate::model::Kind::File,
+                    Some(hash(b"worktree")),
+                ),
+                ("foreign", crate::model::Kind::Dir, None),
+            ];
+            let live: std::collections::HashMap<_, _> = rows
+                .into_iter()
+                .map(|(rel, kind, hash)| {
+                    let path = RelativePath::try_new(rel).expect("path");
+                    let row = crate::model::FileInfo {
+                        path: path.clone(),
+                        kind,
+                        size: 0,
+                        mtime_ns: 0,
+                        executable: false,
+                        hash,
+                        symlink_target: None,
+                        deleted: false,
+                        version: Version::from_pairs(vec![(1, 1)]),
+                        modified_by: DeviceId::from_bytes([1u8; 32]),
+                        seq: 0,
+                    };
+                    (path, (row, None))
+                })
+                .collect();
+            let output = run_walk(WalkInput {
+                root: root.clone(),
+                ignore_rules: rules,
+                live,
+                scopes: vec![Scope::All],
+                root_dev: super::sys::lstat(&root).expect("stat").dev,
+                local_worktrees: Vec::new().into(),
+            });
+            assert!(
+                output.missing.is_empty(),
+                "a new boundary must not tombstone: {:?}",
+                output.missing
+            );
+            let mut flagged: Vec<&str> = output.to_flag.iter().map(RelativePath::as_str).collect();
+            flagged.sort();
+            assert_eq!(flagged, ["foreign"]);
+            let mut authored: Vec<&str> = output
+                .pending
+                .iter()
+                .map(|change| change.path.as_str())
+                .collect();
+            authored.sort();
+            assert_eq!(authored, ["main.rs", "vendor"]);
+            let mut repos: Vec<(Option<&str>, RepoKind)> = output
+                .repos
+                .iter()
+                .map(|repo| (repo.path.as_ref().map(RelativePath::as_str), repo.kind))
+                .collect();
+            repos.sort_by_key(|(path, _)| *path);
+            assert_eq!(
+                repos,
+                [
+                    (None, RepoKind::Repository),
+                    (Some("foreign"), RepoKind::LinkedWorktree),
+                    (Some("vendor/lib"), RepoKind::Submodule),
+                    (Some("wt"), RepoKind::LinkedWorktree),
+                ]
+            );
+        }
+        "a local-only worktree is excluded from the walk" => {
+            std::fs::create_dir_all(root.join(".git")).expect("repository");
+            write("wt/.git", "gitdir: ../.git/worktrees/wt\n");
+            write("wt/src/lib.rs", "worktree");
+            write("plain.txt", "plain");
+            let rules = IgnoreRules::new(vec![]);
             let rows = [
                 ("wt", crate::model::Kind::Dir, None),
                 ("wt/src", crate::model::Kind::Dir, None),
@@ -687,35 +776,29 @@ fn run_t5_row(name: &str) {
                 live,
                 scopes: vec![Scope::All],
                 root_dev: super::sys::lstat(&root).expect("stat").dev,
+                local_worktrees: vec![RelativePath::try_new("wt").expect("path")].into(),
             });
-            assert!(
-                output.missing.is_empty(),
-                "a new boundary must not tombstone: {:?}",
-                output.missing
-            );
             let mut flagged: Vec<&str> = output.to_flag.iter().map(RelativePath::as_str).collect();
             flagged.sort();
-            assert_eq!(flagged, ["wt", "wt/src", "wt/src/lib.rs"]);
-            let mut authored: Vec<&str> = output
+            assert_eq!(
+                flagged,
+                ["wt", "wt/src", "wt/src/lib.rs"],
+                "live rows under a local-only worktree are flagged"
+            );
+            let authored: Vec<&str> = output
                 .pending
                 .iter()
                 .map(|change| change.path.as_str())
                 .collect();
-            authored.sort();
-            assert_eq!(authored, ["main.rs", "vendor"]);
-            let mut repos: Vec<(Option<&str>, RepoKind)> = output
-                .repos
-                .iter()
-                .map(|repo| (repo.path.as_ref().map(RelativePath::as_str), repo.kind))
-                .collect();
-            repos.sort_by_key(|(path, _)| *path);
             assert_eq!(
-                repos,
-                [
-                    (None, RepoKind::Repository),
-                    (Some("vendor/lib"), RepoKind::Submodule),
-                    (Some("wt"), RepoKind::LinkedWorktree),
-                ]
+                authored,
+                ["plain.txt"],
+                "nothing under a local-only worktree is authored"
+            );
+            assert!(output.missing.is_empty(), "no tombstones for local paths");
+            assert!(
+                output.repos.iter().all(|repo| repo.path.is_none()),
+                "a local-only worktree is not recorded as a repository"
             );
         }
         "a worktree .git file is never synced" => {
@@ -3599,6 +3682,7 @@ async fn run_t7_row(name: &str) {
                 live,
                 scopes: vec![Scope::All],
                 root_dev: real_dev.wrapping_add(1),
+                local_worktrees: Vec::new().into(),
             });
             assert!(
                 output
