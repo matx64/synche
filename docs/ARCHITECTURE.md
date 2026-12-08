@@ -64,7 +64,7 @@ The dialer probes when candidates are missing or a dial fails, classifies wrong-
 
 ## HTTP API and GUI
 
-The API is documented in [`docs/API.md`](API.md). Security posture: loopback bind by default, Host allowlist (DNS-rebinding), Origin guard (CSRF), a token-bought single-use ticket that sets an `HttpOnly` session cookie for mutating endpoints, security headers on every response. The GUI is a single page (`gui/index.html`) over the JSON API and SSE events, embedded in the binary.
+The API is documented in [`docs/API.md`](API.md). Security posture: loopback bind by default, Host allowlist (DNS-rebinding), Origin guard (CSRF), a token-bought single-use ticket that sets an `HttpOnly` session cookie for mutating endpoints, security headers on every response. The GUI is a single page (`gui/index.html`) over the JSON API and SSE events, embedded in the binary. The shell is static HTML (head, nav, view containers and dialogs); every list renders client-side from the JSON API into hash-routed views (`#overview`, `#devices`, `#folders`, `#repos`, `#conflicts`, `#settings`), and SSE named events refetch the affected lists.
 
 ## Persistence
 

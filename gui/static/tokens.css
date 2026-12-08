@@ -61,6 +61,7 @@
   --color-conflict-soft: #F3EDFF;
   --color-danger: #C41A48;
   --color-danger-soft: #FDE8EE;
+  --color-backdrop: rgb(0 0 0 / 0.45);
 }
 
 @media (prefers-color-scheme: dark) {
@@ -82,6 +83,7 @@
     --color-conflict-soft: #231A38;
     --color-danger: #FF6B8F;
     --color-danger-soft: #2B1018;
+    --color-backdrop: rgb(0 0 0 / 0.6);
   }
 }
 
@@ -103,4 +105,5 @@
   --color-conflict-soft: #231A38;
   --color-danger: #FF6B8F;
   --color-danger-soft: #2B1018;
+  --color-backdrop: rgb(0 0 0 / 0.6);
 }
