@@ -23,6 +23,7 @@ use std::sync::Mutex as StdMutex;
 use tokio::sync::{broadcast, mpsc, watch};
 
 pub use sse::RepoDivergence;
+pub use sse::RepoPeer;
 pub use sse::RepoWorktree;
 pub use sse::SseEvent;
 pub use sse::channel;

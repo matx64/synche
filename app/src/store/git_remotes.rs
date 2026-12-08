@@ -38,4 +38,32 @@ impl Store {
             .map(|row| row.try_get("remote_name").map_err(Into::into))
             .collect()
     }
+
+    pub async fn git_remote_devices(&self) -> Result<Vec<(DeviceId, String)>, StoreError> {
+        let rows = sqlx::query("SELECT device, remote_name FROM git_remotes ORDER BY remote_name")
+            .fetch_all(&self.pool)
+            .await?;
+        let mut devices = Vec::with_capacity(rows.len());
+        for row in rows {
+            let device: Vec<u8> = match row.try_get("device") {
+                Ok(device) => device,
+                Err(error) => {
+                    tracing::warn!("skipping a malformed git remote row: {error}");
+                    continue;
+                }
+            };
+            let device = match <[u8; 32]>::try_from(device) {
+                Ok(device) => DeviceId::from_bytes(device),
+                Err(_) => {
+                    tracing::warn!("skipping a git remote row with a malformed device key");
+                    continue;
+                }
+            };
+            match row.try_get::<String, _>("remote_name") {
+                Ok(name) => devices.push((device, name)),
+                Err(error) => tracing::warn!("skipping a malformed git remote row: {error}"),
+            }
+        }
+        Ok(devices)
+    }
 }

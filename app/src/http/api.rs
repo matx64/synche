@@ -356,6 +356,7 @@ async fn folders(State(state): State<Arc<HttpState>>) -> Response {
             .as_ref()
             .map(|ctx| ctx.git_worktrees())
             .unwrap_or_default();
+        let statuses = ctx.as_ref().map(|ctx| ctx.git_status()).unwrap_or_default();
         let mut repos: BTreeMap<String, serde_json::Value> = BTreeMap::new();
         for (repo, per_device) in divergences {
             let path = if repo.is_empty() {
@@ -378,7 +379,16 @@ async fn folders(State(state): State<Arc<HttpState>>) -> Response {
                     })
                 })
                 .collect();
-            repos.insert(path.clone(), json!({ "path": path, "diverged": diverged }));
+            repos.insert(
+                path.clone(),
+                json!({
+                    "path": path,
+                    "head": null,
+                    "dirty": null,
+                    "peers": [],
+                    "diverged": diverged
+                }),
+            );
         }
         for (repo, views) in worktrees {
             let path = if repo.is_empty() {
@@ -386,9 +396,15 @@ async fn folders(State(state): State<Arc<HttpState>>) -> Response {
             } else {
                 repo
             };
-            let entry = repos
-                .entry(path.clone())
-                .or_insert_with(|| json!({ "path": path, "diverged": [] }));
+            let entry = repos.entry(path.clone()).or_insert_with(|| {
+                json!({
+                    "path": path,
+                    "head": null,
+                    "dirty": null,
+                    "peers": [],
+                    "diverged": []
+                })
+            });
             entry["worktrees"] = json!(
                 views
                     .iter()
@@ -404,6 +420,32 @@ async fn folders(State(state): State<Arc<HttpState>>) -> Response {
                             row["note"] = json!(note);
                         }
                         row
+                    })
+                    .collect::<Vec<_>>()
+            );
+        }
+        for (repo, status) in statuses {
+            let path = if repo.is_empty() {
+                ".".to_string()
+            } else {
+                repo
+            };
+            let entry = repos
+                .entry(path.clone())
+                .or_insert_with(|| json!({ "path": path, "diverged": [] }));
+            entry["head"] = json!(status.head);
+            entry["dirty"] = json!(status.dirty);
+            entry["peers"] = json!(
+                status
+                    .peers
+                    .iter()
+                    .map(|peer| {
+                        json!({
+                            "device": device_id_text(peer.device),
+                            "name": state.trust.device_name(&peer.device),
+                            "ahead": peer.ahead,
+                            "behind": peer.behind,
+                        })
                     })
                     .collect::<Vec<_>>()
             );

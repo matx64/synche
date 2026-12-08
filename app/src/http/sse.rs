@@ -19,6 +19,14 @@ pub struct RepoWorktree {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct RepoPeer {
+    pub device: String,
+    pub name: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(tag = "event", content = "data")]
 pub enum SseEvent {
     DeviceConnected {
@@ -79,6 +87,9 @@ pub enum SseEvent {
     RepoStateChanged {
         folder: String,
         repo: String,
+        head: Option<String>,
+        dirty: Option<bool>,
+        peers: Vec<RepoPeer>,
         diverged: Vec<RepoDivergence>,
         worktrees: Vec<RepoWorktree>,
     },

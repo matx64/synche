@@ -52,6 +52,7 @@ pub(crate) struct FolderActor {
     pub(crate) reset_watch: super::resets::ResetWatch,
     pub(crate) registry: Arc<super::FolderRegistry>,
     pub(crate) watcher_limit_60s: bool,
+    pub(crate) exclude_written: bool,
     pub(crate) msgs: tokio::sync::mpsc::Sender<FolderMsg>,
     #[cfg(test)]
     pub(crate) hook: Option<RaceHook>,
@@ -84,6 +85,7 @@ impl FolderActor {
             sources: HashMap::new(),
             reset_watch: super::resets::ResetWatch::default(),
             watcher_limit_60s: false,
+            exclude_written: false,
             msgs,
             #[cfg(test)]
             hook: None,
@@ -752,7 +754,7 @@ impl FolderActor {
         commit::run_blocking(move || marker::write(&root, &marker_file)).await
     }
 
-    async fn write_exclude_line(&self) {
+    pub(crate) async fn write_exclude_line(&self) {
         let root = self.ctx.root.clone();
         let git = self.options.git;
         let _ = tokio::task::spawn_blocking(move || marker::write_exclude_line(&root, git)).await;

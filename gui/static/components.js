@@ -14,7 +14,7 @@ function escapeHtml(s) {
   );
 }
 
-export function dirListItem({ id, name }) {
+export function dirListItem({ id, name, warning, repos }) {
   const safeId = escapeHtml(id);
   const safeName = escapeHtml(name);
   return `<details class="list-item dir-item" id="dir-${safeId}" data-name="${safeName}">
@@ -33,6 +33,9 @@ export function dirListItem({ id, name }) {
             </summary>
 
             <div class="dir-activity" hidden></div>
+
+            ${warning ? `<div class="dir-warning">${escapeHtml(warning)}</div>` : ""}
+            ${repositoryBlock(repos)}
 
             <div class="dir-actions">
             <button class="btn btn-danger-soft icon-btn remove-dir-btn" type="button">
@@ -110,6 +113,57 @@ export function peerListItem({ id, name, short, connected, error }) {
           </details>`;
 }
 
+function repositoryBlock(repos) {
+  const items = (repos || []).map((repo) => repositoryItem(repo)).join("");
+  if (!items) {
+    return "";
+  }
+  return `<div class="repo-list">${items}</div>`;
+}
+
+function repositoryItem(repo) {
+  const lines = [];
+  const branch = repo.head ? `<span class="repo-branch">${escapeHtml(repo.head)}</span>` : "";
+  const dirty =
+    repo.dirty === true
+      ? `<span class="repo-dirty is-dirty">dirty</span>`
+      : repo.dirty === false
+        ? `<span class="repo-dirty">clean</span>`
+        : "";
+  lines.push(
+    `<div class="repo-line"><span class="repo-path"><code>${escapeHtml(repo.path)}</code></span>${branch}${dirty}</div>`,
+  );
+  for (const peer of repo.peers || []) {
+    lines.push(
+      `<div class="repo-line"><span class="repo-peer-name">${escapeHtml(peer.name || peer.device)}</span><span class="repo-counts">↑${peer.ahead} ↓${peer.behind}</span></div>`,
+    );
+  }
+  for (const row of repo.diverged || []) {
+    lines.push(
+      `<div class="repo-line repo-diverged"><span class="repo-peer-name">${escapeHtml(row.name || row.device)}</span><span class="repo-counts">${escapeHtml(row.branch)} diverged ↑${row.ahead} ↓${row.behind}</span></div>`,
+    );
+  }
+  for (const worktree of repo.worktrees || []) {
+    const note = worktree.note ? ` title="${escapeHtml(worktree.note)}"` : "";
+    const head = worktree.head ? ` · ${escapeHtml(worktree.head)}` : "";
+    lines.push(
+      `<div class="repo-line"${note}><span class="repo-path"><code>${escapeHtml(worktree.path)}</code></span><span class="repo-counts">${escapeHtml(worktree.state)}${head}</span>${worktreeToggle(worktree)}</div>`,
+    );
+  }
+  if (lines.length === 0) {
+    return "";
+  }
+  return `<div class="repo-item">${lines.join("")}</div>`;
+}
+
+function worktreeToggle(worktree) {
+  if (worktree.state !== "synced" && worktree.state !== "local") {
+    return "";
+  }
+  const local = worktree.state === "local";
+  return `<button class="btn btn-ghost repo-local-btn" data-path="${escapeHtml(worktree.path)}" data-local="${local ? "false" : "true"}" type="button">${local ? "Publish" : "Local only"}</button>`;
+}
+
 function insertListItem(listElement, html) {
   const emptyState = listElement.querySelector(".empty-state");
   if (emptyState) {
@@ -169,12 +223,20 @@ export async function refreshFolders() {
   if (!list) return false;
   try {
     const data = await result.response.json();
+    const open = new Set();
     list
       .querySelectorAll('details[id^="dir-"]')
-      .forEach((el) => el.remove());
+      .forEach((el) => {
+        if (el.open) open.add(el.id);
+        el.remove();
+      });
     for (const dir of data.folders || []) {
       insertListItem(list, dirListItem(dir));
     }
+    open.forEach((id) => {
+      const el = document.getElementById(id);
+      if (el) el.open = true;
+    });
     updateDirEmptyState(list);
     return true;
   } catch (err) {

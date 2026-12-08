@@ -8,7 +8,9 @@ use super::walk::{
     MAX_HINT_SCOPES, SCAN_ERROR_PREFIX, Scope, StatContent, WalkInput, WalkOutput, coalesce_scopes,
     has_missing_ancestor, run_walk,
 };
+use crate::folder::GitNote;
 use crate::folder::sys::{DirHandle, lstat};
+use crate::git::RepoKind;
 use crate::model::{FileInfo, Kind, Version, VersionFull};
 use crate::store::StoreError;
 use crate::util::hash::FileSignature;
@@ -405,6 +407,23 @@ impl FolderActor {
             },
             walk.repos,
         );
+        let capability = (!self.ctx.repos().is_empty())
+            .then(|| self.options.git.warning())
+            .flatten();
+        self.ctx.set_git_note(GitNote::Capability, "", capability);
+        let has_root_repo = self
+            .ctx
+            .repos()
+            .iter()
+            .any(|repo| repo.path.is_none() && repo.kind == RepoKind::Repository);
+        if has_root_repo {
+            if !self.exclude_written {
+                self.write_exclude_line().await;
+                self.exclude_written = true;
+            }
+        } else {
+            self.exclude_written = false;
+        }
         let mut rows: Vec<IndexRow> = Vec::new();
         let mut authoring_failed = false;
         for change in walk.pending {

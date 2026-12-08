@@ -1,7 +1,9 @@
 use super::command::WorkTree;
 use super::watch::RepoWatcher;
-use super::{GitService, RepoKey, state, until_stopped};
-use crate::folder::{FolderCtx, FolderStateKind, GitNote, WorktreeState, WorktreeView};
+use super::{GitService, RepoKey, STATUS_INTERVAL, state, until_stopped};
+use crate::folder::{
+    FolderCtx, FolderStateKind, GitNote, RepoPeerStatus, RepoStatus, WorktreeState, WorktreeView,
+};
 use crate::git::RepoKind;
 use crate::model::DeviceId;
 use crate::net::messages::{Head, RepoState};
@@ -11,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio::time::MissedTickBehavior;
 
@@ -35,6 +37,34 @@ pub(super) struct Local {
     pub tree: WorkTree,
     pub state: Option<RepoState>,
     branches: BTreeSet<String>,
+    status: Option<StatusCache>,
+}
+
+#[derive(Clone)]
+struct PeerCount {
+    device: DeviceId,
+    tip: String,
+    ahead: u32,
+    behind: u32,
+}
+
+#[derive(Clone)]
+struct StatusCache {
+    head: Head,
+    refs: [u8; 32],
+    dirty: Option<bool>,
+    dirty_at: Instant,
+    peers: Vec<PeerCount>,
+}
+
+struct Reading(Arc<GitService>, RepoKey);
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        if self.0.reads.locked().remove(&self.1).unwrap_or(false) {
+            self.0.refresh(self.1.clone());
+        }
+    }
 }
 
 fn place(repo: &str) -> &str {
@@ -164,6 +194,7 @@ impl GitService {
                         tree,
                         state: None,
                         branches: BTreeSet::new(),
+                        status: None,
                     }
                 });
             }
@@ -177,6 +208,7 @@ impl GitService {
                 ctx.set_git_note(GitNote::Fetch, &key.1, None);
                 ctx.clear_git_divergences(&key.1);
                 ctx.clear_git_worktrees(&key.1);
+                ctx.clear_git_status(&key.1);
             }
         }
         if !gone.is_empty() {
@@ -258,7 +290,23 @@ impl GitService {
         let Some(service) = self.me.upgrade() else {
             return;
         };
-        self.spawn(async move { service.read_repo(key, tree).await });
+        {
+            let mut reads = self.reads.locked();
+            match reads.get_mut(&key) {
+                Some(again) => {
+                    *again = true;
+                    return;
+                }
+                None => {
+                    reads.insert(key.clone(), false);
+                }
+            }
+        }
+        let claim = Reading(service.clone(), key.clone());
+        self.spawn(async move {
+            let _claim = claim;
+            service.read_repo(key, tree).await;
+        });
     }
 
     pub(super) fn heard_counter(&self, key: &RepoKey) -> u64 {
@@ -363,6 +411,147 @@ impl GitService {
         }
     }
 
+    async fn read_dirty(&self, tree: &WorkTree) -> Option<bool> {
+        let finished = tree
+            .read(&["status", "--porcelain=v1", "--untracked-files=normal", "-z"])
+            .await
+            .inspect_err(|error| {
+                tracing::debug!("could not read the dirty state: {error}");
+            })
+            .ok()?;
+        let finished = finished
+            .success()
+            .inspect_err(|error| {
+                tracing::debug!("could not read the dirty state: {error}");
+            })
+            .ok()?;
+        Some(!finished.stdout.is_empty())
+    }
+
+    fn previous_dirty(cache: Option<&StatusCache>) -> (Option<bool>, Instant) {
+        cache
+            .map(|cache| (cache.dirty, cache.dirty_at))
+            .unwrap_or((None, Instant::now()))
+    }
+
+    async fn repo_status(
+        &self,
+        key: &RepoKey,
+        ctx: &FolderCtx,
+        tree: &WorkTree,
+        read: &RepoState,
+    ) -> RepoStatus {
+        let cache = self
+            .repos
+            .locked()
+            .get(key)
+            .and_then(|local| local.status.clone());
+        let moved = cache
+            .as_ref()
+            .is_none_or(|cache| cache.head != read.head || cache.refs != read.refs);
+        let expired = moved
+            || cache
+                .as_ref()
+                .is_none_or(|cache| cache.dirty_at.elapsed() >= STATUS_INTERVAL);
+        let (dirty, dirty_at) = if expired {
+            match self.read_dirty(tree).await {
+                Some(dirty) => (Some(dirty), Instant::now()),
+                None => Self::previous_dirty(cache.as_ref()),
+            }
+        } else {
+            Self::previous_dirty(cache.as_ref())
+        };
+        let mut peers: Vec<PeerCount> = Vec::new();
+        if let Head::Branch(branch, tip) = &read.head
+            && let Ok(remotes) = self.store.git_remote_devices().await
+        {
+            let shared: Vec<_> = remotes
+                .into_iter()
+                .filter(|(device, _)| ctx.shared(device))
+                .collect();
+            if !shared.is_empty()
+                && let Ok(tracked) = super::refs::list_refs(tree, "refs/remotes/").await
+            {
+                for (device, name) in shared {
+                    let reference = format!("{name}/{branch}");
+                    let Some(remote_tip) = tracked.get(&reference) else {
+                        continue;
+                    };
+                    let reused = (!moved).then(|| {
+                        cache.as_ref().and_then(|cache| {
+                            cache
+                                .peers
+                                .iter()
+                                .find(|peer| peer.device == device && peer.tip == *remote_tip)
+                        })
+                    });
+                    let Some((ahead, behind)) = (match reused.flatten() {
+                        Some(peer) => Some((peer.ahead, peer.behind)),
+                        None if remote_tip == tip => Some((0, 0)),
+                        None => self.branch_counts(tree, tip, remote_tip).await,
+                    }) else {
+                        continue;
+                    };
+                    peers.push(PeerCount {
+                        device,
+                        tip: remote_tip.clone(),
+                        ahead,
+                        behind,
+                    });
+                }
+            }
+        }
+        peers.sort_by_key(|peer| peer.device);
+        let status = RepoStatus {
+            head: state::head_text(&read.head),
+            dirty,
+            peers: peers
+                .iter()
+                .map(|peer| RepoPeerStatus {
+                    device: peer.device,
+                    ahead: peer.ahead,
+                    behind: peer.behind,
+                })
+                .collect(),
+        };
+        if let Some(local) = self.repos.locked().get_mut(key) {
+            local.status = Some(StatusCache {
+                head: read.head.clone(),
+                refs: read.refs,
+                dirty,
+                dirty_at,
+                peers,
+            });
+        }
+        status
+    }
+
+    async fn branch_counts(
+        &self,
+        tree: &WorkTree,
+        local_tip: &str,
+        remote_tip: &str,
+    ) -> Option<(u32, u32)> {
+        let range = format!("{local_tip}...{remote_tip}");
+        let counted = tree
+            .read(&["rev-list", "--left-right", "--count", &range])
+            .await;
+        let finished = counted
+            .inspect_err(|error| {
+                tracing::debug!("could not count {range}: {error}");
+            })
+            .ok()?
+            .success()
+            .inspect_err(|error| {
+                tracing::debug!("could not count {range}: {error}");
+            })
+            .ok()?;
+        let line = finished.line();
+        line.split_once('\t')
+            .or_else(|| line.split_once(' '))
+            .and_then(|(left, right)| Some((left.trim().parse().ok()?, right.trim().parse().ok()?)))
+    }
+
     async fn read_repo(&self, key: RepoKey, tree: WorkTree) {
         if self.stopped() {
             return;
@@ -371,61 +560,74 @@ impl GitService {
             return;
         };
         let lock = self.repo_lock(&key);
-        let _guard = lock.lock().await;
-        let Ok((mut read, branches, mut views)) = state::read_state(&tree, &ctx, &key.1).await
-        else {
-            tracing::debug!("could not read the repository state of {:?}", key.1);
-            return;
-        };
-        #[cfg(test)]
-        super::refs::holds::at(&format!("announce:{}", key.1)).await;
-        let fresh = matches!(read.head, Head::Unborn(_)) && branches.is_empty();
-        let Some(stamp) = self.observe_head(&key, &read.head, fresh).await else {
-            return;
-        };
-        read.head_stamp = stamp.0;
-        debug_assert!(
-            fresh || read.head_stamp != (0, DeviceId::from_bytes([0; 32])),
-            "a non-fresh frame carries the zero stamp"
-        );
-        for pending in ctx_pending_under(&ctx, &key.1) {
-            if views.iter().any(|view| view.path == pending.as_str()) {
-                continue;
+        let read = {
+            let _guard = lock.lock().await;
+            let Ok((mut read, branches, mut views)) = state::read_state(&tree, &ctx, &key.1).await
+            else {
+                tracing::debug!("could not read the repository state of {:?}", key.1);
+                return;
+            };
+            #[cfg(test)]
+            super::refs::holds::at(&format!("announce:{}", key.1)).await;
+            let fresh = matches!(read.head, Head::Unborn(_)) && branches.is_empty();
+            let Some(stamp) = self.observe_head(&key, &read.head, fresh).await else {
+                return;
+            };
+            read.head_stamp = stamp.0;
+            debug_assert!(
+                fresh || read.head_stamp != (0, DeviceId::from_bytes([0; 32])),
+                "a non-fresh frame carries the zero stamp"
+            );
+            for pending in ctx_pending_under(&ctx, &key.1) {
+                if views.iter().any(|view| view.path == pending.as_str()) {
+                    continue;
+                }
+                views.push(WorktreeView {
+                    path: pending.as_str().to_string(),
+                    head: None,
+                    state: WorktreeState::Pending,
+                    note: None,
+                });
             }
-            views.push(WorktreeView {
-                path: pending.as_str().to_string(),
-                head: None,
-                state: WorktreeState::Pending,
-                note: None,
-            });
-        }
-        let announced = self.announced_worktrees(&key);
-        for view in &mut views {
-            let note_key = state::note_key(&key.1, &view.path);
-            view.note = ctx.git_note(GitNote::Worktree, &note_key).or_else(|| {
-                (view.state == WorktreeState::Synced
-                    && !announced.iter().any(|path| path == &view.path))
-                .then(|| "not announced by peers".to_string())
-            });
-        }
-        views.sort_by(|a, b| a.path.cmp(&b.path));
-        ctx.set_git_worktrees(&key.1, views);
-        let before = self
-            .repos
-            .locked()
-            .get(&key)
-            .map(|local| local.branches.clone())
-            .unwrap_or_default();
-        self.track_deleted_branches(&key, &tree, &before, &branches)
-            .await;
-        let mut repos = self.repos.locked();
-        let Some(local) = repos.get_mut(&key) else {
-            return;
+            let announced = self.announced_worktrees(&key);
+            for view in &mut views {
+                let note_key = state::note_key(&key.1, &view.path);
+                view.note = ctx.git_note(GitNote::Worktree, &note_key).or_else(|| {
+                    (view.state == WorktreeState::Synced
+                        && !announced.iter().any(|path| path == &view.path))
+                    .then(|| "not announced by peers".to_string())
+                });
+            }
+            views.sort_by(|a, b| a.path.cmp(&b.path));
+            let before = self
+                .repos
+                .locked()
+                .get(&key)
+                .map(|local| local.branches.clone())
+                .unwrap_or_default();
+            self.track_deleted_branches(&key, &tree, &before, &branches)
+                .await;
+            {
+                let mut repos = self.repos.locked();
+                let Some(local) = repos.get_mut(&key) else {
+                    return;
+                };
+                local.branches = branches.iter().cloned().collect();
+                if local.state.as_ref() != Some(&read) {
+                    local.state = Some(read.clone());
+                    self.version.send_modify(|version| *version += 1);
+                }
+            }
+            ctx.set_git_worktrees(&key.1, views);
+            read
         };
-        local.branches = branches.iter().cloned().collect();
-        if local.state.as_ref() != Some(&read) {
-            local.state = Some(read);
-            self.version.send_modify(|version| *version += 1);
+        if !self.repos.locked().contains_key(&key) {
+            return;
+        }
+        let _guard = lock.lock().await;
+        let status = self.repo_status(&key, &ctx, &tree, &read).await;
+        if self.repos.locked().contains_key(&key) {
+            ctx.set_git_status(&key.1, status);
         }
     }
 }

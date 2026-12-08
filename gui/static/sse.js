@@ -14,6 +14,7 @@ es.addEventListener("PairingResolved", () => refreshDevices());
 es.addEventListener("FolderOffered", () => refreshFolders());
 es.addEventListener("FolderStateChanged", () => refreshFolders());
 es.addEventListener("ItemFailed", () => refreshFolders());
+es.addEventListener("RepoStateChanged", () => refreshFolders());
 es.addEventListener("ConflictDetected", () => refreshConflicts());
 es.addEventListener("ConflictResolved", () => refreshConflicts());
 es.addEventListener("SettingsChanged", () => refreshFolders());

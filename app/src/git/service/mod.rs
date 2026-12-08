@@ -46,6 +46,7 @@ use watch::RepoWatcher;
 
 pub const FOLLOW_GRACE: Duration = Duration::from_secs(2);
 pub const NEEDS_POLL: Duration = Duration::from_millis(200);
+pub const STATUS_INTERVAL: Duration = Duration::from_secs(30);
 pub const LOCK_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_millis(250),
     Duration::from_millis(500),
@@ -105,6 +106,7 @@ pub struct GitService {
     version: signal::Sender<u64>,
     stop: signal::Sender<bool>,
     repos: Mutex<HashMap<RepoKey, Local>>,
+    reads: Mutex<HashMap<RepoKey, bool>>,
     locks: Mutex<HashMap<RepoKey, Arc<TokioMutex<()>>>>,
     peers: Mutex<HashMap<DeviceId, Peer>>,
     grudges: Mutex<HashMap<(DeviceId, RepoKey), Failed>>,
@@ -159,6 +161,7 @@ impl GitService {
             version: signal::channel(0).0,
             stop: signal::channel(false).0,
             repos: Mutex::new(HashMap::new()),
+            reads: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
             peers: Mutex::new(HashMap::new()),
             grudges: Mutex::new(HashMap::new()),
