@@ -31,7 +31,7 @@ use command::{GitEnv, WorkTree};
 use fetch::HelperPaths;
 pub use follow::Backoff;
 use follow::{Failed, Peer};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::future::Future;
 use std::io;
@@ -87,7 +87,7 @@ pub fn socket_path(data_dir: &Path) -> PathBuf {
     }
 }
 
-type RepoKey = (FolderId, String);
+pub(super) type RepoKey = (FolderId, String);
 
 pub struct GitService {
     me: Weak<GitService>,
@@ -116,6 +116,7 @@ pub struct GitService {
             std::collections::BTreeSet<crate::util::paths::RelativePath>,
         >,
     >,
+    checkouts: Mutex<BTreeMap<RepoKey, BTreeMap<String, String>>>,
     sessions: Mutex<u64>,
     tasks: Mutex<Option<JoinSet<()>>>,
 }
@@ -166,6 +167,7 @@ impl GitService {
             peers: Mutex::new(HashMap::new()),
             grudges: Mutex::new(HashMap::new()),
             refused: Mutex::new(std::collections::BTreeMap::new()),
+            checkouts: Mutex::new(BTreeMap::new()),
             sessions: Mutex::new(0),
             tasks: Mutex::new(Some(JoinSet::new())),
         });

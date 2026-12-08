@@ -1,9 +1,12 @@
 use super::GitService;
 use super::command::{GitError, WorkTree};
+use super::state::RawWorktree;
+use crate::folder::ignore::{ChainCache, IgnoreRules};
 use crate::folder::{BranchDivergence, FolderCtx, GitNote};
 use crate::model::DeviceId;
 use crate::net::messages::{Head, ObjectFormat, RepoState};
 use crate::util::paths::{RelativePath, device_id_text};
+use crate::util::sync::MutexExt as _;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 const HEADS: &str = "refs/heads/";
@@ -386,27 +389,24 @@ fn applied(applied: bool) -> HeadOutcome {
 }
 
 async fn refresh_worktrees(
-    tree: &WorkTree,
     ctx: &FolderCtx,
     service: &GitService,
     repo: &str,
+    worktrees: &[RawWorktree],
     moved: &BTreeSet<String>,
-    before: &BTreeMap<String, String>,
 ) -> Result<(), GitError> {
     if moved.is_empty() {
         return Ok(());
     }
     let root = std::fs::canonicalize(&ctx.root).unwrap_or_else(|_| ctx.root.clone());
-    for raw in super::state::worktree_list(tree).await? {
+    for raw in worktrees {
         if raw.bare || raw.prunable || raw.abs == root.join(repo) {
             continue;
         }
-        let Some(Head::Branch(branch, after)) = raw.head else {
+        let Some(Head::Branch(branch, _)) = &raw.head else {
             continue;
         };
-        if !moved.contains(&branch)
-            || before.get(&branch).map(String::as_str) == Some(after.as_str())
-        {
+        if !moved.contains(branch) {
             continue;
         }
         let Some(rel) = raw
@@ -431,6 +431,73 @@ async fn refresh_worktrees(
             .await?;
     }
     Ok(())
+}
+
+fn checked_out_elsewhere(
+    ctx: &FolderCtx,
+    repo: &str,
+    worktrees: &[RawWorktree],
+) -> BTreeMap<String, String> {
+    let root = std::fs::canonicalize(&ctx.root).unwrap_or_else(|_| ctx.root.clone());
+    let rules = IgnoreRules::new(ctx.spec.ignore_patterns.clone());
+    let mut cache = ChainCache::new();
+    let mut out = BTreeMap::new();
+    for raw in worktrees {
+        if raw.bare || raw.prunable || raw.abs == root.join(repo) {
+            continue;
+        }
+        let Some(name) = (match &raw.head {
+            Some(Head::Branch(name, _) | Head::Unborn(name)) => Some(name),
+            _ => None,
+        }) else {
+            continue;
+        };
+        let Some(rel) = raw
+            .abs
+            .strip_prefix(&root)
+            .ok()
+            .and_then(|rest| rest.to_str())
+            .and_then(|rest| RelativePath::try_new(rest).ok())
+        else {
+            out.insert(name.clone(), raw.abs.to_string_lossy().into_owned());
+            continue;
+        };
+        if ctx.is_local_worktree(&rel)
+            || rules.decide(&ctx.root, &rel, true, &mut cache).is_ignored()
+        {
+            out.insert(name.clone(), rel.as_str().to_string());
+        }
+    }
+    out
+}
+
+fn set_checkout_notes(
+    service: &GitService,
+    ctx: &FolderCtx,
+    key: &super::RepoKey,
+    current: &BTreeMap<String, String>,
+) {
+    let previous = service.checkouts.locked().remove(key).unwrap_or_default();
+    for (branch, path) in current {
+        ctx.set_git_note(
+            GitNote::Checkout,
+            &format!("{}\u{1}{branch}", key.1),
+            Some(format!(
+                "branch {branch} checked out in an unsynced worktree: {path}"
+            )),
+        );
+    }
+    for branch in previous.keys() {
+        if !current.contains_key(branch) {
+            ctx.set_git_note(GitNote::Checkout, &format!("{}\u{1}{branch}", key.1), None);
+        }
+    }
+    if !current.is_empty() {
+        service
+            .checkouts
+            .locked()
+            .insert(key.clone(), current.clone());
+    }
 }
 
 fn place(repo: &str) -> &str {
@@ -461,6 +528,7 @@ pub(super) async fn apply(
         .collect();
     let mut rows = Vec::new();
     let mut diverged_head = false;
+    let mut elsewhere = BTreeMap::new();
     for _ in 0..PASSES {
         let local = read_local(tree, remote).await?;
         let fresh = matches!(local.head, Head::Unborn(_)) && local.branches.is_empty();
@@ -478,6 +546,8 @@ pub(super) async fn apply(
         }
         #[cfg(test)]
         holds::at(place(repo)).await;
+        let worktrees = super::state::worktree_list(tree).await?;
+        elsewhere = checked_out_elsewhere(ctx, repo, &worktrees);
         rows.clear();
         let mut lost = false;
         let mut moved_head = false;
@@ -487,6 +557,9 @@ pub(super) async fn apply(
         let mut latest = local.branches.clone();
         let peer_branch = head_branch(state);
         for (branch, tip) in &local.tips {
+            if elsewhere.contains_key(branch) {
+                continue;
+            }
             let outcome = move_branch(
                 tree,
                 branch,
@@ -573,11 +646,12 @@ pub(super) async fn apply(
                     .await?;
             }
         }
-        refresh_worktrees(tree, ctx, service, repo, &moved, &local.branches).await?;
+        refresh_worktrees(ctx, service, repo, &worktrees, &moved).await?;
         if !lost {
             break;
         }
     }
+    set_checkout_notes(service, ctx, &key, &elsewhere);
     ctx.set_git_divergences(repo, device, rows);
     let note =
         diverged_head.then(|| format!("head diverged in {}: {}", place(repo), device.short()));

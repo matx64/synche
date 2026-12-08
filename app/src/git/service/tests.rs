@@ -1906,7 +1906,6 @@ async fn transport(dir: &Path) {
 
     until_quiet(&a, &b, "").await;
     git(&a.root, &["worktree", "add", "--quiet", "pvt"]);
-    let pvt_tip = git(&a.root, &["rev-parse", "refs/heads/pvt"]);
     let private_file = std::fs::read_to_string(a.root.join("pvt/notes.txt")).expect("pvt file");
     eventually("the private worktree syncs to the peer", || {
         std::fs::symlink_metadata(b.root.join("pvt/.git")).is_ok()
@@ -1946,17 +1945,48 @@ async fn transport(dir: &Path) {
             .is_some_and(|heard| heard.state.worktrees.iter().any(|row| row.path == "pvt")),
         "the local-only worktree is not announced"
     );
+    let staged = git(&b.root.join("pvt"), &["status", "--porcelain"]);
+    let held = oid(&b.root, "refs/heads/pvt");
+    commit(&a.root.join("pvt"), "private edit");
+    let private_tip = git(&a.root.join("pvt"), &["rev-parse", "HEAD"]);
+    eventually("the private commit reaches the peer's remote ref", || {
+        oid(&b.root, "refs/remotes/alpha-box/pvt").as_ref() == Some(&private_tip)
+    })
+    .await;
+    eventually(
+        "a branch checked out in an unsynced worktree is noted",
+        || {
+            b.warning()
+                .contains("branch pvt checked out in an unsynced worktree: pvt")
+        },
+    )
+    .await;
+    assert_eq!(
+        oid(&b.root, "refs/heads/pvt"),
+        held,
+        "the branch checked out in an unsynced worktree did not move"
+    );
+    assert_eq!(
+        git(&b.root.join("pvt"), &["status", "--porcelain"]),
+        staged,
+        "the unsynced worktree stayed where it was"
+    );
     b.trust
         .modify_config(|doc| doc.set_local_worktree(SHARED, "pvt", false))
         .await
         .expect("config");
     b.folders[0].ctx.set_local_worktrees(vec![]);
+    commit(&a.root, "wake");
     until_quiet(&a, &b, "").await;
+    eventually("the note clears when the worktree rejoins", || {
+        !b.warning().contains("checked out in an unsynced worktree")
+    })
+    .await;
     assert!(
         std::fs::symlink_metadata(a.root.join("pvt/.git")).is_ok()
-            && oid(&a.root.join("pvt"), "HEAD").as_ref() == Some(&pvt_tip)
+            && oid(&a.root.join("pvt"), "HEAD").as_ref() == Some(&private_tip)
             && std::fs::symlink_metadata(b.root.join("pvt/.git")).is_ok()
-            && oid(&b.root.join("pvt"), "HEAD").as_ref() == Some(&pvt_tip),
+            && oid(&b.root.join("pvt"), "HEAD").as_ref() == Some(&private_tip),
         "unmarking leaves both copies registered"
     );
 

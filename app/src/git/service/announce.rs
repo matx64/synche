@@ -204,11 +204,13 @@ impl GitService {
         }
         for (key, git_dir) in &gone {
             watcher.unwatch(git_dir);
+            self.checkouts.locked().remove(key);
             if let Some(ctx) = self.registry.get(key.0) {
                 ctx.set_git_note(GitNote::Fetch, &key.1, None);
                 ctx.clear_git_divergences(&key.1);
                 ctx.clear_git_worktrees(&key.1);
                 ctx.clear_git_status(&key.1);
+                ctx.clear_git_checkouts(&key.1);
             }
         }
         if !gone.is_empty() {
