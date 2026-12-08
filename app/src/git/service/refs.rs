@@ -221,7 +221,6 @@ async fn cas_symref_swap(
     wanted: &str,
     kind: &str,
     value: &str,
-    start: &Head,
 ) -> Result<bool, GitError> {
     let input = format!("option no-deref\0symref-update HEAD\0{wanted}\0{kind}\0{value}\0");
     let args: &[&str] = &["update-ref", "--stdin", "-z"];
@@ -229,11 +228,14 @@ async fn cas_symref_swap(
         Ok(_) => Ok(true),
         Err(error) => {
             let current = read_head(tree).await?;
-            if &current == start {
-                Err(error)
-            } else {
-                Ok(false)
-            }
+            let untouched = match (kind, &current) {
+                ("ref", Head::Branch(name, _) | Head::Unborn(name)) => {
+                    format!("{HEADS}{name}") == value
+                }
+                ("oid", Head::Detached(oid)) => oid == value,
+                _ => false,
+            };
+            if untouched { Err(error) } else { Ok(false) }
         }
     }
 }
@@ -293,33 +295,26 @@ async fn diverged(tree: &WorkTree, tip: &str, local_tip: &str) -> Result<BranchO
     Ok(BranchOutcome::Diverged(ahead, behind))
 }
 
-async fn tip_reachable(
-    tree: &WorkTree,
-    oid: &str,
-    branches: &BTreeMap<String, String>,
-) -> Result<bool, GitError> {
-    let mut seen = HashSet::new();
-    for value in branches.values() {
-        if value == oid {
-            return Ok(true);
-        }
-        if seen.insert(value.clone()) && is_ancestor(tree, oid, value).await? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+async fn tip_reachable(tree: &WorkTree, oid: &str) -> Result<bool, GitError> {
+    let out = tree
+        .read(&[
+            "for-each-ref",
+            "--count=1",
+            "--contains",
+            oid,
+            "--format=%(refname)",
+            HEADS,
+        ])
+        .await?
+        .success()?;
+    Ok(!out.stdout.is_empty())
 }
 
-async fn reachable(
-    tree: &WorkTree,
-    oid: &str,
-    tip: &str,
-    branches: &BTreeMap<String, String>,
-) -> Result<bool, GitError> {
+async fn reachable(tree: &WorkTree, oid: &str, tip: &str) -> Result<bool, GitError> {
     if is_ancestor(tree, oid, tip).await? {
         return Ok(true);
     }
-    tip_reachable(tree, oid, branches).await
+    tip_reachable(tree, oid).await
 }
 
 async fn follow_head(
@@ -327,7 +322,6 @@ async fn follow_head(
     peer_head: &Head,
     start: &Head,
     head_now: &Head,
-    branches: &BTreeMap<String, String>,
 ) -> Result<HeadOutcome, GitError> {
     match peer_head {
         Head::Unborn(_) => Ok(HeadOutcome::Kept),
@@ -337,21 +331,21 @@ async fn follow_head(
                     return Ok(HeadOutcome::Adopted);
                 }
                 let target = format!("{HEADS}{name}");
-                cas_symref_swap(tree, &format!("{HEADS}{branch}"), "ref", &target, start)
+                cas_symref_swap(tree, &format!("{HEADS}{branch}"), "ref", &target)
                     .await
                     .map(applied)
             }
             Head::Unborn(name) => {
                 let target = format!("{HEADS}{name}");
-                cas_symref_swap(tree, &format!("{HEADS}{branch}"), "ref", &target, start)
+                cas_symref_swap(tree, &format!("{HEADS}{branch}"), "ref", &target)
                     .await
                     .map(applied)
             }
             Head::Detached(oid) => {
-                if !reachable(tree, oid, tip, branches).await? {
+                if !reachable(tree, oid, tip).await? {
                     return Ok(HeadOutcome::Refused);
                 }
-                cas_symref_swap(tree, &format!("{HEADS}{branch}"), "oid", oid, start)
+                cas_symref_swap(tree, &format!("{HEADS}{branch}"), "oid", oid)
                     .await
                     .map(applied)
             }
@@ -370,7 +364,7 @@ async fn follow_head(
                 cas_detached_move(tree, tip, old).await.map(applied)
             }
             Head::Branch(_, old) => {
-                if !tip_reachable(tree, tip, branches).await? {
+                if !tip_reachable(tree, tip).await? {
                     return Ok(HeadOutcome::Refused);
                 }
                 cas_detached_move(tree, tip, old).await.map(applied)
@@ -391,22 +385,23 @@ fn applied(applied: bool) -> HeadOutcome {
 async fn refresh_worktrees(
     ctx: &FolderCtx,
     service: &GitService,
-    repo: &str,
+    key: &super::RepoKey,
     worktrees: &[RawWorktree],
     moved: &BTreeSet<String>,
-) -> Result<(), GitError> {
-    if moved.is_empty() {
-        return Ok(());
+    elsewhere: &BTreeMap<String, String>,
+) {
+    let mut due = service
+        .stale_worktrees
+        .locked()
+        .get(key)
+        .cloned()
+        .unwrap_or_default();
+    if moved.is_empty() && due.is_empty() {
+        return;
     }
     let root = std::fs::canonicalize(&ctx.root).unwrap_or_else(|_| ctx.root.clone());
     for raw in worktrees {
-        if raw.bare || raw.prunable || raw.abs == root.join(repo) {
-            continue;
-        }
-        let Some(Head::Branch(branch, _)) = &raw.head else {
-            continue;
-        };
-        if !moved.contains(branch) {
+        if raw.bare || raw.prunable || raw.abs == root.join(&key.1) {
             continue;
         }
         let Some(rel) = raw
@@ -418,7 +413,15 @@ async fn refresh_worktrees(
         else {
             continue;
         };
-        if ctx.is_local_worktree(&rel) {
+        let branch = match &raw.head {
+            Some(Head::Branch(branch, _)) => Some(branch),
+            _ => None,
+        };
+        if branch.is_some_and(|branch| elsewhere.contains_key(branch)) {
+            due.remove(&rel);
+            continue;
+        }
+        if !branch.is_some_and(|branch| moved.contains(branch)) && !due.contains(&rel) {
             continue;
         }
         let worktree = WorkTree::with_retries(
@@ -426,11 +429,25 @@ async fn refresh_worktrees(
             service.env.clone(),
             service.lock_retries.clone(),
         );
-        worktree
+        match worktree
             .write(&["reset", "--mixed", "--quiet", "HEAD", "--"])
-            .await?;
+            .await
+        {
+            Ok(_) => {
+                due.remove(&rel);
+            }
+            Err(error) => {
+                tracing::warn!("could not refresh the worktree index: {error}");
+                due.insert(rel);
+            }
+        }
     }
-    Ok(())
+    let mut all = service.stale_worktrees.locked();
+    if due.is_empty() {
+        all.remove(key);
+    } else {
+        all.insert(key.clone(), due);
+    }
 }
 
 fn checked_out_elsewhere(
@@ -476,9 +493,19 @@ fn set_checkout_notes(
     ctx: &FolderCtx,
     key: &super::RepoKey,
     current: &BTreeMap<String, String>,
+    local: &LocalState,
 ) {
-    let previous = service.checkouts.locked().remove(key).unwrap_or_default();
+    let mut held = BTreeMap::new();
     for (branch, path) in current {
+        let held_back = local.tips.get(branch).is_some_and(|tip| {
+            local.branches.get(branch).map(String::as_str) != Some(tip.as_str())
+        });
+        if held_back {
+            held.insert(branch.clone(), path.clone());
+        }
+    }
+    let previous = service.checkouts.locked().remove(key).unwrap_or_default();
+    for (branch, path) in &held {
         ctx.set_git_note(
             GitNote::Checkout,
             &format!("{}\u{1}{branch}", key.1),
@@ -488,15 +515,12 @@ fn set_checkout_notes(
         );
     }
     for branch in previous.keys() {
-        if !current.contains_key(branch) {
+        if !held.contains_key(branch) {
             ctx.set_git_note(GitNote::Checkout, &format!("{}\u{1}{branch}", key.1), None);
         }
     }
-    if !current.is_empty() {
-        service
-            .checkouts
-            .locked()
-            .insert(key.clone(), current.clone());
+    if !held.is_empty() {
+        service.checkouts.locked().insert(key.clone(), held);
     }
 }
 
@@ -529,6 +553,7 @@ pub(super) async fn apply(
     let mut rows = Vec::new();
     let mut diverged_head = false;
     let mut elsewhere = BTreeMap::new();
+    let mut snapshot: Option<LocalState> = None;
     for _ in 0..PASSES {
         let local = read_local(tree, remote).await?;
         let fresh = matches!(local.head, Head::Unborn(_)) && local.branches.is_empty();
@@ -603,7 +628,7 @@ pub(super) async fn apply(
         let mut adopted = false;
         if let Some((ours, _)) = ours {
             if head_ready && state.head_stamp > ours {
-                match follow_head(tree, &state.head, &local.head, &head_now, &latest).await? {
+                match follow_head(tree, &state.head, &local.head, &head_now).await? {
                     HeadOutcome::Moved => {
                         moved_head = true;
                         adopted = true;
@@ -646,12 +671,16 @@ pub(super) async fn apply(
                     .await?;
             }
         }
-        refresh_worktrees(ctx, service, repo, &worktrees, &moved).await?;
+        refresh_worktrees(ctx, service, &key, &worktrees, &moved, &elsewhere).await;
+        snapshot = Some(local);
         if !lost {
             break;
         }
     }
-    set_checkout_notes(service, ctx, &key, &elsewhere);
+    let Some(local) = snapshot else {
+        return Ok(());
+    };
+    set_checkout_notes(service, ctx, &key, &elsewhere, &local);
     ctx.set_git_divergences(repo, device, rows);
     let note =
         diverged_head.then(|| format!("head diverged in {}: {}", place(repo), device.short()));

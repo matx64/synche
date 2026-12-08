@@ -1214,7 +1214,24 @@ async fn transport(dir: &Path) {
         &a.root,
         &["commit-tree", "main^{tree}", "-p", "main", "-m", "stray"],
     );
-    git(&a.root, &["checkout", "--quiet", "--detach", &stray]);
+    git(&repo, &["checkout", "--quiet", "main"]);
+    until_quiet(&a, &b, "").await;
+    git(&a.root, &["branch", "bent", &stray]);
+    until_quiet(&a, &b, "").await;
+    let bent_tip = git(
+        &repo,
+        &[
+            "commit-tree",
+            &format!("{sixth}^{{tree}}"),
+            "-p",
+            &sixth,
+            "-m",
+            "bent",
+        ],
+    );
+    git(&repo, &["update-ref", "refs/heads/bent", &bent_tip, &stray]);
+    until_quiet(&a, &b, "").await;
+    git(&a.root, &["checkout", "--quiet", "--detach", "bent"]);
     let deadline = tokio::time::Instant::now() + WAIT;
     loop {
         assert!(
@@ -1236,9 +1253,13 @@ async fn transport(dir: &Path) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(
-        oid(&repo, "HEAD").as_ref() == Some(&sixth) && detached(&repo),
+        symbolic(&repo).as_deref() == Some("refs/heads/main")
+            && oid(&repo, "HEAD").as_ref() == Some(&settled),
         "a detach at a commit no branch tip reaches is refused"
     );
+    git(&a.root, &["branch", "--quiet", "-D", "bent"]);
+    git(&repo, &["update-ref", "refs/heads/bent", &stray, &bent_tip]);
+    until_quiet(&a, &b, "").await;
     git(&a.root, &["checkout", "--quiet", "main"]);
     eventually("the head follows the peer back to main again", || {
         symbolic(&repo).as_deref() == Some("refs/heads/main")
@@ -1950,12 +1971,45 @@ async fn transport(dir: &Path) {
     );
     let staged = git(&b.root.join("pvt"), &["status", "--porcelain"]);
     let held = oid(&b.root, "refs/heads/pvt");
+    commit(&a.root, "hold");
+    until_quiet(&a, &b, "").await;
+    assert!(
+        !b.warning().contains("checked out in an unsynced worktree"),
+        "the checkout note waits for a held-back branch"
+    );
     commit(&a.root.join("pvt"), "private edit");
     let private_tip = git(&a.root.join("pvt"), &["rev-parse", "HEAD"]);
     eventually("the private commit reaches the peer's remote ref", || {
         oid(&b.root, "refs/remotes/alpha-box/pvt").as_ref() == Some(&private_tip)
     })
     .await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out: the held-back announcement was processed"
+        );
+        let processed = {
+            let now = a
+                .git
+                .repos
+                .locked()
+                .get(&repo_key)
+                .and_then(|local| local.state.clone());
+            now.is_some_and(|now| {
+                b.git
+                    .peers
+                    .locked()
+                    .get(&a.id)
+                    .and_then(|peer| peer.heard.get(&repo_key))
+                    .is_some_and(|heard| heard.done && !heard.running && heard.state == now)
+            })
+        };
+        if processed {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     eventually(
         "a branch checked out in an unsynced worktree is noted",
         || {

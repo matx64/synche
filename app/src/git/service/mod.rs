@@ -117,6 +117,8 @@ pub struct GitService {
         >,
     >,
     checkouts: Mutex<BTreeMap<RepoKey, BTreeMap<String, String>>>,
+    stale_worktrees:
+        Mutex<BTreeMap<RepoKey, std::collections::BTreeSet<crate::util::paths::RelativePath>>>,
     sessions: Mutex<u64>,
     tasks: Mutex<Option<JoinSet<()>>>,
 }
@@ -168,6 +170,7 @@ impl GitService {
             grudges: Mutex::new(HashMap::new()),
             refused: Mutex::new(std::collections::BTreeMap::new()),
             checkouts: Mutex::new(BTreeMap::new()),
+            stale_worktrees: Mutex::new(BTreeMap::new()),
             sessions: Mutex::new(0),
             tasks: Mutex::new(Some(JoinSet::new())),
         });
