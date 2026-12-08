@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 pub const SYNCHENAME: &str = ".syncheignore";
 pub const GITNAME: &str = ".gitignore";
+pub const INCLUDENAME: &str = ".worktreeinclude";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Decision {
@@ -100,7 +101,35 @@ impl IgnoreRules {
         if synche != Decision::None {
             return synche;
         }
-        self.chain_decision(root, &abs, is_dir, cache, GITNAME, false)
+        let git = self.chain_decision(root, &abs, is_dir, cache, GITNAME, false);
+        if git != Decision::Ignore {
+            return git;
+        }
+        if self.included_by_worktree(root, &abs, is_dir, cache) {
+            return Decision::None;
+        }
+        Decision::Ignore
+    }
+
+    fn included_by_worktree(
+        &self,
+        root: &Path,
+        abs: &Path,
+        is_dir: bool,
+        cache: &mut ChainCache,
+    ) -> bool {
+        let boundary = repo_top(root, cache);
+        for dir in ancestor_dirs(abs, &boundary).into_iter().rev() {
+            if std::fs::symlink_metadata(dir.join(".git")).is_ok() {
+                let include = dir.join(INCLUDENAME);
+                let rules =
+                    cached_rules(cache, &include, || parse_ignore_file(&include, &boundary));
+                return rules.is_some_and(|rules| {
+                    rules.matched_path_or_any_parents(abs, is_dir).is_ignore()
+                });
+            }
+        }
+        false
     }
 
     fn chain_decision(

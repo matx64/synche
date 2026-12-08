@@ -119,7 +119,9 @@ fn repo_marker_parent(
 
 fn is_ignore_file(rel: &RelativePath) -> bool {
     let name = rel.as_str().rsplit('/').next().unwrap_or(rel.as_str());
-    name == super::ignore::SYNCHENAME || name == super::ignore::GITNAME
+    name == super::ignore::SYNCHENAME
+        || name == super::ignore::GITNAME
+        || name == super::ignore::INCLUDENAME
 }
 
 impl notify_debouncer_full::DebounceEventHandler for HintRelay {

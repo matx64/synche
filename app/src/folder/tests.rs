@@ -360,6 +360,9 @@ const T5_ROWS: &[&str] = &[
     "git metadata paths stay synced",
     "permanent exclusions",
     "conflict copy follows origin",
+    "a worktreeinclude rescues gitignored paths",
+    "worktreeinclude does not override syncheignore or config patterns",
+    "a nested repository uses its own worktreeinclude",
     "ignore files above the folder root are not applied",
     "repo exclude and linked worktree apply",
     "symlinked ignore file outside the root is refused",
@@ -531,6 +534,59 @@ fn run_t5_row(name: &str) {
             assert!(
                 copy.as_str().contains("_CONFLICT_"),
                 "the pattern would have matched the copy name"
+            );
+        }
+        "a worktreeinclude rescues gitignored paths" => {
+            std::fs::create_dir_all(root.join(".git")).expect("repository");
+            write(".gitignore", "secret.txt\nother.txt\nbuild/\n");
+            write(".worktreeinclude", "secret.txt\nbuild/\n");
+            let rules = IgnoreRules::new(vec![]);
+            assert!(
+                !ignored(&rules, "secret.txt", false),
+                "a gitignored path .worktreeinclude lists must sync"
+            );
+            assert!(
+                ignored(&rules, "other.txt", false),
+                "a gitignored path .worktreeinclude does not list stays ignored"
+            );
+            assert!(
+                !ignored(&rules, "build", true),
+                "a gitignored directory .worktreeinclude lists must sync"
+            );
+            assert!(
+                !ignored(&rules, "build/cache.txt", false),
+                "a file under an included directory must sync"
+            );
+        }
+        "worktreeinclude does not override syncheignore or config patterns" => {
+            std::fs::create_dir_all(root.join(".git")).expect("repository");
+            write(".gitignore", "");
+            write(".syncheignore", "private.txt\n");
+            write(".worktreeinclude", "private.txt\nsecret.key\n");
+            let rules = IgnoreRules::new(vec!["*.key".to_string()]);
+            assert!(
+                ignored(&rules, "private.txt", false),
+                ".syncheignore must win over .worktreeinclude"
+            );
+            assert!(
+                ignored(&rules, "secret.key", false),
+                "config patterns must win over .worktreeinclude"
+            );
+        }
+        "a nested repository uses its own worktreeinclude" => {
+            std::fs::create_dir_all(root.join(".git")).expect("repository");
+            std::fs::create_dir_all(root.join("sub/.git")).expect("repository");
+            write(".gitignore", "secret.env\nsub.env\n");
+            write(".worktreeinclude", "sub.env\n");
+            write("sub/.worktreeinclude", "secret.env\n");
+            let rules = IgnoreRules::new(vec![]);
+            assert!(
+                !ignored(&rules, "sub/secret.env", false),
+                "the nested repository's own .worktreeinclude must rescue its gitignored path"
+            );
+            assert!(
+                ignored(&rules, "sub/sub.env", false),
+                "the folder root's .worktreeinclude must not apply inside a nested repository"
             );
         }
         "ignore files above the folder root are not applied" => {
