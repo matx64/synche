@@ -32,11 +32,13 @@ The compiled binary will be available at `target/release/synche`.
 `just` exposes the common workflow (see `justfile`):
 
 ```sh
-just fmt        # cargo fmt --all
-just lint       # cargo clippy --all-targets --locked, -D warnings
-just test       # cargo test -p synche --locked
-just deny       # cargo deny check (advisories, licenses, bans, sources)
-just ci         # all of the above — the same gate CI enforces
+just fmt         # cargo fmt --all
+just lint        # cargo clippy --all-targets --locked, -D warnings
+just test        # cargo test -p synche --locked
+just test-budget # test-count budget (.config/test-budget)
+just deny        # cargo deny check (advisories, licenses, bans, sources)
+just e2e         # end-to-end journeys against two release binaries (scripts/e2e.sh)
+just ci          # fmt, lint, test budget, tests, deny — the same gate CI enforces
 ```
 
 Running `cargo deny check` locally requires `cargo-deny` (`cargo binstall -y cargo-deny`, or `cargo install cargo-deny`).

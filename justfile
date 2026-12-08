@@ -19,6 +19,10 @@ test-budget:
 deny:
     cargo deny check
 
+e2e binary="target/release/synche":
+    cargo build --release
+    scripts/e2e.sh {{binary}}
+
 ci: fmt-check lint test-budget test deny
 
 dev:

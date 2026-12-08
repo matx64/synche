@@ -1,0 +1,25 @@
+# Changelog
+
+All notable changes to Synche are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
+
+## [0.1.0] - Unreleased
+
+Core v1 reworks the daemon end to end. The notes below cover the merged rework PRs (#76 through #95).
+
+### Added
+- File sync engine: per-replica version vectors, conflict copies, tombstones, and folder actors that scan, author, and apply changes (#76, #79, #80, #82).
+- Identity and pairing: ed25519 device keys, vouches, revocation, and Tailscale auto-approve (#77).
+- Discovery: LAN (mDNS), Tailscale, and static peer addresses, with dialing and probe sweeps (#78).
+- Supervisor: folder fleet, sessions, health checks, clean shutdown, and the HTTP API v1 with token and ticket auth plus named SSE events (#81).
+- Git repository sync: repo detection and boundaries, read-only serving over upload-pack, fetches into `refs/remotes/`, a ref and HEAD follow policy, linked worktrees, and `.worktreeinclude` (#83, #84, #85, #90, #91, #93).
+- Per-repository git status in the API: head, dirty state, and per-device ahead/behind (#92).
+- Web GUI views for folders, devices, repositories, conflicts, and settings (#92, #94, #95).
+- Release pipeline: builds for five targets with SHA256 checksums, release notes taken from this file, and end-to-end journeys run by `scripts/e2e.sh` in CI and before a release.
+
+### Changed
+- The whole daemon now lives in one crate, `app`, with the `synche` binary (#76).
+- Configuration is written with `toml_edit`, preserves comments, and upgrades the 0.0.x format in place (#81).
+- The test suite is cut to contract tables with a per-area test budget; the end-to-end journeys are a shell script outside that budget.
+
+### Removed
+- Every 0.0.x module (`domain`, `application`) is deleted; the old config format is migrated, not read (#81, #82).

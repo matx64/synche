@@ -12,6 +12,7 @@ The single Cargo workspace member is `app` (binary name `synche`).
 - `cargo test -p synche <name>` — run a single test by name substring.
 - `cargo fmt` / `cargo clippy` — required to be clean before PRs; prefer `just fmt` / `just lint`.
 - `just test` — full test gate (`cargo test -p synche --locked`); `just deny` — cargo-deny (advisories/licenses/bans/sources).
+- `just e2e` — builds release and runs `scripts/e2e.sh` against two instances of one release binary (static peers over loopback): file sync, deletion, and conflict journeys. The e2e journeys are a shell script outside the test budget.
 - `just ci` — the full gate: `fmt-check`, `lint`, `test-budget`, `test`, `deny`. Run it before opening a PR.
 - `just dev` — restarts `cargo run -p synche` on changes (needs `just` + `watchexec`).
 - `just setup-hooks` — installs the git pre-commit hook (run once after cloning).
@@ -32,7 +33,7 @@ just ci
 
 ### Test budget
 
-`.config/test-budget` caps `#[test]`/`#[tokio::test]` attributes per source area (`scripts/test-budget.sh`, wired into `just ci` and CI). It is a ratchet pinned to exact counts with no slack: to add a test, delete or merge one first. Only the maintainer raises the budget — agents never raise it. Current areas per design §18.5: model 2, util 1, folder 3, store 1, config 1, net 2, identity 1, discovery 1, sim 2, http 3, git 2 (total 19; `app/src/git` grows to 3 and `app/tests` 3 land with later milestones). Test tables live in the design doc (§18): each table is one function, one row per scenario.
+`.config/test-budget` caps `#[test]`/`#[tokio::test]` attributes per source area (`scripts/test-budget.sh`, wired into `just ci` and CI). It is a ratchet pinned to exact counts with no slack: to add a test, delete or merge one first. Only the maintainer raises the budget — agents never raise it. Current areas per design §18.5: model 2, util 1, folder 3, store 1, config 1, net 2, identity 1, discovery 1, sim 2, http 3, git 2 (total 19; `app/src/git` grows to 3 with later milestones; the T13 e2e journeys run as `scripts/e2e.sh`, outside the budget). Test tables live in the design doc (§18): each table is one function, one row per scenario.
 
 ## Architecture
 
