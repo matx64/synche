@@ -41,6 +41,8 @@ pub(crate) struct FolderActor {
     pub(crate) restore_mode: bool,
     pub(crate) scan_due: bool,
     pub(crate) guard_pause: Option<String>,
+    pub(crate) guard_retry_at: i64,
+    pub(crate) guard_retry_backoff_ms: i64,
     pub(crate) pending_root_dev_write: bool,
     pub(crate) cached_row_adoption: Option<u128>,
     pub(crate) last_generation_bump_ms: i64,
@@ -76,6 +78,8 @@ impl FolderActor {
             restore_mode: false,
             scan_due: false,
             guard_pause: None,
+            guard_retry_at: 0,
+            guard_retry_backoff_ms: crate::folder::GUARD_RETRY_BACKOFF_MS,
             pending_root_dev_write: false,
             cached_row_adoption: None,
             last_generation_bump_ms: 0,
@@ -159,6 +163,13 @@ impl FolderActor {
                 _ = pull_tick.tick() => {
                     self.drain_hints().await;
                     self.check_resets().await;
+                    if self.guard_pause.is_some() && self.wall_now_ms() >= self.guard_retry_at {
+                        self.guard_retry_backoff_ms =
+                            (self.guard_retry_backoff_ms * 2).min(crate::folder::GUARD_RETRY_BACKOFF_CAP_MS);
+                        self.guard_retry_at =
+                            self.wall_now_ms() + self.guard_retry_backoff_ms;
+                        self.run_scan(None).await;
+                    }
                     self.release_unblocked().await;
                     self.release_worktree_holds().await;
                     self.retry_under_new_dirs().await;

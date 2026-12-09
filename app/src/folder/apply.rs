@@ -187,9 +187,8 @@ impl FolderActor {
         let resync = bs.resync;
         if let Err(error) = self.commit_batch(Some((peer, &batch)), &mut bs).await {
             tracing::warn!("batch transaction failed; disk state wins on the next scan: {error}");
-            if batch.epoch == self.ctx.status().epoch {
-                self.ctx.bump_epoch();
-            }
+            self.flag_guard_pause(&format!("index commit failed: {error}"))
+                .await;
             return super::BatchOutcome {
                 violations,
                 resync: false,

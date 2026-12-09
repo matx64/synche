@@ -157,11 +157,13 @@ impl FolderActor {
         Ok(())
     }
 
-    async fn flag_guard_pause(&mut self, reason: &str) {
+    pub(crate) async fn flag_guard_pause(&mut self, reason: &str) {
         if self.guard_pause.is_some() {
             return;
         }
         self.guard_pause = Some(reason.to_string());
+        self.guard_retry_at = self.wall_now_ms() + crate::folder::GUARD_RETRY_BACKOFF_MS;
+        self.guard_retry_backoff_ms = crate::folder::GUARD_RETRY_BACKOFF_MS;
         self.ctx.publish(|status| {
             status.state = super::FolderStateKind::Paused(reason.to_string());
             status.warning = Some(reason.to_string());
@@ -173,8 +175,13 @@ impl FolderActor {
             return;
         };
         tracing::info!("folder guard recovered: {reason}");
-        self.ctx
-            .publish(|status| status.state = super::FolderStateKind::Active);
+        let state = self.state.clone();
+        self.ctx.publish(|status| {
+            status.state = state;
+            if status.warning.as_deref() == Some(reason.as_str()) {
+                status.warning = None;
+            }
+        });
         self.ctx.bump_epoch();
     }
 

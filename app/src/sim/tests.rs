@@ -446,13 +446,18 @@ async fn batch_refused_by_guard_failure(sim: &mut Sim) -> Expect {
         .await
         .expect("purge");
     sim.write(0, "n", "sent while the folder row is gone");
-    sim.run_for(500).await;
+    for _ in 0..200 {
+        if matches!(sim.state(1), FolderStateKind::Paused(_)) {
+            break;
+        }
+        sim.run_for(100).await;
+    }
+    assert!(matches!(sim.state(1), FolderStateKind::Paused(_)));
     sim.running(1)
         .store
         .upsert_folder(&row)
         .await
         .expect("row back");
-    sim.rescan(1);
     sim.until_row(1, "n").await;
     sim.settle().await;
     Expect::kept(&[

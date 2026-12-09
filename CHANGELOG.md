@@ -26,7 +26,7 @@ Core v1 reworks the daemon end to end. The notes below cover the merged rework P
 - Every 0.0.x module (`domain`, `application`) is deleted; the old config format is migrated, not read (#81, #82).
 
 ### Fixed
-- A silently refused or uncommitted sync batch no longer wedges a folder's exchange: the receiver restarts the exchange so the sender re-syncs from the receiver's real progress, a guard failure publishes a transient paused state until it recovers, and a sender that exits on its own announce check is replaced immediately instead of waiting for unrelated traffic.
+- A silently refused or uncommitted sync batch no longer wedges a folder's exchange: a guard refusal of the current epoch restarts the exchange so the sender re-syncs from the receiver's real progress, a guard failure or a failed index commit publishes a transient paused state until the guard recovers, and a sender that exits on its own announce check is replaced immediately while failed sends are retried on a backoff.
 - The `synche` binary compiles again for `x86_64-pc-windows-msvc`: the folder system layer split into a shared surface (`folder/sys/mod.rs`) with `unix.rs` and `windows.rs` halves; on Windows, symlinks become failed needs, the git transport stays off, the exec bit keeps the last synced value, and directory fsync is a no-op; CI now runs clippy, a build, and `synche --version` on `windows-latest`.
 - A paired device is dialed as soon as it is trusted, not only once a folder is shared with it, so pairing by device ID reaches the other side and raises its pairing request.
 - Tailscale discovery works on Windows through the `tailscaled` named pipe.
