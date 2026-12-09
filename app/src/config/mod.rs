@@ -337,7 +337,7 @@ impl ConfigDoc {
             table.insert("addresses", value(array));
         }
         table.insert("introduced_by", value(introduced_by.as_str()));
-        table.set_position(self.config.devices.len() as isize);
+        table.set_position(Some(self.config.devices.len() as isize));
         self.doc["device"]
             .as_array_of_tables_mut()
             .expect("load rejects a non-array device key and a missing one was just inserted")
