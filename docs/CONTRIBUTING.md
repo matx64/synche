@@ -7,7 +7,7 @@
 The roadmap below outlines the high-level goals and major milestones for the project. Please check the [Issues](https://github.com/matx64/synche/issues) to see if work has already started, or open a new discussion to coordinate with the maintainers. We also welcome smaller improvements, bug fixes, and documentation updates not explicitly listed here.
 
 -   [x] Local network device discovery (mDNS)
--   [x] File watcher and P2P sync over TCP
+-   [x] File watcher and P2P sync over QUIC (iroh)
 -   [x] Version vectors for conflict resolution and integrity checks
 -   [x] SQLite persistence for metadata
 -   [x] `.gitignore` support

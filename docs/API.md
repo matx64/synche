@@ -13,17 +13,17 @@ Mutating endpoints (marked **token** below) require an `HttpOnly`, `SameSite=Str
 3. The browser POSTs the ticket to `/auth` (allowed from a `null`/absent origin — the local file — or a loopback origin; foreign origins get `403` even with a valid ticket).
 4. `/auth` sets the cookie and redirects to `/` with `303`. `synche open --paste` prints a paste form URL and the ticket instead (TTY only).
 
-A request with a valid `X-Synche-Token` header may skip the cookie (used by the CLI itself).
+A request with a valid `X-Synche-Token` header may skip the cookie (used by the CLI itself). Two mutating endpoints are deliberately not gated (design §16.1): `POST /api/folders` and `POST /api/folders/{id}/rescan` answer without the cookie or the token.
 
 ## Endpoints
 
 | Method | Path | Token | Purpose |
 |---|---|---|---|
 | POST | `/api/ticket` | header | exchange the token for a single-use ticket |
-| POST | `/api/ticket/status` | header | `{ticket}` → `{live}` |
+| POST | `/api/ticket/status` | cookie or token | `{ticket}` → `{live}` |
 | GET | `/auth` | | paste form for the `synche open --paste` fallback |
 | POST | `/auth` | ticket | redeem the ticket, set the cookie, redirect to `/` |
-| GET | `/api/info` | | version, device id (full + short), name, ports, `git: {supported, version}` (`supported` means git 2.48 or newer; `version` is `null` when git was not found), warnings |
+| GET | `/api/info` | | version, device id (full + short), device name, ports, `git: {supported, version}` (`supported` means git 2.48 or newer; `version` is `null` when git was not found), warnings |
 | GET | `/api/events` | | SSE stream (below) |
 | GET | `/api/devices` | | trusted devices with connection state/path/errors, pending pairing requests, nearby untrusted devices |
 | POST | `/api/devices` | yes | pair a device `{id, name?}` |
@@ -31,20 +31,20 @@ A request with a valid `X-Synche-Token` header may skip the cookie (used by the 
 | POST | `/api/devices/{id}/reject` | yes | reject a pending pairing request |
 | DELETE | `/api/devices/{id}` | yes | revoke a device |
 | GET | `/api/folders` | | folders (state, counts, shares, warnings) and pending folder offers. With no other warning, `warning` carries git problems, for example `waiting for git lock in <repo>` or `git repository removed here, not recreated: <repo>` (`.` is the folder root). Each folder carries `repos[]`, one entry per git repository in the folder (`path` is `"."` for the folder root): `head` (branch name, `detached <short oid>`, or the unborn branch name), `dirty` (`true` when `git status` reports changes; `null` until the first read), `peers` (`[{device, name, ahead, behind}]` for devices the folder is shared with — ahead/behind of the checked-out branch against their tracking refs), `diverged` (`[{branch, device, name, ahead, behind}]`), and, when the repository has worktrees, `worktrees` (`[{path, state, head, note}]`; `state` is `synced`, `pending`, `local` or `outside`; `head` and `note` are omitted when absent; `note` is for example `not announced by peers`) |
-| POST | `/api/folders` | yes | create a folder `{name}` → `201 {id}` |
+| POST | `/api/folders` | | create a folder `{name}` → `201 {id}` |
 | DELETE | `/api/folders/{id}` | yes | stop syncing; rows purged, no disk change |
 | POST | `/api/folders/{id}/share` | yes | share with a paired device `{device}` |
 | POST | `/api/folders/{id}/unshare` | yes | `{device}` |
 | POST | `/api/folders/{id}/accept` | yes | accept an offered folder `{name, merge_existing?}`; `409 confirm_merge` when the target exists and `merge_existing` is not `true` |
 | POST | `/api/folders/{id}/rescan` | | full rescan |
 | POST | `/api/folders/{id}/adopt` | yes | re-adopt a paused folder |
-| POST | `/api/folders/{id}/vouches/clear` | yes | clear the folder's vouches; sharers rebuild on next handshake |
+| POST | `/api/folders/{id}/vouches/clear` | yes | clear the folder's vouches; answers `{removed}`; sharers rebuild on next handshake |
 | PUT | `/api/folders/{id}/worktrees/local` | yes | mark a worktree local-only on this device, body `{path, local}`; answers `{folder, local}` |
 | GET | `/api/folders/{id}/errors` | | per-item errors and failed needs |
 | GET | `/api/conflicts` | | conflict copies `{folder_id, folder, copy_path, origin_path}` |
 | POST | `/api/conflicts/resolve` | yes | `{folder_id, copy_path, action: "keep-mine" \| "keep-theirs"}` |
 | GET | `/api/settings` | | home path, relays, LAN discovery, Tailscale auto-approve |
-| PUT | `/api/settings` | yes | update any subset; `home_path` reloads folders in place |
+| PUT | `/api/settings` | yes | update any subset (`home_path`, `relays` — `"off"`, `"n0"` or a relay URL, `lan_discovery`, `tailscale_auto_approve`); answers `{restart_required}` (`true` when relays or LAN discovery changed); `home_path` reloads folders in place and must name an existing directory (`400` otherwise) |
 
 Device ids are the full 52-character z-base-32 form; folder ids are lowercase hex (`{:x}`).
 

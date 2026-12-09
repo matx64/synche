@@ -1,6 +1,6 @@
 # Synche design system
 
-Synche is peer-to-peer file sync for the local network. The identity is a
+Synche is peer-to-peer sync for your folders and git repos. The identity is a
 monochrome interface with one accent, jade, which carries a single meaning:
 in sync. Green never decorates buttons or links, so it stays unambiguous.
 Violet is reserved for conflicts and crimson for errors.

@@ -9,7 +9,11 @@ use synche::identity::{API_TOKEN_FILE, DEVICE_KEY_FILE};
 use synche::util::dirs::SyncheDirs;
 
 #[derive(Parser)]
-#[command(name = "synche", version, about = "Sync folders between your devices")]
+#[command(
+    name = "synche",
+    version,
+    about = "Peer-to-peer sync for your folders and git repos"
+)]
 pub struct Cli {
     #[arg(
         long,
