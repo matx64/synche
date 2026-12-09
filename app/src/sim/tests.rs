@@ -299,7 +299,7 @@ async fn row_above_the_axis_cap(sim: &mut Sim) -> Expect {
     seeded(sim, 2, &[("base", "shared")]).await;
     sim.partition(0, 1);
     sim.write(0, "wide", "too much history");
-    sim.run_for(3_000).await;
+    sim.until_row(0, "wide").await;
     let row = sim.row(0, "wide").await.expect("indexed");
     let mut file = row.file.clone();
     let mut axes = file.version.to_pairs();
@@ -639,7 +639,7 @@ async fn ignored_paths_stay_home(sim: &mut Sim) -> Expect {
     assert!(sim.row(1, "private").await.is_none());
     sim.stop(1).await;
     sim.write(0, "later", "indexed before it was ignored");
-    sim.run_for(3_000).await;
+    sim.until_row(0, "later").await;
     sim.stop(0).await;
     sim.set_ignore(0, &["private", "later"]);
     sim.start(0).await;
