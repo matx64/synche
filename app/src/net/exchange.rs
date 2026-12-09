@@ -416,10 +416,10 @@ impl Exchange {
             .locked()
             .insert(folder, FAILED_RETRY_BACKOFF_MS);
         let exchange = self.clone();
-        tokio::spawn(exchange.failed_retry_loop(folder, key));
+        tokio::spawn(exchange.failed_retry_loop(folder));
     }
 
-    async fn failed_retry_loop(self: Arc<Self>, folder: FolderId, key: SenderKey) {
+    async fn failed_retry_loop(self: Arc<Self>, folder: FolderId) {
         loop {
             let backoff = match self.failed_retries.locked().get(&folder) {
                 Some(backoff) => *backoff,
@@ -429,7 +429,7 @@ impl Exchange {
             let removed = {
                 let mut slots = self.slots.locked();
                 match slots.running.get(&folder) {
-                    Some(slot) if slot.key == key && slot.failed => {
+                    Some(slot) if slot.failed => {
                         slots.running.remove(&folder);
                         true
                     }
