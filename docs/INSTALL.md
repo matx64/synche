@@ -24,13 +24,16 @@ synche
 
 -   The Web GUI is available at **`http://localhost:42880`** and is reachable from the local machine only. To expose the GUI on your LAN, start Synche with `--http-bind 0.0.0.0` (or set `[http] bind` in `config.toml`) — the GUI is then reachable via the machine's IP addresses (e.g. `http://192.168.1.10:42880`), including addresses that appear after startup (VPN, Tailscale); accessing it by hostname (e.g. `machine.local`) stays blocked. The API has no user accounts: endpoints that change trust, sharing, or data require a session cookie that only `synche open` can mint from the API token (see [API.md](API.md)); still, expose it only on a trusted network.
 -   Synche home directory is created by default at: `~/Synche` (Unix) or `C:\Users\<User>\Synche` (Windows).
+-   Opening the GUI URL directly shows everything read-only; actions such as pairing a device answer `HTTP 401` until you sign in. Run `synche open` in a second terminal (`cargo run -p synche -- open` from a source checkout) to open the GUI signed in.
 -   Stop the process with `Ctrl+C`.
+
+**Windows Smart App Control** blocks unsigned executables, including the build scripts `cargo` compiles and an unsigned `synche.exe` (`os error 4551`). Turn Smart App Control off, or build and run Synche in WSL.
 
 **Windows**: there is no service installer. Start `synche.exe` manually (double-click or from a terminal); to start it at logon, create a Task Scheduler entry — e.g. `schtasks /create /tn Synche /tr "C:\Tools\Synche\synche.exe" /sc onlogon` or use the Task Scheduler GUI — and stop it by ending the `synche.exe` process (Task Manager).
 
 ### Firewall
 
-Peer-to-peer sync requires inbound UDP traffic on `42882` (the sync transport, QUIC); LAN discovery speaks standard mDNS multicast (UDP 5353). The web GUI (`42880`) binds to `127.0.0.1` only, so it needs no firewall rule unless you expose it with `--http-bind`.
+Peer-to-peer sync requires inbound UDP traffic on `42882` (the sync transport, QUIC); LAN discovery speaks standard mDNS multicast (UDP 5353). The web GUI (`42880`) binds to `127.0.0.1` only, so it needs no firewall rule unless you expose it with `--http-bind`. On Windows, allow `synche` on private networks when the firewall asks; LAN discovery stays empty when that prompt was dismissed or the network is set to Public.
 
 ## 3. Running as a service (Linux and macOS)
 

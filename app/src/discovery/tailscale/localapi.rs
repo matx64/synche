@@ -1,7 +1,14 @@
+use http_body_util::{BodyExt, Empty};
+use hyper::body::{Bytes, Incoming};
+use hyper::{Request, header};
+use hyper_util::rt::TokioIo;
 use std::path::PathBuf;
 use thiserror::Error;
 
+#[cfg(unix)]
 pub const DEFAULT_SOCKET: &str = "/var/run/tailscale/tailscaled.sock";
+#[cfg(windows)]
+pub const DEFAULT_SOCKET: &str = r"\\.\pipe\ProtectedPrefix\Administrators\Tailscale\tailscaled";
 pub const WATCH_MASK: u32 = 53250;
 pub const MAX_STATUS_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_WHOIS_BYTES: usize = 1024 * 1024;
@@ -75,13 +82,51 @@ impl LocalApi {
 }
 
 pub struct Body {
-    inner: imp::Incoming,
+    inner: Incoming,
 }
 
 impl Body {
     async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>, ApiError> {
-        imp::next_chunk(&mut self.inner).await
+        loop {
+            match self.inner.frame().await {
+                None => return Ok(None),
+                Some(Err(e)) => return Err(ApiError::Transport(e.to_string())),
+                Some(Ok(frame)) => {
+                    if let Ok(data) = frame.into_data() {
+                        return Ok(Some(data.to_vec()));
+                    }
+                }
+            }
+        }
     }
+}
+
+async fn request<S>(stream: S, host: &str, path: &str) -> Result<Body, ApiError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|e| ApiError::Transport(e.to_string()))?;
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let request = Request::builder()
+        .method("GET")
+        .uri(path)
+        .header(header::HOST, host)
+        .body(Empty::<Bytes>::new())
+        .map_err(|e| ApiError::Transport(e.to_string()))?;
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|e| ApiError::Transport(e.to_string()))?;
+    if !response.status().is_success() {
+        return Err(ApiError::Status(response.status().as_u16()));
+    }
+    Ok(Body {
+        inner: response.into_body(),
+    })
 }
 
 pub struct LineStream {
@@ -128,15 +173,9 @@ impl LineStream {
 #[cfg(unix)]
 mod imp {
     use super::{ApiError, Body};
-    use http_body_util::{BodyExt, Empty};
-    use hyper::body::Bytes;
-    use hyper::{Request, header};
-    use hyper_util::rt::TokioIo;
     use std::io::ErrorKind;
     use std::path::Path;
     use tokio::net::UnixStream;
-
-    pub type Incoming = hyper::body::Incoming;
 
     pub async fn get(socket: &Path, host: &str, path: &str) -> Result<Body, ApiError> {
         let stream = UnixStream::connect(socket)
@@ -151,59 +190,43 @@ mod imp {
                 }
                 other => ApiError::Transport(format!("{other:?}")),
             })?;
-        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
-            .await
-            .map_err(|e| ApiError::Transport(e.to_string()))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let request = Request::builder()
-            .method("GET")
-            .uri(path)
-            .header(header::HOST, host)
-            .body(Empty::<Bytes>::new())
-            .map_err(|e| ApiError::Transport(e.to_string()))?;
-        let response = sender
-            .send_request(request)
-            .await
-            .map_err(|e| ApiError::Transport(e.to_string()))?;
-        if !response.status().is_success() {
-            return Err(ApiError::Status(response.status().as_u16()));
-        }
-        Ok(Body {
-            inner: response.into_body(),
-        })
-    }
-
-    pub async fn next_chunk(body: &mut Incoming) -> Result<Option<Vec<u8>>, ApiError> {
-        loop {
-            match body.frame().await {
-                None => return Ok(None),
-                Some(Err(e)) => return Err(ApiError::Transport(e.to_string())),
-                Some(Ok(frame)) => {
-                    if let Ok(data) = frame.into_data() {
-                        return Ok(Some(data.to_vec()));
-                    }
-                }
-            }
-        }
+        super::request(stream, host, path).await
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
 mod imp {
     use super::{ApiError, Body};
+    use std::io::ErrorKind;
     use std::path::Path;
+    use std::time::Duration;
+    use tokio::net::windows::named_pipe::ClientOptions;
 
-    pub enum Incoming {}
+    const ERROR_PIPE_BUSY: i32 = 231;
+    const BUSY_RETRIES: u32 = 20;
 
-    pub async fn get(_socket: &Path, _host: &str, _path: &str) -> Result<Body, ApiError> {
-        Err(ApiError::Unavailable(
-            "the tailscaled named pipe is not supported on this platform".to_string(),
-        ))
-    }
-
-    pub async fn next_chunk(body: &mut Incoming) -> Result<Option<Vec<u8>>, ApiError> {
-        match *body {}
+    pub async fn get(socket: &Path, host: &str, path: &str) -> Result<Body, ApiError> {
+        let mut attempt = 0;
+        let pipe = loop {
+            match ClientOptions::new().open(socket) {
+                Ok(pipe) => break pipe,
+                Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempt < BUSY_RETRIES => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => {
+                    return Err(match e.kind() {
+                        ErrorKind::NotFound => {
+                            ApiError::Unavailable("no tailscaled pipe".to_string())
+                        }
+                        ErrorKind::PermissionDenied => ApiError::Unavailable(
+                            "permission denied on the tailscaled pipe".to_string(),
+                        ),
+                        other => ApiError::Transport(format!("{other:?}")),
+                    });
+                }
+            }
+        };
+        super::request(pipe, host, path).await
     }
 }

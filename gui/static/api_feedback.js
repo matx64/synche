@@ -4,6 +4,7 @@ const TOAST_TIMEOUT_MS = 5000;
 
 const DEFAULT_STATUS_MESSAGES = {
   400: "The request was not valid.",
+  401: "Not signed in. Run "synche open" in a terminal, then retry.",
   404: "The item was not found.",
   409: "The requested change conflicts with the current state.",
   500: "Synche hit an internal error.",

@@ -271,7 +271,10 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
     } else {
         bound.ip().to_string()
     };
-    tracing::info!("Web GUI: http://{url_host}:{}", bound.port());
+    tracing::info!(
+        "Web GUI: http://{url_host}:{} (run `synche open` to sign in)",
+        bound.port()
+    );
     tracing::info!("device {} ({})", device_name, short_id(key.id().as_bytes()));
 
     let mut fleet = Fleet::new();

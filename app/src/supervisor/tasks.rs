@@ -16,17 +16,10 @@ pub(super) fn wanted_task(
     shutdown: CloseSignal,
 ) {
     tokio::spawn(async move {
-        let mut registry_changes = deps.registry.changes();
         let mut trust_changes = deps.trust.changes();
         loop {
-            let mut set: HashSet<DeviceId> = HashSet::new();
-            for ctx in deps.registry.all() {
-                for peer in ctx.peers() {
-                    if deps.trust.is_trusted(&peer) {
-                        set.insert(peer);
-                    }
-                }
-            }
+            let set: HashSet<DeviceId> =
+                deps.trust.devices().into_iter().map(|(id, _)| id).collect();
             wanted.send_if_modified(|current| {
                 if *current == set {
                     false
@@ -36,7 +29,6 @@ pub(super) fn wanted_task(
                 }
             });
             tokio::select! {
-                changed = registry_changes.changed() => if changed.is_err() { return },
                 changed = trust_changes.changed() => if changed.is_err() { return },
                 _ = shutdown.wait() => return,
             }
