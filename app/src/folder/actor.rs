@@ -40,6 +40,7 @@ pub(crate) struct FolderActor {
     pub(crate) services_started: bool,
     pub(crate) restore_mode: bool,
     pub(crate) scan_due: bool,
+    pub(crate) guard_pause: Option<String>,
     pub(crate) pending_root_dev_write: bool,
     pub(crate) cached_row_adoption: Option<u128>,
     pub(crate) last_generation_bump_ms: i64,
@@ -74,6 +75,7 @@ impl FolderActor {
             services_started: false,
             restore_mode: false,
             scan_due: false,
+            guard_pause: None,
             pending_root_dev_write: false,
             cached_row_adoption: None,
             last_generation_bump_ms: 0,
@@ -647,6 +649,7 @@ impl FolderActor {
     }
 
     pub(crate) async fn pause(&mut self, reason: &str) {
+        self.guard_pause = None;
         self.state = FolderStateKind::Paused(reason.to_string());
         let state_text = format!("paused: {reason}");
         let _ = self

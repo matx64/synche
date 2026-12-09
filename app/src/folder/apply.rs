@@ -146,10 +146,23 @@ impl FolderActor {
         batch: crate::net::messages::IndexBatch,
     ) -> super::BatchOutcome {
         self.hold_at("batch").await;
-        if self.state.paused() || !self.remote_guard().await {
-            tracing::debug!("folder refused a batch from {peer}; restarting the exchange");
-            self.ctx.bump_epoch();
+        if self.state.paused() {
+            tracing::debug!("folder paused; dropping a batch from {peer}");
             return super::BatchOutcome::default();
+        }
+        match self.remote_guard().await {
+            super::scan::BatchGuard::Accept => {}
+            super::scan::BatchGuard::Refuse => {
+                tracing::debug!("folder refused a batch from {peer}");
+                return super::BatchOutcome::default();
+            }
+            super::scan::BatchGuard::Rescan => {
+                if batch.epoch == self.ctx.status().epoch {
+                    tracing::debug!("folder refused a batch from {peer}; restarting the exchange");
+                    self.ctx.bump_epoch();
+                }
+                return super::BatchOutcome::default();
+            }
         }
         let mut bs = BatchState::new();
         bs.peer = Some(peer);
@@ -174,6 +187,9 @@ impl FolderActor {
         let resync = bs.resync;
         if let Err(error) = self.commit_batch(Some((peer, &batch)), &mut bs).await {
             tracing::warn!("batch transaction failed; disk state wins on the next scan: {error}");
+            if batch.epoch == self.ctx.status().epoch {
+                self.ctx.bump_epoch();
+            }
             return super::BatchOutcome {
                 violations,
                 resync: false,

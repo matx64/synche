@@ -437,6 +437,32 @@ async fn batches_during_restore_final_chunk(sim: &mut Sim) -> Expect {
     Expect::kept(&["first kept", "new on b during the restore"])
 }
 
+async fn batch_refused_by_guard_failure(sim: &mut Sim) -> Expect {
+    restored_and_synced(sim).await;
+    let row = sim.folder_row(1).await;
+    sim.running(1)
+        .store
+        .purge_folder(FOLDER)
+        .await
+        .expect("purge");
+    sim.write(0, "n", "sent while the folder row is gone");
+    sim.run_for(500).await;
+    sim.running(1)
+        .store
+        .upsert_folder(&row)
+        .await
+        .expect("row back");
+    sim.rescan(1);
+    sim.until_row(1, "n").await;
+    sim.settle().await;
+    Expect::kept(&[
+        "first kept",
+        "second kept",
+        "third",
+        "sent while the folder row is gone",
+    ])
+}
+
 async fn reset_between_folder_entries(sim: &mut Sim) -> Expect {
     restored_and_synced(sim).await;
     sim.partition(0, 1);
@@ -689,6 +715,7 @@ async fn t9_two_node_convergence() {
         store_lost,
         store_restored,
         batches_during_restore_final_chunk,
+        batch_refused_by_guard_failure,
         reset_between_folder_entries,
         reset_inside_entry_building,
         pause_and_resume,
