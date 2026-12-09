@@ -300,6 +300,7 @@ async fn row_above_the_axis_cap(sim: &mut Sim) -> Expect {
     sim.partition(0, 1);
     sim.write(0, "wide", "too much history");
     sim.until_row(0, "wide").await;
+    sim.run_for(3_000).await;
     let row = sim.row(0, "wide").await.expect("indexed");
     let mut file = row.file.clone();
     let mut axes = file.version.to_pairs();
@@ -414,8 +415,12 @@ async fn batches_during_restore_final_chunk(sim: &mut Sim) -> Expect {
     sim.write(1, "n", "new on b during the restore");
     sim.reached(&hold).await;
     sim.partition(0, 1);
+    let before = sim.running(0).handles[&FOLDER].ctx.status().epoch;
     sim.rescan(0);
-    sim.run_for(1_000).await;
+    sim.until("the restore moved the epoch", || {
+        sim.running(0).handles[&FOLDER].ctx.status().epoch != before
+    })
+    .await;
     hold.release();
     sim.run_for(1_000).await;
     let stale = sim
