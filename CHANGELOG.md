@@ -4,7 +4,7 @@ All notable changes to Synche are documented here. The format follows [Keep a Ch
 
 ## [0.1.0] - Unreleased
 
-Core v1 reworks the daemon end to end. The notes below cover the merged rework PRs (#76 through #95).
+Core v1 reworks the daemon end to end. The notes below cover the merged rework PRs (#76 through #97).
 
 ### Added
 - File sync engine: per-replica version vectors, conflict copies, tombstones, and folder actors that scan, author, and apply changes (#76, #79, #80, #82).

@@ -31,7 +31,7 @@ Devices do not trust each other until they pair. On the laptop's **Devices** vie
     >
     > Folders are not declared in `config.toml`; create and share them in the GUI or through the API (`POST /api/folders` — see [API.md](API.md)). The name must not already exist under the home path: Synche refuses to add a folder over an existing directory. A leftover 0.0.x `[[directory]]` entry is dropped with a warning and the folder is not synced.
 
-2.  On the laptop, in the same **Folders** view, find `my-project` and share it with the desktop — pick the desktop's name in the **Share** control on the folder row.
+2.  On the laptop, in the same **Folders** view, find `my-project`, expand its row, and share it with the desktop — pick the desktop's name in the **Share** control.
 3.  On the **desktop**, the folder arrives as an offer: the **Folders** view lists it under **Offers**. Click **Review offer**, keep the suggested name, and click **Accept offer**. If a directory named `my-project` already exists on the desktop, the dialog asks you to confirm merging into it.
 
 ### Step 4: Test the synchronization
@@ -54,7 +54,14 @@ Devices that never share a network can sync through a [Tailscale](https://tailsc
 Pairing works differently here:
 
 - The **Nearby, not paired** list only shows LAN peers, so over Tailscale you pair by id: on one device, open the **Devices** view, click **Pair by device id**, and paste the other device's id. The other device accepts the pairing request as usual.
-- **Auto-approve** removes that step for your own devices. Turn it on in **Settings** ("Auto-approve Tailscale devices of the same user") or set `tailscale_auto_approve = true` in `config.toml`. When enabled, a connection that arrives on a tailnet address from a device of the same Tailscale user — with no Tailscale tags on either node — is paired automatically instead of asking. Devices introduced this way are still ordinary paired devices: revoke them like any other, and they still need the folder shared with them before anything syncs.
+- **Auto-approve** removes that step for your own devices. Turn it on in **Settings** ("Auto-approve Tailscale devices of the same user") or add to `config.toml` (read again at the next start):
+
+  ```toml
+  [tailscale]
+  auto_approve_same_user = true
+  ```
+
+  When enabled, a connection that arrives on a tailnet address from a device of the same Tailscale user — with no Tailscale tags on either node — is paired automatically instead of asking. Devices introduced this way are still ordinary paired devices: revoke them like any other, and they still need the folder shared with them before anything syncs.
 
 Nothing else changes: create and share the folder as in [Step 3](#step-3-create-and-share-the-folder), and files follow the tailnet instead of the LAN.
 
@@ -62,26 +69,26 @@ Nothing else changes: create and share the folder as in [Step 3](#step-3-create-
 
 ## Syncing a Git Repository
 
-If the synced folder contains a git repository, Synche syncs the repository itself — objects, branches, worktrees — alongside the working-tree files. The files still travel through the ordinary file engine (uncommitted edits included); nothing under `.git` is ever copied as a file. Both devices need **git 2.48 or newer**; Synche probes for it at startup and warns when it is missing.
+If the synced folder contains a git repository, Synche syncs the repository itself — objects, branches, worktrees — alongside the working-tree files. The files still travel through the ordinary file engine (uncommitted edits included); nothing under `.git` is ever copied as a file. Both devices need **git 2.48 or newer**; Synche probes for it at startup and warns when it is missing. The git transport runs on Linux and macOS.
 
 Continuing the example, clone a project into the shared folder on the laptop:
 
 ```sh
 cd ~/Synche/my-project
-git clone https://github.com/example/project.git .
+git clone https://github.com/example/project.git project
 ```
 
-The desktop builds a repository of its own: Synche runs `git init` in the synced directory, fetches the objects and refs from the laptop over the Synche connection, and moves HEAD to the laptop's commit. After the files land, `git log` shows the project's history and `git status` is clean. From here on the two repositories stay in step on their own:
+The repository now lives at `~/Synche/my-project/project`. The desktop builds a repository of its own: Synche runs `git init` in that directory once the files have landed, fetches the objects and refs from the laptop over the Synche connection, and moves HEAD to the laptop's commit. After the files land, `git log` shows the project's history and `git status` is clean. From here on the two repositories stay in step on their own:
 
 - **A commit on the laptop** (`git commit`) reaches the desktop as a fast-forward of the same branch; `git log` there shows the new commit without touching the working tree (the files already arrived through the file engine).
 - **A branch switch on the laptop** (`git switch feature`) switches the desktop too. Synche moves refs only — never `git checkout` — so the working tree stays under the file engine's control; the index is refreshed afterwards.
-- **A linked worktree on the laptop** (`git worktree add -b render-branch render`) appears on the desktop at the same relative path, with the branch and its files. If the laptop later removes it, the desktop empties the directory through ordinary file deletes but keeps the worktree registered, flagged `not announced by peers` — Synche never removes a worktree on its own.
-- **A worktree can stay off the network on one device.** Mark it local-only in the GUI (the API call is `PUT /api/folders/{id}/worktrees/local` with body `{"path": "render", "local": true}`) or add to `config.toml` (read again at the next start), naming the worktree path and the folder's id (lowercase hex, as `GET /api/folders` returns it):
+- **A linked worktree on the laptop** (`git worktree add -b render-branch render`, run inside `~/Synche/my-project/project`) appears on the desktop at `~/Synche/my-project/project/render`, with the branch and its files. If the laptop later removes it, the desktop empties the directory through ordinary file deletes but keeps the worktree registered, flagged `not announced by peers` — Synche never removes a worktree on its own.
+- **A worktree can stay off the network on one device.** Mark it local-only in the GUI (the API call is `PUT /api/folders/{id}/worktrees/local` with body `{"path": "project/render", "local": true}`) or add to `config.toml` (read again at the next start), naming the worktree path relative to the folder root and the folder's id (lowercase hex, as `GET /api/folders` returns it):
 
   ```toml
   [[folder.local_worktree]]
   folder = "1a2b3c"
-  path = "render"
+  path = "project/render"
   ```
 
   A local-only worktree is not announced and its files never leave the device; unmarking publishes it again.
@@ -144,10 +151,11 @@ The default `127.0.0.1` keeps the GUI and API reachable from the local machine
 only. With an unspecified bind (`0.0.0.0`), the GUI is reachable via any of
 the machine's IP addresses — including VPN/Tailscale/DHCP addresses that
 appear after startup; hostnames (`machine.local`, MagicDNS) stay rejected.
-There are no user accounts: read-only endpoints answer without auth, and every
-mutating endpoint requires a session cookie that only `synche open` can mint
-from the API token (see [API.md](API.md)). A non-loopback bind is logged as
-a warning.
+There are no user accounts: endpoints that change trust, sharing, or data —
+devices, sharing, offers, deletes, conflicts, worktrees, settings — require a
+session cookie that only `synche open` can mint from the API token; creating a
+folder and rescanning it are open (see [API.md](API.md)). A non-loopback bind
+has no auth and is logged as a warning.
 
 ### Running two instances on one host
 

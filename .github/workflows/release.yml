@@ -105,6 +105,10 @@ jobs:
           [ -f LICENSE ] && cp LICENSE "$RELEASE_DIR/"
           [ -f docs/INSTALL.md ] && cp docs/INSTALL.md "$RELEASE_DIR/"
 
+          if [ "${{ matrix.os }}" != "windows-latest" ]; then
+            cp -r packaging "$RELEASE_DIR/packaging"
+          fi
+
           if [ "${{ matrix.os }}" = "windows-latest" ]; then
             tar -a -c -f "${{ matrix.archive_name }}" "$RELEASE_DIR"
           elif [ "${{ matrix.os }}" = "ubuntu-latest" ] || [ "${{ matrix.os }}" = "ubuntu-24.04-arm" ]; then

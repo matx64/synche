@@ -1,6 +1,6 @@
 # Architecture Guide
 
-Synche is a peer-to-peer folder sync tool. Devices find each other over LAN (mDNS), Tailscale, or static addresses, connect over QUIC (iroh) with mutual TLS pinned to device keys, and keep folders equal by exchanging content-addressed file indexes. The full behavioral spec is [`docs/design/0001-core-v1.md`](design/0001-core-v1.md); this page is the map.
+Synche is peer-to-peer sync for your folders and git repos. Devices find each other over LAN (mDNS), Tailscale, or static addresses, connect over QUIC (iroh) with mutual TLS pinned to device keys, and keep folders equal by exchanging content-addressed file indexes. The full behavioral spec is [`docs/design/0001-core-v1.md`](design/0001-core-v1.md); this page is the map.
 
 ```
 app/src/

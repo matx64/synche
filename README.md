@@ -35,14 +35,14 @@
 -   **Pairing you control** — devices pair explicitly from the GUI; Tailscale devices of the same user can be auto-approved; revocation closes sessions and drops shares immediately.
 -   **Crash-safe, near-real-time sync** — a file watcher propagates changes within seconds; every write is staged and swapped into place, so a crash never corrupts a file it already synced, and interrupted transfers resume.
 -   **Conflicts become copies** — concurrent edits never overwrite each other; the losing edit becomes a named conflict copy you resolve in the GUI.
--   **Git repositories follow across devices** — commits, branch switches, and linked worktrees made on one device move the same repository on the others; working-tree files travel through the file engine, objects and refs through `git fetch` (git 2.48 or newer on both devices).
+-   **Git repositories follow across devices** — commits, branch switches, and linked worktrees made on one device move the same repository on the others; working-tree files travel through the file engine, objects and refs through `git fetch` (git 2.48 or newer on both devices; the git transport runs on Linux and macOS).
 -   **Web GUI** — one page served by the daemon: pair devices, add and share folders, accept offers, watch repositories, resolve conflicts, change settings.
 -   **Per-user service** — `packaging/install.sh` registers a systemd user unit (Linux) or LaunchAgent (macOS) that starts Synche at login and restarts it when it exits; no sudo, no system paths.
 
 ## Quick start
 
 1.  **Get the binary.** Download a [release](https://github.com/matx64/synche/releases/latest) or [build from source](docs/BUILD.md) (`cargo build --release`; the binary lands at `target/release/synche`).
-2.  **Install it as a per-user service.** From a checkout, run `packaging/install.sh ./synche` — the binary is installed to `~/.local/bin/synche` and a systemd user unit (Linux) or LaunchAgent (macOS) keeps it running. The [installation guide](docs/INSTALL.md) covers manual runs, Windows, and firewall rules.
+2.  **Install it as a per-user service.** Extract the release archive (or use a source checkout) and run `./packaging/install.sh ./synche` from inside it — the binary is installed to `~/.local/bin/synche` and a systemd user unit (Linux) or LaunchAgent (macOS) keeps it running. The [installation guide](docs/INSTALL.md) covers manual runs, Windows, and firewall rules.
 3.  **Sign in.** Run `synche open` — it opens the web GUI in your browser and signs you in (`synche open --paste` prints a sign-in URL and ticket instead).
 4.  **Add a folder.** In the GUI, click **Add folder** and give it a name; Synche creates the directory under the home path (default `~/Synche`) and starts syncing it.
 5.  **Pair a second device.** Install Synche there too. On the LAN it shows up under **Nearby, not paired** — click **Pair** and accept the request on the other device. Share your folder with it; the other device reviews and accepts the offer, and the files start moving.

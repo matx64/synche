@@ -22,7 +22,7 @@ Start the application from your terminal:
 synche
 ```
 
--   The Web GUI is available at **`http://localhost:42880`** and is reachable from the local machine only. To expose the GUI on your LAN, start Synche with `--http-bind 0.0.0.0` (or set `[http] bind` in `config.toml`) — the GUI is then reachable via the machine's IP addresses (e.g. `http://192.168.1.10:42880`), including addresses that appear after startup (VPN, Tailscale); accessing it by hostname (e.g. `machine.local`) stays blocked. The API has no user accounts: mutating endpoints require a session cookie that only `synche open` can mint from the API token (see [API.md](API.md)); still, expose it only on a trusted network.
+-   The Web GUI is available at **`http://localhost:42880`** and is reachable from the local machine only. To expose the GUI on your LAN, start Synche with `--http-bind 0.0.0.0` (or set `[http] bind` in `config.toml`) — the GUI is then reachable via the machine's IP addresses (e.g. `http://192.168.1.10:42880`), including addresses that appear after startup (VPN, Tailscale); accessing it by hostname (e.g. `machine.local`) stays blocked. The API has no user accounts: endpoints that change trust, sharing, or data require a session cookie that only `synche open` can mint from the API token (see [API.md](API.md)); still, expose it only on a trusted network.
 -   Synche home directory is created by default at: `~/Synche` (Unix) or `C:\Users\<User>\Synche` (Windows).
 -   Stop the process with `Ctrl+C`.
 
@@ -34,10 +34,10 @@ Peer-to-peer sync requires inbound UDP traffic on `42882` (the sync transport, Q
 
 ## 3. Running as a service (Linux and macOS)
 
-From a Synche checkout (any directory containing the `packaging/` folder), run the installer with the path to the extracted binary:
+From the extracted release archive, or from a Synche checkout (any directory containing the `packaging/` folder), run the installer with the path to the binary:
 
 ```sh
-packaging/install.sh ./synche
+./packaging/install.sh ./synche
 ```
 
 The script:

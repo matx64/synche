@@ -3,7 +3,7 @@
 This guide provides instructions on how to build, run, and configure **Synche** from source.
 
 > [!IMPORTANT]
-> The `main` branch is used for active development and may be unstable. For a stable version, please use one of the [Release branches](https://github.com/matx64/synche/releases).
+> The `main` branch is used for active development and may be unstable. For a stable version, please use one of the [published releases](https://github.com/matx64/synche/releases).
 
 ## Prerequisites
 
@@ -51,7 +51,7 @@ To run the application, execute the binary from any directory (the web assets ar
 ./target/release/synche
 ```
 
-Once running, you can access the web interface at **`http://localhost:42880`** (bound to `127.0.0.1` only; use `--http-bind <ip>` to expose it on the LAN — mutating endpoints require a session cookie that only `synche open` can mint from the API token, see [API.md](API.md); hostname access like `machine.local` stays blocked, and an unspecified bind accepts any of the machine's IP addresses) to configure your synchronized folders, home path and monitor connected devices.
+Once running, you can access the web interface at **`http://localhost:42880`** (bound to `127.0.0.1` only; use `--http-bind <ip>` to expose it on the LAN — endpoints that change trust, sharing, or data require a session cookie that only `synche open` can mint from the API token, see [API.md](API.md); hostname access like `machine.local` stays blocked, and an unspecified bind accepts any of the machine's IP addresses) to configure your synchronized folders, home path and monitor connected devices.
 
 ## Configuration
 
