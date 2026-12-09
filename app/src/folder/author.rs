@@ -1,4 +1,4 @@
-use crate::folder::sys::{StatInfo, lstat};
+use crate::folder::sys::{StatInfo, lstat, stat_executable};
 use crate::model::{FileInfo, Kind, Version, VersionFull};
 use crate::util::hash::{ContentHash, FileSignature, compute_hash_blocking};
 use crate::util::paths::RelativePath;
@@ -103,8 +103,17 @@ impl FolderActor {
         bs: &mut BatchState,
     ) -> Result<FileInfo, String> {
         let stat = lstat(&self.ctx.abs(path)).map_err(|e| e.to_string())?;
-        let content = self.disk_content(path, &stat).await?;
         let existing = self.read_row(path, bs).await;
+        let content = self
+            .disk_content(
+                path,
+                &stat,
+                existing
+                    .as_ref()
+                    .map(|row| row.file.executable)
+                    .unwrap_or(false),
+            )
+            .await?;
         let version = existing
             .as_ref()
             .map(|row| row.file.version.clone())
@@ -119,17 +128,24 @@ impl FolderActor {
         stat: Option<StatInfo>,
         bs: &mut BatchState,
     ) -> Result<IndexRow, DrawFail> {
+        let existing = self.read_row(path, bs).await;
         let present = match stat {
             Some(stat) => {
                 let content = self
-                    .disk_content(path, &stat)
+                    .disk_content(
+                        path,
+                        &stat,
+                        existing
+                            .as_ref()
+                            .map(|row| row.file.executable)
+                            .unwrap_or(false),
+                    )
                     .await
                     .map_err(DrawFail::Other)?;
                 Some((stat, content))
             }
             None => None,
         };
-        let existing = self.read_row(path, bs).await;
         let base = existing
             .as_ref()
             .map(|row| row.file.version.clone())
@@ -214,7 +230,9 @@ impl FolderActor {
                 if local.sig_matches(&stat) {
                     return Ok(Recheck::InSync(Some(stat.sig())));
                 }
-                let content = self.disk_content(path, &stat).await?;
+                let content = self
+                    .disk_content(path, &stat, local.file.executable)
+                    .await?;
                 if disk_matches_row(&content, &local.file) {
                     return Ok(Recheck::InSync(Some(stat.sig())));
                 }
@@ -236,6 +254,7 @@ impl FolderActor {
         &self,
         path: &RelativePath,
         stat: &StatInfo,
+        stored_exec: bool,
     ) -> Result<DiskContent, String> {
         if stat.is_dir() {
             return Ok(DiskContent::Directory);
@@ -256,7 +275,7 @@ impl FolderActor {
             .map_err(|e| e.to_string())?;
             return Ok(DiskContent::Regular {
                 hash: hashed.hash,
-                executable: stat.executable(),
+                executable: stat_executable(stat, stored_exec),
             });
         }
         Err("unsupported file type".to_string())

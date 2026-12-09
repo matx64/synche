@@ -37,6 +37,33 @@ jobs:
       - name: cargo test
         run: cargo test -p synche --locked
 
+  windows:
+    name: windows build (windows-latest)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo clippy
+        run: cargo clippy -p synche --all-targets --locked -- -D warnings
+        shell: bash
+
+      - name: cargo build
+        run: cargo build -p synche --locked
+        shell: bash
+
+      - name: binary runs
+        run: target/debug/synche --version
+        shell: bash
+
   e2e:
     name: e2e journeys (ubuntu-latest)
     runs-on: ubuntu-latest

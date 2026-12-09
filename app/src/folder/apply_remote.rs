@@ -3,8 +3,10 @@ use super::apply::{BatchState, IndexRow, copy_hash_of};
 use super::needs::{
     STATE_BLOCKED, STATE_COPY, STATE_FAILED, STATE_HELD, STATE_IGNORED, STATE_PULL,
 };
+#[cfg(unix)]
+use crate::folder::commit::stage_symlink;
 use crate::folder::commit::{
-    DeleteOutcome, check_ancestors, materialize_copy, materialize_symlink_copy, stage_symlink,
+    DeleteOutcome, check_ancestors, materialize_copy, materialize_symlink_copy,
 };
 use crate::folder::needs::{self, TrackedNeed};
 use crate::folder::sys::lstat;
@@ -207,9 +209,9 @@ impl FolderActor {
     ) -> Result<(), String> {
         #[cfg(not(unix))]
         {
-            let _ = (local_now, sig, bs);
+            let _ = (local_now, sig);
             self.record_failed_need(merged, "symlinks unsupported on this platform", bs);
-            return Ok(());
+            Ok(())
         }
         #[cfg(unix)]
         {
@@ -272,6 +274,7 @@ impl FolderActor {
         }
     }
 
+    #[cfg(unix)]
     async fn keep_directory_over(
         &mut self,
         merged: FileInfo,

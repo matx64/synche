@@ -82,13 +82,20 @@ pub(crate) fn open_servable(
     hash: &ContentHash,
     candidates: &[Candidate],
 ) -> Option<Servable> {
-    use std::os::unix::fs::OpenOptionsExt;
     let open = |path: &std::path::Path| {
-        std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
-            .ok()
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(path)
+                .ok()
+        }
+        #[cfg(not(unix))]
+        {
+            super::sys::open_file_nofollow(path).ok()
+        }
     };
     for (rel, sig, _) in candidates {
         let Some(sig) = sig else { continue };

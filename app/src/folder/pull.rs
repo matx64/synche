@@ -4,7 +4,7 @@ use crate::folder::commit::{self, check_ancestors, materialize_copy, prepare_sta
 use crate::folder::needs::{
     self, NeedRow, STATE_BLOCKED, STATE_COPY, STATE_FAILED, STATE_HELD, STATE_PULL, TrackedNeed,
 };
-use crate::folder::sys::lstat;
+use crate::folder::sys::{lstat, stat_executable};
 use crate::model::DeviceId;
 use crate::model::{FileInfo, Kind, Version};
 use crate::util::hash::compute_hash_blocking;
@@ -358,6 +358,11 @@ impl FolderActor {
         let Some(stat) = lstat(displaced).ok() else {
             return false;
         };
+        let stored_exec = self
+            .read_row(origin, bs)
+            .await
+            .map(|row| row.file.executable)
+            .unwrap_or(false);
         let loser = if stat.is_regular() {
             let hashed = tokio::task::spawn_blocking({
                 let displaced = displaced.to_path_buf();
@@ -372,7 +377,7 @@ impl FolderActor {
                 kind: Kind::File,
                 size: stat.size,
                 mtime_ns: stat.mtime_ns,
-                executable: stat.executable(),
+                executable: stat_executable(&stat, stored_exec),
                 hash: Some(hashed.hash),
                 symlink_target: None,
                 deleted: false,

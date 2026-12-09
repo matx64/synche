@@ -3,7 +3,7 @@ mod probe;
 #[cfg(unix)]
 pub mod service;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 pub use detect::{

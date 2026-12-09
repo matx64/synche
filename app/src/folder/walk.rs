@@ -1,5 +1,5 @@
 use super::ignore::{ChainCache, IgnoreRules};
-use crate::folder::sys::{DirHandle, StatInfo, lstat};
+use crate::folder::sys::{DirHandle, StatInfo, lstat, stat_executable};
 use crate::git::Repo;
 use crate::model::{FileInfo, Kind};
 use crate::util::hash::{FileSignature, compute_hash_blocking};
@@ -596,7 +596,12 @@ fn diff_entry(input: &WalkInput, rel: RelativePath, stat: &StatInfo, output: &mu
     {
         return;
     }
-    let content = match stat_content(&input.root, &rel, stat) {
+    let content = match stat_content(
+        &input.root,
+        &rel,
+        stat,
+        base.as_ref().map(|row| row.executable).unwrap_or(false),
+    ) {
         Ok(content) => content,
         Err(ContentProblem::Unsupported) => {
             if base.as_ref().is_some_and(|row| !row.deleted) {
@@ -634,6 +639,7 @@ fn stat_content(
     root: &std::path::Path,
     rel: &RelativePath,
     stat: &StatInfo,
+    stored_exec: bool,
 ) -> Result<StatContent, ContentProblem> {
     if stat.is_dir() {
         return Ok(StatContent::Directory);
@@ -648,7 +654,7 @@ fn stat_content(
         return compute_hash_blocking(&abs)
             .map(|hashed| StatContent::Regular {
                 hash: hashed.hash,
-                executable: stat.executable(),
+                executable: stat_executable(stat, stored_exec),
             })
             .map_err(|e| ContentProblem::Io(e.to_string()));
     }

@@ -268,21 +268,40 @@ pub fn case_collides(dir: &Path, file_name: &str) -> bool {
 }
 
 fn case_insensitive_volume(root: &Path, dir: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, bool>>> =
-        std::sync::OnceLock::new();
-    let Ok(dev) = std::fs::metadata(dir).map(|meta| meta.dev()) else {
-        return false;
-    };
-    let cache = CACHE.get_or_init(Default::default);
-    if let Some(known) = cache.locked().get(&dev) {
-        return *known;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, bool>>> =
+            std::sync::OnceLock::new();
+        let Ok(dev) = std::fs::metadata(dir).map(|meta| meta.dev()) else {
+            return false;
+        };
+        let cache = CACHE.get_or_init(Default::default);
+        if let Some(known) = cache.locked().get(&dev) {
+            return *known;
+        }
+        let probed = probe_case_insensitive(&root.join(".synche/tmp"));
+        if let Some(value) = probed {
+            cache.locked().insert(dev, value);
+        }
+        probed.unwrap_or(false)
     }
-    let probed = probe_case_insensitive(&root.join(".synche/tmp"));
-    if let Some(value) = probed {
-        cache.locked().insert(dev, value);
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        static CACHE: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, bool>>,
+        > = std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(Default::default);
+        if let Some(known) = cache.locked().get(root) {
+            return *known;
+        }
+        let probed = probe_case_insensitive(&root.join(".synche/tmp"));
+        if let Some(value) = probed {
+            cache.locked().insert(root.to_path_buf(), value);
+        }
+        probed.unwrap_or(false)
     }
-    probed.unwrap_or(false)
 }
 
 fn probe_case_insensitive(tmp: &Path) -> Option<bool> {
@@ -448,19 +467,21 @@ pub fn create_dir(root: &Path, rel: &RelativePath) -> io::Result<()> {
 }
 
 pub fn stage_symlink(tmp: &Path, name: &str, target_str: &str) -> io::Result<PathBuf> {
-    let staged = tmp.join(format!("{name}{PART_SUFFIX}.link"));
-    let _ = std::fs::remove_file(&staged);
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(target_str, &staged)?;
     #[cfg(not(unix))]
     {
-        let _ = target_str;
-        return Err(io::Error::new(
+        let _ = (tmp, name, target_str);
+        Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "symlinks unsupported",
-        ));
+        ))
     }
-    Ok(staged)
+    #[cfg(unix)]
+    {
+        let staged = tmp.join(format!("{name}{PART_SUFFIX}.link"));
+        let _ = std::fs::remove_file(&staged);
+        std::os::unix::fs::symlink(target_str, &staged)?;
+        Ok(staged)
+    }
 }
 
 #[derive(Debug)]
@@ -532,28 +553,36 @@ pub fn materialize_symlink_copy(
     root: &Path,
     loser: &FileInfo,
 ) -> Result<RelativePath, CopyNameError> {
-    let target = loser.symlink_target.as_deref().ok_or(CopyNameError)?;
-    check_ancestors(root, &loser.path).map_err(|_| CopyNameError)?;
-    let hash = symlink_copy_hash(target);
-    for n in candidate_ns() {
-        let candidate = loser
-            .path
-            .conflict_file_name(loser.mtime_ns, &loser.modified_by, &hash, n)
-            .map_err(|_| CopyNameError)?;
-        let candidate_abs = root.join(candidate.as_str());
-        match std::os::unix::fs::symlink(target, &candidate_abs) {
-            Ok(()) => return Ok(candidate),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                if std::fs::read_link(&candidate_abs)
-                    .is_ok_and(|existing| existing.to_string_lossy() == target)
-                {
-                    return Ok(candidate);
-                }
-            }
-            Err(_) => return Err(CopyNameError),
-        }
+    #[cfg(not(unix))]
+    {
+        let _ = (root, loser);
+        Err(CopyNameError)
     }
-    Err(CopyNameError)
+    #[cfg(unix)]
+    {
+        let target = loser.symlink_target.as_deref().ok_or(CopyNameError)?;
+        check_ancestors(root, &loser.path).map_err(|_| CopyNameError)?;
+        let hash = symlink_copy_hash(target);
+        for n in candidate_ns() {
+            let candidate = loser
+                .path
+                .conflict_file_name(loser.mtime_ns, &loser.modified_by, &hash, n)
+                .map_err(|_| CopyNameError)?;
+            let candidate_abs = root.join(candidate.as_str());
+            match std::os::unix::fs::symlink(target, &candidate_abs) {
+                Ok(()) => return Ok(candidate),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    if std::fs::read_link(&candidate_abs)
+                        .is_ok_and(|existing| existing.to_string_lossy() == target)
+                    {
+                        return Ok(candidate);
+                    }
+                }
+                Err(_) => return Err(CopyNameError),
+            }
+        }
+        Err(CopyNameError)
+    }
 }
 
 pub fn quarantine_displaced(
