@@ -437,6 +437,67 @@ async fn batches_during_restore_final_chunk(sim: &mut Sim) -> Expect {
     Expect::kept(&["first kept", "new on b during the restore"])
 }
 
+async fn batch_refused_by_guard_failure(sim: &mut Sim) -> Expect {
+    restored_and_synced(sim).await;
+    let row = sim.folder_row(1).await;
+    sim.running(1)
+        .store
+        .purge_folder(FOLDER)
+        .await
+        .expect("purge");
+    sim.write(0, "n", "sent while the folder row is gone");
+    for _ in 0..200 {
+        if matches!(sim.state(1), FolderStateKind::Paused(_)) {
+            break;
+        }
+        sim.run_for(100).await;
+    }
+    assert!(matches!(sim.state(1), FolderStateKind::Paused(_)));
+    sim.running(1)
+        .store
+        .upsert_folder(&row)
+        .await
+        .expect("row back");
+    sim.until_row(1, "n").await;
+    sim.settle().await;
+    Expect::kept(&[
+        "first kept",
+        "second kept",
+        "third",
+        "sent while the folder row is gone",
+    ])
+}
+
+async fn batch_commit_failure_pauses_exchange(sim: &mut Sim) -> Expect {
+    restored_and_synced(sim).await;
+    sqlx::query(
+        "CREATE TRIGGER block_progress BEFORE INSERT ON progress BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+    )
+    .execute(sim.running(1).store.test_pool())
+    .await
+    .expect("trigger on");
+    sim.write(0, "n", "written while commits fail");
+    for _ in 0..200 {
+        if matches!(sim.state(1), FolderStateKind::Paused(_)) {
+            break;
+        }
+        sim.run_for(100).await;
+    }
+    assert!(matches!(sim.state(1), FolderStateKind::Paused(_)));
+    sqlx::query("DROP TRIGGER block_progress")
+        .execute(sim.running(1).store.test_pool())
+        .await
+        .expect("trigger off");
+    sim.until_row(1, "n").await;
+    sim.settle().await;
+    Expect::kept(&[
+        "first kept",
+        "second kept",
+        "third",
+        "written while commits fail",
+    ])
+}
+
 async fn reset_between_folder_entries(sim: &mut Sim) -> Expect {
     restored_and_synced(sim).await;
     sim.partition(0, 1);
@@ -689,6 +750,8 @@ async fn t9_two_node_convergence() {
         store_lost,
         store_restored,
         batches_during_restore_final_chunk,
+        batch_refused_by_guard_failure,
+        batch_commit_failure_pauses_exchange,
         reset_between_folder_entries,
         reset_inside_entry_building,
         pause_and_resume,

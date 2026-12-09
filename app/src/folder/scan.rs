@@ -25,6 +25,12 @@ pub(crate) enum GuardResult {
     Failed(String),
 }
 
+pub(crate) enum BatchGuard {
+    Accept,
+    Refuse,
+    Rescan,
+}
+
 impl FolderActor {
     pub(crate) async fn guard(&mut self, root: &DirHandle) -> GuardResult {
         let fd_stat = match root.stat() {
@@ -151,24 +157,58 @@ impl FolderActor {
         Ok(())
     }
 
-    pub(crate) async fn remote_guard(&mut self) -> bool {
+    pub(crate) async fn flag_guard_pause(&mut self, reason: &str) {
+        if self.guard_pause.is_some() {
+            return;
+        }
+        self.guard_pause = Some(reason.to_string());
+        self.guard_retry_at = self.wall_now_ms() + self.guard_retry_backoff_ms;
+        self.ctx.publish(|status| {
+            status.state = super::FolderStateKind::Paused(reason.to_string());
+            status.warning = Some(reason.to_string());
+        });
+    }
+
+    fn clear_guard_pause(&mut self) {
+        let Some(reason) = self.guard_pause.take() else {
+            return;
+        };
+        tracing::info!("folder guard recovered: {reason}");
+        let state = self.state.clone();
+        self.ctx.publish(|status| {
+            status.state = state;
+            if status.warning.as_deref() == Some(reason.as_str()) {
+                status.warning = None;
+            }
+        });
+        self.ctx.bump_epoch();
+    }
+
+    pub(crate) async fn remote_guard(&mut self) -> BatchGuard {
         let root = match DirHandle::open_root(&self.ctx.root) {
             Ok(root) => root,
             Err(_) => {
                 self.pause("root missing").await;
-                return false;
+                return BatchGuard::Refuse;
             }
         };
         match self.guard(&root).await {
-            GuardResult::Proceed if self.scan_due => false,
-            GuardResult::Proceed => true,
+            GuardResult::Proceed if self.scan_due => {
+                self.clear_guard_pause();
+                BatchGuard::Rescan
+            }
+            GuardResult::Proceed => {
+                self.clear_guard_pause();
+                BatchGuard::Accept
+            }
             GuardResult::Paused(reason) => {
                 self.pause(reason).await;
-                false
+                BatchGuard::Refuse
             }
             GuardResult::Failed(error) => {
                 tracing::warn!("folder guard failed: {error}");
-                false
+                self.flag_guard_pause(&error).await;
+                BatchGuard::Refuse
             }
         }
     }
@@ -205,13 +245,14 @@ impl FolderActor {
         };
         let guard_result = self.guard(&root).await;
         match guard_result {
-            GuardResult::Proceed => {}
+            GuardResult::Proceed => self.clear_guard_pause(),
             GuardResult::Paused(reason) => {
                 self.pause(reason).await;
                 return;
             }
             GuardResult::Failed(error) => {
                 tracing::warn!("folder guard failed: {error}");
+                self.flag_guard_pause(&error).await;
                 return;
             }
         }

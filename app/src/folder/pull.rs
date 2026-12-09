@@ -124,7 +124,7 @@ impl FolderActor {
                 return;
             }
         }
-        if !self.remote_guard().await {
+        if !matches!(self.remote_guard().await, super::scan::BatchGuard::Accept) {
             let _ = std::fs::remove_file(&staged);
             return;
         }

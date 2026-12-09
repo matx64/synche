@@ -8,6 +8,7 @@ use crate::util::sync::MutexExt;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 use tokio::sync::{Mutex as TokioMutex, Notify, watch};
 
 struct Ours {
@@ -31,7 +32,11 @@ struct SenderKey {
 struct Slot {
     key: SenderKey,
     cancel: watch::Sender<bool>,
+    failed: bool,
 }
+
+const FAILED_RETRY_BACKOFF_MS: u64 = 1_000;
+const FAILED_RETRY_BACKOFF_CAP_MS: u64 = 60_000;
 
 #[derive(Default)]
 struct Slots {
@@ -49,6 +54,7 @@ pub(super) struct Exchange {
     ours: TokioMutex<HashMap<FolderId, Ours>>,
     theirs: StdMutex<HashMap<FolderId, Theirs>>,
     slots: StdMutex<Slots>,
+    failed_retries: StdMutex<HashMap<FolderId, u64>>,
     wake: Notify,
     peer_updates: watch::Sender<u64>,
     senders_live: Arc<AtomicUsize>,
@@ -76,6 +82,12 @@ fn active(entry: &FolderState) -> bool {
     entry.shared && !entry.paused
 }
 
+enum SenderExit {
+    Cancelled,
+    Stale,
+    Failed,
+}
+
 impl Exchange {
     pub(super) fn new(args: ExchangeArgs) -> Arc<Self> {
         let ours = args
@@ -93,6 +105,7 @@ impl Exchange {
             ours: TokioMutex::new(ours),
             theirs: StdMutex::new(HashMap::new()),
             slots: StdMutex::new(Slots::default()),
+            failed_retries: StdMutex::new(HashMap::new()),
             wake: Notify::new(),
             peer_updates: watch::channel(0).0,
             senders_live: args.senders_live,
@@ -356,7 +369,14 @@ impl Exchange {
         if slots.closed {
             return;
         }
-        if let Some(old) = slots.running.insert(folder, Slot { key, cancel }) {
+        if let Some(old) = slots.running.insert(
+            folder,
+            Slot {
+                key,
+                cancel,
+                failed: false,
+            },
+        ) {
             old.cancel.send_replace(true);
         }
         self.senders_live.fetch_add(1, Ordering::SeqCst);
@@ -364,10 +384,67 @@ impl Exchange {
         let exchange = self.clone();
         tokio::spawn(async move {
             let _guard = guard;
-            exchange
-                .send_index(folder, key, index_id, peer_entry, cancelled)
+            let exit = exchange
+                .send_index(folder, key, index_id, peer_entry, cancelled.clone())
                 .await;
+            match exit {
+                SenderExit::Stale => {
+                    exchange.failed_retries.locked().remove(&folder);
+                }
+                SenderExit::Failed if !*cancelled.borrow() => {
+                    exchange.schedule_failed_retry(folder, key).await;
+                }
+                _ => {}
+            }
         });
+    }
+
+    async fn schedule_failed_retry(self: &Arc<Self>, folder: FolderId, key: SenderKey) {
+        if let Some(slot) = self
+            .slots
+            .locked()
+            .running
+            .get_mut(&folder)
+            .filter(|slot| slot.key == key)
+        {
+            slot.failed = true;
+        }
+        if self.failed_retries.locked().contains_key(&folder) {
+            return;
+        }
+        self.failed_retries
+            .locked()
+            .insert(folder, FAILED_RETRY_BACKOFF_MS);
+        let exchange = self.clone();
+        tokio::spawn(exchange.failed_retry_loop(folder));
+    }
+
+    async fn failed_retry_loop(self: Arc<Self>, folder: FolderId) {
+        loop {
+            let backoff = match self.failed_retries.locked().get(&folder) {
+                Some(backoff) => *backoff,
+                None => return,
+            };
+            tokio::time::sleep(Duration::from_millis(backoff)).await;
+            let removed = {
+                let mut slots = self.slots.locked();
+                match slots.running.get(&folder) {
+                    Some(slot) if slot.failed => {
+                        slots.running.remove(&folder);
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if !removed {
+                self.failed_retries.locked().remove(&folder);
+                return;
+            }
+            self.wake.notify_one();
+            if let Some(backoff) = self.failed_retries.locked().get_mut(&folder) {
+                *backoff = (*backoff * 2).min(FAILED_RETRY_BACKOFF_CAP_MS);
+            }
+        }
     }
 
     async fn send_index(
@@ -375,16 +452,44 @@ impl Exchange {
         folder: FolderId,
         key: SenderKey,
         index_id: u64,
+        peer_entry: FolderState,
+        cancelled: watch::Receiver<bool>,
+    ) -> SenderExit {
+        let exit = self
+            .send_index_loop(folder, key, index_id, peer_entry, cancelled.clone())
+            .await;
+        let removed = {
+            let mut slots = self.slots.locked();
+            if *cancelled.borrow() || !matches!(exit, SenderExit::Stale) {
+                false
+            } else {
+                match slots.running.get(&folder) {
+                    Some(slot) if slot.key == key => slots.running.remove(&folder).is_some(),
+                    _ => false,
+                }
+            }
+        };
+        if removed {
+            self.wake.notify_one();
+        }
+        exit
+    }
+
+    async fn send_index_loop(
+        &self,
+        folder: FolderId,
+        key: SenderKey,
+        index_id: u64,
         mut peer_entry: FolderState,
         mut cancelled: watch::Receiver<bool>,
-    ) {
+    ) -> SenderExit {
         let mut changes = self.folders.changes();
         let mut incremental = peer_entry
             .progress
             .is_some_and(|(claimed, _)| claimed == index_id);
         loop {
             if *cancelled.borrow_and_update() {
-                return;
+                return SenderExit::Cancelled;
             }
             if let Some(changes) = changes.as_mut() {
                 changes.borrow_and_update();
@@ -397,7 +502,7 @@ impl Exchange {
             loop {
                 let batch = tokio::select! {
                     batch = batches.recv() => batch,
-                    _ = cancelled.wait_for(|cancelled| *cancelled) => return,
+                    _ = cancelled.wait_for(|cancelled| *cancelled) => return SenderExit::Cancelled,
                 };
                 let Some(mut batch) = batch else {
                     break;
@@ -405,8 +510,7 @@ impl Exchange {
                 if self.announce(folder, false).await != Some((true, key.ours))
                     || self.published_index(folder) != key.index_id
                 {
-                    self.wake.notify_one();
-                    return;
+                    return SenderExit::Stale;
                 }
                 batch.epoch = peer_entry.epoch;
                 let sent = (batch.index_id, batch.last_seq);
@@ -420,7 +524,7 @@ impl Exchange {
                     .await
                 {
                     tracing::warn!("sending index for folder {folder} failed: {e}");
-                    return;
+                    return SenderExit::Failed;
                 }
                 last_sent = Some(sent);
             }
@@ -429,23 +533,22 @@ impl Exchange {
                 incremental = true;
             }
             let Some(changes) = changes.as_mut() else {
-                return;
+                return SenderExit::Failed;
             };
             let mut waited = false;
             loop {
                 if *cancelled.borrow_and_update() {
-                    return;
+                    return SenderExit::Cancelled;
                 }
                 let Some(published) = self.folders.published(&self.remote, folder) else {
                     if changes.changed().await.is_err() {
-                        return;
+                        return SenderExit::Failed;
                     }
                     waited = true;
                     continue;
                 };
                 if Some(published.index_id) != key.index_id {
-                    self.wake.notify_one();
-                    return;
+                    return SenderExit::Stale;
                 }
                 let behind = match (last_sent, peer_entry.progress) {
                     (Some(_), Some((_, seq))) => published.max_seq > seq,
@@ -457,11 +560,13 @@ impl Exchange {
                 tokio::select! {
                     changed = changes.changed() => {
                         if changed.is_err() {
-                            return;
+                            return SenderExit::Failed;
                         }
                         waited = true;
                     }
-                    _ = cancelled.wait_for(|cancelled| *cancelled) => return,
+                    _ = cancelled.wait_for(|cancelled| *cancelled) => {
+                        return SenderExit::Cancelled;
+                    }
                 }
             }
         }

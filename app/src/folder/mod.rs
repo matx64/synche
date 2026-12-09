@@ -33,6 +33,8 @@ use tokio::sync::mpsc;
 use tokio::sync::watch as tokio_watch;
 
 pub const DEFAULT_RESCAN_INTERVAL_MS: i64 = 3_600_000;
+pub const GUARD_RETRY_BACKOFF_MS: i64 = 1_000;
+pub const GUARD_RETRY_BACKOFF_CAP_MS: i64 = 60_000;
 pub const WATCH_LIMIT_RESCAN_INTERVAL_MS: i64 = 60_000;
 pub const SCAN_CHUNK_ROWS: usize = 1000;
 pub const GENERATION_BUMP_INTERVAL_MS: i64 = 60_000;
