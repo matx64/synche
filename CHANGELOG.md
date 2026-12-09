@@ -27,3 +27,6 @@ Core v1 reworks the daemon end to end. The notes below cover the merged rework P
 
 ### Fixed
 - The `synche` binary compiles again for `x86_64-pc-windows-msvc`: the folder system layer split into a shared surface (`folder/sys/mod.rs`) with `unix.rs` and `windows.rs` halves; on Windows, symlinks become failed needs, the git transport stays off, the exec bit keeps the last synced value, and directory fsync is a no-op; CI now runs clippy, a build, and `synche --version` on `windows-latest`.
+- A paired device is dialed as soon as it is trusted, not only once a folder is shared with it, so pairing by device ID reaches the other side and raises its pairing request.
+- Tailscale discovery works on Windows through the `tailscaled` named pipe.
+- A request rejected for a missing sign-in now says to run `synche open`, in the GUI and in the startup log line.
