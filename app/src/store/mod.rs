@@ -297,6 +297,11 @@ impl Store {
     pub async fn close(&self) {
         self.pool.close().await;
     }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn test_pool(&self) -> &Pool<Sqlite> {
+        &self.pool
+    }
 }
 
 pub struct DeviceSeen {

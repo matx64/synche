@@ -460,7 +460,7 @@ impl Exchange {
             .await;
         let removed = {
             let mut slots = self.slots.locked();
-            if *cancelled.borrow() {
+            if *cancelled.borrow() || !matches!(exit, SenderExit::Stale) {
                 false
             } else {
                 match slots.running.get(&folder) {

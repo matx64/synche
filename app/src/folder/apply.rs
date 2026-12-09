@@ -194,6 +194,7 @@ impl FolderActor {
                 resync: false,
             };
         }
+        self.guard_retry_backoff_ms = crate::folder::GUARD_RETRY_BACKOFF_MS;
         if resync {
             self.ctx.bump_epoch();
         }

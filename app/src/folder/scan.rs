@@ -162,8 +162,7 @@ impl FolderActor {
             return;
         }
         self.guard_pause = Some(reason.to_string());
-        self.guard_retry_at = self.wall_now_ms() + crate::folder::GUARD_RETRY_BACKOFF_MS;
-        self.guard_retry_backoff_ms = crate::folder::GUARD_RETRY_BACKOFF_MS;
+        self.guard_retry_at = self.wall_now_ms() + self.guard_retry_backoff_ms;
         self.ctx.publish(|status| {
             status.state = super::FolderStateKind::Paused(reason.to_string());
             status.warning = Some(reason.to_string());
