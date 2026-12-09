@@ -365,6 +365,7 @@ const T5_ROWS: &[&str] = &[
     "a nested repository uses its own worktreeinclude",
     "ignore files above the folder root are not applied",
     "repo exclude and linked worktree apply",
+    #[cfg(unix)]
     "symlinked ignore file outside the root is refused",
     "submodules stay boundaries, worktrees of the folder repo sync",
     "a local-only worktree is excluded from the walk",
@@ -647,6 +648,7 @@ fn run_t5_row(name: &str) {
                 "the repository .gitignore above the folder root applies inside a repo"
             );
         }
+        #[cfg(unix)]
         "symlinked ignore file outside the root is refused" => {
             write("outside.txt", "secret.txt\ninroot.txt\n");
             write("folder/real.ignore", "inroot.txt\n");
@@ -925,6 +927,7 @@ fn survives(env: &Env, content: &[u8]) -> bool {
 
 const T6_ROWS: &[&str] = &[
     "overwrite with stale disk authors first",
+    #[cfg(unix)]
     "write under a symlinked ancestor is refused",
     "directory tombstone keeps live children",
     "directory tombstone over ignored children",
@@ -935,12 +938,14 @@ const T6_ROWS: &[&str] = &[
     "equal row held while a truncated copy is pulled",
     "keep-theirs refused on ambiguous truncation",
     "holdoff defers a remote overwrite",
+    #[cfg(unix)]
     "exec-bit-only change applies in place",
     "displaced content a need wants is parked",
     "changed target commits with an empty sig",
     "case collision detection",
     "touched file with equal content is not re-authored",
     "dominated remote row creates no need",
+    #[cfg(unix)]
     "serving requires a matching signature",
     "stale epoch batch records no progress",
     "exchange keeps a same-size rewrite",
@@ -948,6 +953,7 @@ const T6_ROWS: &[&str] = &[
     "late pull keeps an unscanned local edit",
     "stale pull target is re-compared before commit",
     "same-size rewrite with a restored mtime is kept by a pull",
+    #[cfg(unix)]
     "tombstone through a symlinked ancestor fails",
     "paused folder drops a finished pull",
     "paused folder refuses conflict resolution",
@@ -958,18 +964,23 @@ const T6_ROWS: &[&str] = &[
     "hostile rows are counted as violations",
     "commit onto an absent target refuses an appeared file",
     "changed displaced content is kept as a copy or quarantined",
+    #[cfg(unix)]
     "symlink loser leaves a copy",
     "local directory winning a conflict writes the merged row",
+    #[cfg(unix)]
     "ancestor swapped for a symlink before a pull commit",
+    #[cfg(unix)]
     "tombstone through an ancestor swapped for a symlink",
     "tombstone commit keeps a file rewritten after the recheck",
     "directory over a file keeps a file rewritten after the recheck",
     "paused folder drops a remote batch",
+    #[cfg(unix)]
     "tmp sweep quarantines displaced content and expires links",
     "failed pull of a replaced need records nothing",
     "move aside failure keeps the replaced content",
     "long nested path tombstone deletes",
     "tombstone rows never match disk content",
+    #[cfg(unix)]
     "symlink conflict copy waits for the holdoff",
     "merged copy rewrite keeps the origin behind it",
     "restore recheck treats a missing file as absent",
@@ -1023,6 +1034,7 @@ async fn run_t6_row(name: &str) {
             })
             .await
         }
+        #[cfg(unix)]
         "write under a symlinked ancestor is refused" => {
             Box::pin(async move {
                 let mut env = new_env("t6", true, vec![]).await;
@@ -1718,6 +1730,7 @@ async fn run_t6_row(name: &str) {
             })
             .await
         }
+        #[cfg(unix)]
         "exec-bit-only change applies in place" => {
             Box::pin(async move {
                 let mut env = new_env("t6", true, vec![]).await;
@@ -1953,6 +1966,7 @@ async fn run_t6_row(name: &str) {
             })
             .await
         }
+        #[cfg(unix)]
         "serving requires a matching signature" => {
             Box::pin(async move {
                 let mut env = new_env("t6", true, vec![]).await;
@@ -2244,6 +2258,7 @@ async fn run_t6_row(name: &str) {
             })
             .await
         }
+        #[cfg(unix)]
         "tombstone through a symlinked ancestor fails" => {
             Box::pin(async move {
                 let mut env = new_env("t6", true, vec![]).await;
@@ -2608,6 +2623,7 @@ async fn run_t6_row(name: &str) {
             })
             .await
         }
+        #[cfg(unix)]
         "symlink loser leaves a copy" => {
             Box::pin(async move {
                 let mut env = new_env("t6", true, vec![]).await;
@@ -2673,6 +2689,7 @@ async fn run_t6_row(name: &str) {
             })
             .await
         }
+        #[cfg(unix)]
         "ancestor swapped for a symlink before a pull commit" => {
             Box::pin(async move {
                 let mut env = new_env("t6", true, vec![]).await;
@@ -2716,6 +2733,7 @@ async fn run_t6_row(name: &str) {
             })
             .await
         }
+        #[cfg(unix)]
         "tombstone through an ancestor swapped for a symlink" => {
             Box::pin(async move {
                 let mut env = new_env("t6", true, vec![]).await;
@@ -2870,6 +2888,7 @@ async fn run_t6_row(name: &str) {
             })
             .await
         }
+        #[cfg(unix)]
         "tmp sweep quarantines displaced content and expires links" => {
             Box::pin(async move {
                 let env = new_env("t6", true, vec![]).await;
@@ -3115,6 +3134,7 @@ async fn run_t6_row(name: &str) {
             })
             .await
         }
+        #[cfg(unix)]
         "symlink conflict copy waits for the holdoff" => {
             Box::pin(async move {
                 let mut env = new_env("t6", true, vec![]).await;
@@ -3189,16 +3209,20 @@ const T7_ROWS: &[&str] = &[
     "git exclude line needs a capable git",
     "foreign adoption re-adopts",
     "foreign folder id pauses",
+    #[cfg(unix)]
     "unreadable subtree is not tombstoned",
     "nested mount is not descended",
     "marker generation ahead rotates the index",
     "store generation ahead re-adopts",
     "crash between marker and store writes rotates",
     "offer into a foreign marker adopts after confirmation",
+    #[cfg(unix)]
     "unreadable file keeps its row and reports an item error",
     "delete after a generation bump does not pause",
     "remote batch bumps the generation",
+    #[cfg(unix)]
     "readdir failure is an error not a short listing",
+    #[cfg(unix)]
     "non-utf8 and non-normalized names are item errors",
     "hint buffer coalesces and overflows to a rescan",
     "linked worktree exclude goes to the common directory",
@@ -3665,6 +3689,7 @@ async fn run_t7_row(name: &str) {
             );
         })
         .await,
+        #[cfg(unix)]
         "unreadable subtree is not tombstoned" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             env.settle().await;
@@ -3908,6 +3933,7 @@ async fn run_t7_row(name: &str) {
             );
         })
         .await,
+        #[cfg(unix)]
         "unreadable file keeps its row and reports an item error" => Box::pin(async move {
             use std::os::unix::fs::PermissionsExt;
             let mut env = new_env("t7", true, vec![]).await;
@@ -3981,6 +4007,7 @@ async fn run_t7_row(name: &str) {
             );
         })
         .await,
+        #[cfg(unix)]
         "readdir failure is an error not a short listing" => Box::pin(async move {
             let dirs = TempDir::new().expect("temp dir");
             std::fs::write(dirs.path().join("a"), b"1").expect("a");
@@ -4003,6 +4030,7 @@ async fn run_t7_row(name: &str) {
             assert_eq!(handle.entries().expect("full listing").len(), 2);
         })
         .await,
+        #[cfg(unix)]
         "non-utf8 and non-normalized names are item errors" => Box::pin(async move {
             use std::os::unix::ffi::OsStrExt;
             let mut env = new_env("t7", true, vec![]).await;

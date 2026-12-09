@@ -81,6 +81,7 @@ fn current_binary() -> std::io::Result<std::path::PathBuf> {
 impl GitTransport {
     pub(super) fn start(
         _: &SyncheDirs,
+        _: crate::model::DeviceId,
         _: GitCapability,
         _: &Arc<FolderRegistry>,
         _: &Arc<Store>,

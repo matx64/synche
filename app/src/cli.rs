@@ -260,23 +260,30 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 fn open_in_browser(path: &Path) -> Result<(), String> {
     let target = path.display().to_string();
-    #[cfg(target_os = "linux")]
-    let program = "xdg-open";
-    #[cfg(target_os = "macos")]
-    let program = "open";
-    #[cfg(all(not(target_os = "linux"), not(target_os = "macos")))]
-    let program = "explorer";
     #[cfg(target_os = "windows")]
-    let mut command = {
+    {
         let mut command = std::process::Command::new("cmd");
         command.args(["/C", "start", "", &target]);
-        return command.spawn().map(|_| ()).map_err(|e| e.to_string());
-    };
-    std::process::Command::new(program)
-        .arg(&target)
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+        command.spawn().map(|_| ()).map_err(|e| e.to_string())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        #[cfg(target_os = "linux")]
+        let program = "xdg-open";
+        #[cfg(target_os = "macos")]
+        let program = "open";
+        #[cfg(all(
+            not(target_os = "linux"),
+            not(target_os = "macos"),
+            not(target_os = "windows")
+        ))]
+        let program = "explorer";
+        std::process::Command::new(program)
+            .arg(&target)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
 }
 
 pub async fn run_reset_identity(args: &Cli) -> Result<(), String> {

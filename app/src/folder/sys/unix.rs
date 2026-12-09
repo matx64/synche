@@ -1,54 +1,8 @@
-use crate::util::hash::FileSignature;
+use super::{ExecError, StatInfo, time_ns};
 use std::ffi::{CStr, OsStr, OsString};
 use std::io;
-use std::path::{Path, PathBuf};
-use thiserror::Error;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StatInfo {
-    pub dev: u64,
-    pub ino: u64,
-    pub size: u64,
-    pub mtime_ns: i64,
-    pub ctime_ns: i64,
-    pub mode: u32,
-}
-
-impl StatInfo {
-    pub fn sig(&self) -> FileSignature {
-        FileSignature {
-            dev: self.dev,
-            ino: self.ino,
-            size: self.size,
-            mtime_ns: self.mtime_ns,
-            ctime_ns: self.ctime_ns,
-        }
-    }
-
-    pub fn is_dir(&self) -> bool {
-        self.mode & libc::S_IFMT == libc::S_IFDIR
-    }
-
-    pub fn is_regular(&self) -> bool {
-        self.mode & libc::S_IFMT == libc::S_IFREG
-    }
-
-    pub fn is_symlink(&self) -> bool {
-        self.mode & libc::S_IFMT == libc::S_IFLNK
-    }
-
-    pub fn executable(&self) -> bool {
-        self.mode & 0o111 != 0
-    }
-
-    pub fn with_exec(&self, exec: bool) -> u32 {
-        if exec {
-            self.mode | 0o111
-        } else {
-            self.mode & !0o111
-        }
-    }
-}
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 
 pub fn sig_of_meta(meta: &std::fs::Metadata) -> StatInfo {
     use std::os::unix::fs::MetadataExt;
@@ -62,47 +16,14 @@ pub fn sig_of_meta(meta: &std::fs::Metadata) -> StatInfo {
     }
 }
 
-fn time_ns(secs: i64, nanos: i64) -> i64 {
-    secs.checked_mul(1_000_000_000)
-        .and_then(|v| v.checked_add(nanos))
-        .unwrap_or(if secs < 0 { i64::MIN } else { i64::MAX })
-}
-
-pub fn lstat(path: &Path) -> io::Result<StatInfo> {
-    let meta = std::fs::symlink_metadata(path)?;
-    Ok(sig_of_meta(&meta))
-}
-
 pub fn fsync_dir(path: &Path) -> io::Result<()> {
     let file = std::fs::File::open(path)?;
     file.sync_all()
 }
 
-pub fn system_time_from_ns(ns: i64) -> std::time::SystemTime {
-    if ns >= 0 {
-        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_nanos(ns as u64)
-    } else {
-        std::time::SystemTime::UNIX_EPOCH - std::time::Duration::from_nanos(ns.unsigned_abs())
-    }
-}
-
-pub fn set_mtime(path: &Path, mtime_ns: i64) -> io::Result<()> {
-    let file = std::fs::OpenOptions::new().write(true).open(path)?;
-    let times = std::fs::FileTimes::new().set_modified(system_time_from_ns(mtime_ns));
-    file.set_times(times)
-}
-
 pub fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
-}
-
-#[derive(Debug, Error)]
-pub enum ExecError {
-    #[error("io error on {path}: {source}")]
-    Io { path: PathBuf, source: io::Error },
-    #[error("cannot change the exec bit of an unreadable file on this platform")]
-    Unsupported,
 }
 
 #[cfg(target_os = "linux")]
@@ -145,7 +66,7 @@ fn apply_mode_via_proc(fd: libc::c_int, mode: u32) -> bool {
     }
 }
 
-pub fn stat_fd(fd: libc::c_int) -> io::Result<StatInfo> {
+fn stat_fd(fd: libc::c_int) -> io::Result<StatInfo> {
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut stat) } != 0 {
         return Err(io::Error::last_os_error());
@@ -236,10 +157,6 @@ fn cstr(path: &Path) -> io::Result<std::ffi::CString> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))
 }
 
-pub fn rename_over(staged: &Path, target: &Path) -> io::Result<()> {
-    std::fs::rename(staged, target)
-}
-
 pub fn rename_noreplace(staged: &Path, target: &Path) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
@@ -319,22 +236,12 @@ pub fn exchange(staged: &Path, target: &Path) -> io::Result<()> {
             "rename exchange is not available on this platform",
         ))
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (&staged_c, &target_c);
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "rename exchange is not available on this platform",
-        ))
-    }
 }
 
-#[cfg(unix)]
 pub struct DirHandle {
     fd: libc::c_int,
 }
 
-#[cfg(unix)]
 impl DirHandle {
     pub fn open_root(path: &Path) -> io::Result<DirHandle> {
         let c = cstr(path)?;
@@ -509,15 +416,11 @@ impl DirHandle {
     }
 }
 
-#[cfg(unix)]
 impl Drop for DirHandle {
     fn drop(&mut self) {
         unsafe { libc::close(self.fd) };
     }
 }
-
-#[cfg(unix)]
-use std::os::unix::ffi::OsStrExt;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn clear_errno() {
@@ -538,18 +441,7 @@ fn clear_errno() {
 )))]
 fn clear_errno() {}
 
-#[cfg(unix)]
 fn child_cstr(name: &OsStr) -> io::Result<std::ffi::CString> {
     std::ffi::CString::new(name.as_encoded_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains a NUL byte"))
-}
-
-#[cfg(not(unix))]
-pub struct DirHandle;
-
-#[cfg(not(unix))]
-impl DirHandle {
-    pub fn open_root(_path: &Path) -> io::Result<DirHandle> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "unix only"))
-    }
 }

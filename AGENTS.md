@@ -32,6 +32,8 @@ just ci
 
 `fmt-check`, `lint` (`cargo clippy -p synche --all-targets --locked -- -D warnings`), `test-budget`, `test`, `deny` — all green, zero warnings, zero failures. If anything fails, fix the root cause before marking the task done. Never silence a warning with `#[allow(...)]` without explicit approval from the user.
 
+Windows must keep compiling too (design §1): on a Linux box run `cargo xwin clippy -p synche --target x86_64-pc-windows-msvc --all-targets --locked -- -D warnings` (`cc-rs` needs `llvm-ar` on `PATH`); CI runs the same clippy plus `cargo build` and `synche --version` on `windows-latest`. Platform code lives in `folder/sys/unix.rs` and `folder/sys/windows.rs` behind one shared surface in `folder/sys/mod.rs`; tests that cannot run without unix semantics carry `#[cfg(unix)]` on their rows or modules. Known Windows limitation: `dev` and `ino` are always 0 and `ctime` equals `mtime`, so the inode and ctime change defences are off there, and the exec bit comes from the stored row instead of the disk.
+
 ### Test budget
 
 `.config/test-budget` caps `#[test]`/`#[tokio::test]` attributes per source area (`scripts/test-budget.sh`, wired into `just ci` and CI). It is a ratchet pinned to exact counts with no slack: to add a test, delete or merge one first. Only the maintainer raises the budget — agents never raise it. Current areas per design §18.5: model 2, util 1, folder 3, store 1, config 1, net 2, identity 1, discovery 1, sim 2, http 3, git 2 (total 19; `app/src/git` grows to 3 with later milestones; the T13 e2e journeys run as `scripts/e2e.sh`, outside the budget). Test tables live in the design doc (§18): each table is one function, one row per scenario.
@@ -54,7 +56,8 @@ app/src/
                        transfer (file and git streams), git_port, SessionSet registry, exchange
   discovery/           address book, dialer, LAN (iroh-mdns-address-lookup), Tailscale LocalAPI
   folder/              one actor per folder: scan/walk/apply/apply_remote/author/pull/commit/
-                       marker/ignore/watch/serve/resets + pull_worker
+                       marker/ignore/watch/serve/resets + pull_worker; sys/ holds the shared
+                       stat surface with unix.rs and windows.rs platform halves
   store/               sqlx SQLite, schema v1: records (verified replica records), peers, folders,
                        folder_tx (transactions), folder_ops (rows, sent-progress, tombstones),
                        git_remotes, git_repos (repos seen here), git_stamps (HEAD version stamp),

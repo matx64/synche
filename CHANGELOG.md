@@ -24,3 +24,6 @@ Core v1 reworks the daemon end to end. The notes below cover the merged rework P
 
 ### Removed
 - Every 0.0.x module (`domain`, `application`) is deleted; the old config format is migrated, not read (#81, #82).
+
+### Fixed
+- The `synche` binary compiles again for `x86_64-pc-windows-msvc`: the folder system layer split into a shared surface (`folder/sys/mod.rs`) with `unix.rs` and `windows.rs` halves; on Windows, symlinks become failed needs, the git transport stays off, the exec bit keeps the last synced value, and directory fsync is a no-op; CI now runs clippy, a build, and `synche --version` on `windows-latest`.

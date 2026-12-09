@@ -1,6 +1,7 @@
+#[cfg(unix)]
 pub mod harness;
 pub mod holds;
 pub mod net;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
