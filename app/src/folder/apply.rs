@@ -147,7 +147,8 @@ impl FolderActor {
     ) -> super::BatchOutcome {
         self.hold_at("batch").await;
         if self.state.paused() || !self.remote_guard().await {
-            tracing::debug!("folder paused; dropping a batch from {peer}");
+            tracing::debug!("folder refused a batch from {peer}; restarting the exchange");
+            self.ctx.bump_epoch();
             return super::BatchOutcome::default();
         }
         let mut bs = BatchState::new();

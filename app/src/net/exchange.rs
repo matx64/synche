@@ -375,6 +375,27 @@ impl Exchange {
         folder: FolderId,
         key: SenderKey,
         index_id: u64,
+        peer_entry: FolderState,
+        mut cancelled: watch::Receiver<bool>,
+    ) {
+        self.send_index_loop(folder, key, index_id, peer_entry, cancelled.clone())
+            .await;
+        let exited = {
+            let mut slots = self.slots.locked();
+            match slots.running.get(&folder) {
+                Some(slot) if slot.key == key => slots.running.remove(&folder).is_some(),
+                _ => false,
+            }
+        };
+        if exited && !*cancelled.borrow_and_update() {
+            self.wake.notify_one();
+        }
+    }
+    async fn send_index_loop(
+        &self,
+        folder: FolderId,
+        key: SenderKey,
+        index_id: u64,
         mut peer_entry: FolderState,
         mut cancelled: watch::Receiver<bool>,
     ) {
