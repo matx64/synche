@@ -358,8 +358,14 @@ async fn tailscale_localapi_parsers() {
         .await
         .unwrap(),
     );
-    let owner_addr = owner.local_socket().unwrap();
-    let impostor_addr = impostor.local_socket().unwrap();
+    let loopback = |endpoint: &NetEndpoint| {
+        std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            endpoint.local_socket().unwrap().port(),
+        ))
+    };
+    let owner_addr = loopback(&owner);
+    let impostor_addr = loopback(&impostor);
     let owner_id = owner.id();
     tokio::spawn(serve_incoming(owner.clone()));
     tokio::spawn(serve_incoming(impostor.clone()));
