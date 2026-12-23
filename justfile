@@ -10,6 +10,9 @@ fmt-check:
 lint:
     cargo clippy -p synche --all-targets --locked -- -D warnings
 
+gui-check:
+    sh scripts/gui-check.sh
+
 test:
     cargo test -p synche --locked
 
@@ -23,7 +26,7 @@ e2e binary="target/release/synche":
     cargo build --release
     scripts/e2e.sh {{binary}}
 
-ci: fmt-check lint test-budget test deny
+ci: fmt-check lint gui-check test-budget test deny
 
 dev:
     #!/bin/sh
