@@ -68,7 +68,7 @@ jobs:
         shell: bash
 
   macos:
-    name: macos build + test (macos-latest)
+    name: macos build + test + e2e (macos-latest)
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -89,8 +89,10 @@ jobs:
       - name: cargo test
         run: cargo test -p synche --locked
 
-      - name: binary runs
-        run: cargo run -p synche --locked -- --version
+      - name: Run e2e journeys
+        run: |
+          cargo build -p synche --locked
+          scripts/e2e.sh target/debug/synche
 
   e2e:
     name: e2e journeys (ubuntu-latest)

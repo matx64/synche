@@ -90,9 +90,11 @@ async fn signal_watcher(close_signal: CloseSignal) {
 }
 
 fn hostname() -> String {
-    hostname::get()
+    let mut name = hostname::get()
         .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| "synche".to_string())
+        .unwrap_or_else(|_| "synche".to_string());
+    name.truncate(name.floor_char_boundary(crate::net::messages::MAX_NAME_BYTES));
+    name
 }
 
 pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result<(), Fatal> {

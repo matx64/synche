@@ -68,6 +68,7 @@ function Install-Synche($Binary) {
     if (($env:Path -split ';') -notcontains $binDir) { $env:Path += ";$binDir" }
 
     $launch = "`"$env:SystemRoot\System32\conhost.exe`" --headless `"$binPath`""
+    if (-not (Test-Path $runKey)) { New-Item $runKey -Force | Out-Null }
     Set-ItemProperty $runKey -Name Synche -Value $launch
     Start-Process "$env:SystemRoot\System32\conhost.exe" -ArgumentList '--headless', "`"$binPath`""
     Start-Sleep -Seconds 2

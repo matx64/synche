@@ -35,7 +35,10 @@ Core v1 reworks the daemon end to end. The notes below cover the merged rework P
 - The web GUI loads again: a quoting error in one script stopped every GUI script from running. `just ci` now checks GUI script syntax.
 - A silently refused or uncommitted sync batch no longer wedges a folder's exchange: a guard refusal of the current epoch restarts the exchange so the sender re-syncs from the receiver's real progress, a guard failure or a failed index commit publishes a transient paused state until the guard recovers, and a sender that exits on its own announce check is replaced immediately while failed sends are retried on a backoff.
 - The `synche` binary compiles again for `x86_64-pc-windows-msvc`: the folder system layer split into a shared surface (`folder/sys/mod.rs`) with `unix.rs` and `windows.rs` halves; on Windows, symlinks become failed needs, the git transport stays off, the exec bit keeps the last synced value, and directory fsync is a no-op; CI now runs clippy, a build, and `synche --version` on `windows-latest`.
-- The `synche` binary compiles again on macOS; CI now runs clippy and the tests on `macos-latest`.
+- The `synche` binary compiles again on macOS; CI now runs clippy, the tests and the end-to-end journeys on `macos-latest`.
+- A device whose hostname is longer than 64 bytes can connect: its name is cut to what peers accept, where every session used to be refused.
+- Linked git worktrees sync when the sync folder is reached through a symlink.
+- On macOS, a displaced directory moves to `.synche/displaced` instead of staying in the staging area.
 - A paired device is dialed as soon as it is trusted, not only once a folder is shared with it, so pairing by device ID reaches the other side and raises its pairing request.
 - Tailscale discovery works on Windows through the `tailscaled` named pipe.
 - A request rejected for a missing sign-in now says to run `synche open`, in the GUI and in the startup log line.

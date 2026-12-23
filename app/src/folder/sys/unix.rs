@@ -192,6 +192,19 @@ pub fn rename_noreplace(staged: &Path, target: &Path) -> io::Result<()> {
             return Err(err);
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        let staged_c = cstr(staged)?;
+        let target_c = cstr(target)?;
+        if unsafe { libc::renamex_np(staged_c.as_ptr(), target_c.as_ptr(), libc::RENAME_EXCL) } == 0
+        {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOTSUP) {
+            return Err(err);
+        }
+    }
     std::fs::hard_link(staged, target)?;
     std::fs::remove_file(staged)
 }
