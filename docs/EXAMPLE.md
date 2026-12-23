@@ -17,22 +17,22 @@ Start Synche on the laptop and on the desktop — from a terminal, or as the per
 synche open
 ```
 
-`synche open` opens `http://127.0.0.1:42880` in your browser and signs you in. The **Devices** view shows this device's id at the top — that is the id the other device pairs with.
+`synche open` opens `http://127.0.0.1:42880` in your browser and signs you in. In the **Devices** view, select this device to see its id — that is the id the other device pairs with.
 
 ### Step 2: Pair the devices
 
-Devices do not trust each other until they pair. On the laptop's **Devices** view, the desktop appears under **Nearby, not paired** — click **Pair**. The desktop then lists the laptop under **Pairing requests** — click **Accept**. Either side can start the pairing; you can also pair by pasting the other device's id into **Pair by device id**.
+Devices do not trust each other until they pair. On the laptop's **Devices** view, the desktop appears under **Nearby, not paired** — click **Pair**. The desktop then lists the laptop under **Pairing requests** — click **Accept**. Either side can start the pairing; you can also click **+ Pair** at the top of the list and paste the other device's id.
 
 ### Step 3: Create and share the folder
 
-1.  On the **laptop**, open the **Folders** view and click **Add folder**. Name it `my-project`. Synche creates the directory under the home path (`~/Synche/my-project`) and starts watching it.
+1.  On the **laptop**, open the **Folders** view and click **Add**. Name it `my-project`. Synche creates the directory under the home path (`~/Synche/my-project`) and starts watching it.
 
     > **Note: Folders and `config.toml`**
     >
     > Folders are not declared in `config.toml`; create and share them in the GUI or through the API (`POST /api/folders` — see [API.md](API.md)). The name must not already exist under the home path: Synche refuses to add a folder over an existing directory. A leftover 0.0.x `[[directory]]` entry is dropped with a warning and the folder is not synced.
 
-2.  On the laptop, in the same **Folders** view, find `my-project`, expand its row, and share it with the desktop — pick the desktop's name in the **Share** control.
-3.  On the **desktop**, the folder arrives as an offer: the **Folders** view lists it under **Offers**. Click **Review offer**, keep the suggested name, and click **Accept offer**. If a directory named `my-project` already exists on the desktop, the dialog asks you to confirm merging into it.
+2.  On the laptop, in the same **Folders** view, select `my-project`, click **Share** next to **Shared with**, and pick the desktop.
+3.  On the **desktop**, the **Folders** view lists the folder under **Available from peers**. Click **Sync**, keep the suggested name, and click **Accept offer**. If a directory named `my-project` already exists on the desktop, the dialog asks you to confirm merging into it.
 
 ### Step 4: Test the synchronization
 
@@ -53,7 +53,7 @@ Devices that never share a network can sync through a [Tailscale](https://tailsc
 
 Pairing works differently here:
 
-- The **Nearby, not paired** list only shows LAN peers, so over Tailscale you pair by id: on one device, open the **Devices** view, click **Pair by device id**, and paste the other device's id. The other device accepts the pairing request as usual.
+- The **Nearby, not paired** list only shows LAN peers, so over Tailscale you pair by id: on one device, open the **Devices** view, click **+ Pair**, and paste the other device's id. The other device accepts the pairing request as usual.
 - **Auto-approve** removes that step for your own devices. Turn it on in **Settings** ("Auto-approve Tailscale devices of the same user") or add to `config.toml` (read again at the next start):
 
   ```toml

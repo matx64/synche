@@ -1,51 +1,159 @@
 import { clearInlineError, requestApi, showToast } from './api_feedback.js';
 import {
-  conflictRow,
-  deviceRow,
-  errorBlock,
+  activityView,
+  conflictView,
+  deviceDetail,
+  deviceList,
   escapeHtml,
-  folderCard,
-  nearbyRow,
-  offerRow,
-  pendingRow,
-  repoGroup,
+  folderDetail,
+  folderList,
+  folderStatus,
+  onlineSet,
+  plural,
+  selfDetail,
   settingsDeviceRows,
-  shortId,
+  warningRows,
 } from './views.js';
 
-const VIEWS = ['overview', 'devices', 'folders', 'repos', 'conflicts', 'settings'];
+const VIEWS = ['folders', 'devices', 'conflicts', 'activity', 'settings'];
 const THEME_KEY = 'synche-theme';
+const CLOCK_TICK_MS = 30_000;
 
 const cache = {
   info: null,
   devices: [],
   pending: [],
   nearby: [],
-  folders: [],
+  folders: null,
   offers: [],
   conflicts: [],
   settings: null,
+  errors: new Map(),
 };
 
-function currentView() {
-  const name = window.location.hash.replace(/^#/, '');
-  return VIEWS.includes(name) ? name : 'overview';
+const byId = (id) => document.getElementById(id);
+
+function route() {
+  const [name, item = ''] = window.location.hash.replace(/^#/, '').split('/');
+  return VIEWS.includes(name) ? { view: name, item } : { view: 'folders', item: '' };
 }
 
-function showView(name) {
-  for (const view of VIEWS) {
-    const section = document.getElementById(`view-${view}`);
-    if (section) section.hidden = view !== name;
-    const tab = document.querySelector(`.app-nav a[href="#${view}"]`);
-    if (tab) {
-      if (view === name) {
-        tab.setAttribute('aria-current', 'page');
-      } else {
-        tab.removeAttribute('aria-current');
-      }
+function showView() {
+  const { view } = route();
+  for (const name of VIEWS) {
+    byId(`view-${name}`).hidden = name !== view;
+    const link = document.querySelector(`.sidebar a[href="#${name}"]`);
+    if (name === view) {
+      link.setAttribute('aria-current', 'page');
+    } else {
+      link.removeAttribute('aria-current');
     }
   }
   window.scrollTo(0, 0);
+  document.querySelectorAll('.pane-detail').forEach((el) => el.scrollTo(0, 0));
+  render();
+  loadFolderErrors();
+}
+
+function selected(items, view) {
+  const current = route();
+  const item = current.view === view ? current.item : '';
+  const found = items.find((row) => row.id === item);
+  byId(`view-${view}`).dataset.open = String(found !== undefined);
+  return found ?? items[0] ?? null;
+}
+
+const rendered = new WeakMap();
+
+function setHtml(el, html) {
+  if (rendered.get(el) === html) return;
+  const active = el.contains(document.activeElement) ? document.activeElement : null;
+  const key = active && focusKey(active);
+  el.innerHTML = html;
+  rendered.set(el, html);
+  if (!key) return;
+  [...el.querySelectorAll('a, button')]
+    .find((candidate) => focusKey(candidate) === key)
+    ?.focus({ preventScroll: true });
+}
+
+function focusKey(el) {
+  return JSON.stringify([el.getAttribute('href'), { ...el.dataset }]);
+}
+
+function setCount(view, count, tone) {
+  const el = byId(`count-${view}`);
+  el.textContent = String(count);
+  el.dataset.tone = tone;
+  el.hidden = count === 0 && tone !== 'sync';
+}
+
+function render() {
+  if (!cache.info || !cache.folders) return;
+  renderSidebar();
+  renderFolders();
+  renderDevices();
+  setHtml(byId('conflict-list'), conflictView(cache.conflicts));
+  setHtml(byId('activity-list'), activityView(cache.folders));
+}
+
+function overallStatus(onlineIds) {
+  const folders = cache.folders;
+  const online = onlineIds.size;
+  const receiving = folders.reduce(
+    (sum, folder) => sum + (folderStatus(folder, cache.conflicts, onlineIds).receiving ?? 0),
+    0,
+  );
+  const stopped = folders.filter((folder) => /^(paused|error)/.test(folder.state)).length;
+  const failed = folders.reduce((sum, folder) => sum + folder.errors, 0);
+  if (stopped > 0) return ['danger', `${plural(stopped, 'folder')} stopped`];
+  if (receiving > 0) return ['sync', `Syncing ${plural(receiving, 'file')}`];
+  if (failed > 0) return ['danger', plural(failed, 'failed file')];
+  if (cache.devices.length === 0) return ['muted', 'No paired devices'];
+  if (online === 0) return ['muted', 'Offline'];
+  return ['sync', 'Up to date'];
+}
+
+function renderSidebar() {
+  const { info, settings } = cache;
+  const onlineIds = onlineSet(cache.devices);
+  const online = onlineIds.size;
+  const [tone, text] = overallStatus(onlineIds);
+  byId('sync-status').dataset.tone = tone;
+  byId('sync-status-text').textContent = text;
+  byId('sync-status-peers').textContent = cache.devices.length
+    ? `${plural(online, 'peer')} online`
+    : 'Pair one to start';
+  setCount('folders', cache.folders.length, 'plain');
+  setCount('devices', cache.devices.length, cache.pending.length ? 'sync' : 'plain');
+  setCount('conflicts', cache.conflicts.length, 'conflict');
+  byId('own-name').textContent = info.device_name;
+  byId('own-addr').textContent = info.addr ?? '';
+  byId('own-home').textContent = settings ? settings.home_text : '';
+  byId('own-version').textContent = `v${info.version}`;
+}
+
+function renderFolders() {
+  const folder = selected(cache.folders, 'folders');
+  setHtml(byId('folder-list'), folderList({ ...cache, selected: folder?.id }));
+  setHtml(
+    byId('folder-detail'),
+    folder
+      ? folderDetail({ ...cache, folder, errors: cache.errors.get(folder.id) })
+      : '<div class="detail-body"><p class="empty-state">Add a folder to see its devices and activity here.</p></div>',
+  );
+}
+
+function renderDevices() {
+  const self = { id: 'self' };
+  const device = selected([self, ...cache.devices], 'devices');
+  setHtml(byId('device-list'), deviceList({ ...cache, selected: device.id }));
+  setHtml(
+    byId('device-detail'),
+    device === self
+      ? selfDetail(cache.info, cache.settings)
+      : deviceDetail({ ...cache, device }),
+  );
 }
 
 function applyTheme(choice) {
@@ -61,6 +169,13 @@ function applyTheme(choice) {
     });
 }
 
+function saveTheme(choice) {
+  applyTheme(choice);
+  try {
+    localStorage.setItem(THEME_KEY, choice);
+  } catch (err) {}
+}
+
 function savedTheme() {
   try {
     const stored = localStorage.getItem(THEME_KEY);
@@ -71,24 +186,19 @@ function savedTheme() {
   return 'system';
 }
 
-async function copyOwnId() {
-  const id = cache.info ? cache.info.device : '';
-  if (!id) return;
+function shownTheme() {
+  const forced = document.documentElement.dataset.theme;
+  if (forced) return forced;
+  return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+async function copyId(id) {
   try {
     await navigator.clipboard.writeText(id);
     showToast('Device id copied.');
   } catch (err) {
     showToast('Copy failed. Select the id and copy it manually.');
   }
-}
-
-function renderList(containerId, items, buildRow) {
-  const container = document.getElementById(containerId);
-  if (!container) return;
-  const itemsEl = container.querySelector('.list-items');
-  const emptyEl = container.querySelector('.empty-state');
-  if (itemsEl) itemsEl.innerHTML = items.map(buildRow).join('');
-  if (emptyEl) emptyEl.hidden = items.length > 0;
 }
 
 async function jsonOf(result) {
@@ -101,107 +211,12 @@ async function jsonOf(result) {
   }
 }
 
-function renderOverview() {
-  const info = cache.info;
-  if (info) {
-    document.getElementById('overview-name').textContent =
-      info.device_name || 'This device';
-    document.getElementById('overview-id').textContent = info.device_short || '';
-    document.getElementById('own-id').textContent = info.device || '';
-    document.getElementById('overview-version').textContent =
-      `Version ${info.version}`;
-
-    const git = document.getElementById('overview-git');
-    git.classList.remove('git-missing');
-    if (info.git && info.git.supported) {
-      git.textContent = `git ${info.git.version || 'available'}. Repositories sync between devices.`;
-    } else {
-      git.textContent = 'git is not available. Folders sync files only.';
-      git.classList.add('git-missing');
-    }
-
-    const warnings = document.getElementById('overview-warnings');
-    const rows = info.warnings || [];
-    warnings.hidden = rows.length === 0;
-    warnings.innerHTML = rows
-      .map((row) => `<p class="notice">${escapeHtml(row)}</p>`)
-      .join('');
-  }
-
-  const online = cache.devices.filter((device) => device.connected).length;
-  document.getElementById('stat-devices').textContent = String(online);
-  document.getElementById('stat-folders').textContent = String(cache.folders.length);
-  document.getElementById('stat-conflicts').textContent = String(cache.conflicts.length);
-}
-
-function renderDevices() {
-  renderList('device-list', cache.devices, deviceRow);
-  renderList('pending-list', cache.pending, pendingRow);
-  renderList('nearby-list', cache.nearby, nearbyRow);
-}
-
-function renderOffers() {
-  renderList('offer-list', cache.offers, offerRow);
-}
-
-function renderFolders() {
-  const container = document.getElementById('folder-list');
-  if (!container) return;
-  const active = document.activeElement;
-  if (
-    active &&
-    container.contains(active) &&
-    (active.closest('form') || active.tagName === 'SELECT')
-  ) {
-    return;
-  }
-  const itemsEl = container.querySelector('.list-items');
-  const emptyEl = container.querySelector('.empty-state');
-  const open = new Set();
-  itemsEl
-    .querySelectorAll('details.folder-item[open]')
-    .forEach((el) => open.add(el.dataset.folderId));
-  itemsEl.innerHTML = cache.folders
-    .map((folder) => folderCard(folder, shareCandidates(folder), cache.devices.length > 0))
-    .join('');
-  for (const folder of cache.folders) {
-    if (!open.has(String(folder.id))) continue;
-    const el = itemsEl.querySelector(`details[data-folder-id="${folder.id}"]`);
-    if (el) el.open = true;
-  }
-  if (emptyEl) emptyEl.hidden = cache.folders.length > 0;
-}
-
-function shareCandidates(folder) {
-  const shared = new Set((folder.shares || []).map((share) => share.id));
-  return cache.devices.filter((device) => !shared.has(device.id));
-}
-
-function renderRepos() {
-  const groups = document.getElementById('repo-groups');
-  const empty = document.getElementById('repos-empty');
-  if (!groups || !empty) return;
-  groups.innerHTML = cache.folders.map(repoGroup).join('');
-  empty.hidden = cache.folders.some(
-    (folder) => (folder.repos || []).length > 0,
-  );
-}
-
-function renderConflicts() {
-  renderList('conflict-list', cache.conflicts, conflictRow);
-}
-
-function renderSettingsDevice() {
-  const dl = document.getElementById('settings-device');
-  if (dl) dl.innerHTML = settingsDeviceRows(cache.info);
-}
-
 function fillSettingsForm() {
   const settings = cache.settings;
   if (!settings) return;
-  const homeForm = document.getElementById('home-form');
+  const homeForm = byId('home-form');
   homeForm.elements['home-path'].value = settings.home_path;
-  const networkForm = document.getElementById('network-form');
+  const networkForm = byId('network-form');
   networkForm.elements['relays'].value = settings.relays;
   networkForm.elements['lan-discovery'].checked =
     settings.lan_discovery === true;
@@ -209,74 +224,75 @@ function fillSettingsForm() {
     settings.tailscale_auto_approve === true;
 }
 
-export async function refreshInfo() {
-  const result = await requestApi('/api/info', {}, {
-    statusMessages: { 500: 'Could not load device info.' },
-  });
-  if (!result.ok) return;
-  const info = await jsonOf(result);
-  if (!info) return;
-  cache.info = info;
-  renderOverview();
-  renderSettingsDevice();
+function coalesced(load) {
+  let running = null;
+  let again = false;
+  return () => {
+    if (running) {
+      again = true;
+      return running;
+    }
+    running = (async () => {
+      try {
+        do {
+          again = false;
+          await load();
+        } while (again);
+      } finally {
+        running = null;
+      }
+    })();
+    return running;
+  };
 }
 
-export async function refreshDevices() {
-  const result = await requestApi('/api/devices', {}, {
-    statusMessages: { 500: 'Could not load devices.' },
+function loader(url, failure, store) {
+  return coalesced(async () => {
+    const result = await requestApi(url, {}, { statusMessages: { 500: failure } });
+    if (!result.ok) return;
+    const data = await jsonOf(result);
+    if (!data) return;
+    store(data);
+    render();
   });
-  if (!result.ok) return;
-  const data = await jsonOf(result);
-  if (!data) return;
+}
+
+export const refreshInfo = loader('/api/info', 'Could not load device info.', (data) => {
+  cache.info = data;
+  byId('settings-device').innerHTML = settingsDeviceRows(data);
+  const warnings = byId('settings-warnings');
+  warnings.innerHTML = warningRows(data.warnings || []);
+  warnings.hidden = !warnings.innerHTML;
+});
+
+export const refreshDevices = loader('/api/devices', 'Could not load devices.', (data) => {
   cache.devices = data.devices || [];
   cache.pending = data.pending || [];
-  cache.nearby = data.nearby || [];
-  renderDevices();
-  renderFolders();
-  renderOverview();
-}
+  const waiting = new Set(cache.pending.map((row) => row.id));
+  cache.nearby = (data.nearby || []).filter((row) => !waiting.has(row.id));
+});
 
-export async function refreshFolders() {
-  const result = await requestApi('/api/folders', {}, {
-    statusMessages: { 500: 'Could not load folders.' },
-  });
-  if (!result.ok) return;
-  const data = await jsonOf(result);
-  if (!data) return;
-  cache.folders = data.folders || [];
+export const refreshFolders = loader('/api/folders', 'Could not load folders.', (data) => {
+  cache.folders = (data.folders || []).sort((a, b) => a.name.localeCompare(b.name));
   cache.offers = data.offers || [];
-  renderOffers();
-  renderFolders();
-  renderRepos();
-  renderOverview();
-}
+  loadFolderErrors();
+});
 
-export async function refreshConflicts() {
-  const result = await requestApi('/api/conflicts', {}, {
-    statusMessages: { 500: 'Could not load conflicts.' },
-  });
-  if (!result.ok) return;
-  const data = await jsonOf(result);
-  if (!data) return;
+export const refreshConflicts = loader('/api/conflicts', 'Could not load conflicts.', (data) => {
   cache.conflicts = data.conflicts || [];
-  renderConflicts();
-  renderOverview();
-}
+});
 
-export async function refreshSettings() {
-  const result = await requestApi('/api/settings', {}, {
-    statusMessages: { 500: 'Could not load settings.' },
-  });
-  if (!result.ok) return;
-  const settings = await jsonOf(result);
-  if (!settings) return;
-  cache.settings = settings;
+export const refreshSettings = loader('/api/settings', 'Could not load settings.', (data) => {
+  cache.settings = data;
   fillSettingsForm();
-}
+});
 
-async function loadFolderErrors(folderId) {
+const loadFolderErrors = coalesced(async () => {
+  if (!cache.folders || route().view !== 'folders') return;
+  const folder = selected(cache.folders, 'folders');
+  if (!folder || folder.errors === 0) return;
   const result = await requestApi(
-    `/api/folders/${encodeURIComponent(folderId)}/errors`,
+    `/api/folders/${encodeURIComponent(folder.id)}/errors`,
     {},
     {
       statusMessages: {
@@ -285,16 +301,53 @@ async function loadFolderErrors(folderId) {
       },
     },
   );
-  const block = document.querySelector(`[data-errors-for="${folderId}"]`);
-  if (!block) return;
-  if (!result.ok) {
-    block.innerHTML = '<p class="muted">Could not load errors.</p>';
-    return;
-  }
+  if (!result.ok) return;
   const data = await jsonOf(result);
   if (!data) return;
-  const current = document.querySelector(`[data-errors-for="${folderId}"]`);
-  if (current) current.innerHTML = errorBlock(data);
+  cache.errors.set(folder.id, data);
+  render();
+});
+
+function openDialog(id, prepare) {
+  const dialog = byId(id);
+  const form = dialog.querySelector('form');
+  form.reset();
+  clearInlineError(dialog.querySelector('.form-error'));
+  prepare?.(form);
+  showDialog(dialog);
+}
+
+function showDialog(dialog) {
+  const key = focusKey(document.activeElement);
+  dialog.addEventListener(
+    'close',
+    () => {
+      const current = document.activeElement;
+      if (current !== document.body && !dialog.contains(current)) return;
+      [...document.querySelectorAll('main a, main button')]
+        .find((el) => focusKey(el) === key)
+        ?.focus({ preventScroll: true });
+    },
+    { once: true },
+  );
+  dialog.showModal();
+}
+
+let shareFolderId = null;
+
+function openShareDialog(folderId) {
+  const folder = cache.folders.find((row) => row.id === folderId);
+  if (!folder) return;
+  shareFolderId = folderId;
+  byId('share-text').textContent =
+    `The device gets an offer for ${folder.name} and starts syncing once it accepts.`;
+  const shared = new Set(folder.shares.map((share) => share.id));
+  openDialog('share-dialog', (form) => {
+    form.elements['device'].innerHTML = cache.devices
+      .filter((device) => !shared.has(device.id))
+      .map((device) => `<option value="${escapeHtml(device.id)}">${escapeHtml(device.name)}</option>`)
+      .join('');
+  });
 }
 
 async function submitPair(form) {
@@ -311,7 +364,7 @@ async function submitPair(form) {
     },
     {
       expectedStatus: 200,
-      inlineError: document.getElementById('pair-error'),
+      inlineError: byId('pair-error'),
       statusMessages: {
         400: 'Enter a valid device id.',
         500: 'Could not pair the device.',
@@ -320,8 +373,8 @@ async function submitPair(form) {
   );
   submitBtn.disabled = false;
   if (result.ok) {
-    form.reset();
-    showToast('Device paired.');
+    form.closest('dialog').close();
+    showToast('Device paired. Accept the request on the other device.');
     await refreshDevices();
   }
 }
@@ -339,7 +392,7 @@ async function submitAddFolder(form) {
     },
     {
       expectedStatus: 201,
-      inlineError: document.getElementById('add-folder-error'),
+      inlineError: byId('add-folder-error'),
       statusMessages: {
         400: 'Choose a single folder name that does not start with a dot.',
         500: 'Could not create the folder.',
@@ -349,14 +402,15 @@ async function submitAddFolder(form) {
   submitBtn.disabled = false;
   if (result.ok) {
     form.closest('dialog').close();
-    form.reset();
     showToast('Folder added.');
+    const data = await jsonOf(result);
     await refreshFolders();
+    if (data) window.location.hash = `#folders/${data.id}`;
   }
 }
 
 async function submitShare(form) {
-  const folderId = form.dataset.folderId;
+  const folderId = shareFolderId;
   const device = form.elements['device'].value;
   if (!folderId || !device) return;
   const submitBtn = form.querySelector('button[type="submit"]');
@@ -370,6 +424,7 @@ async function submitShare(form) {
     },
     {
       expectedStatus: 204,
+      inlineError: byId('share-error'),
       statusMessages: {
         400: 'Pick a paired device to share with.',
         404: 'This folder is gone.',
@@ -379,6 +434,8 @@ async function submitShare(form) {
   );
   submitBtn.disabled = false;
   if (result.ok) {
+    form.closest('dialog').close();
+    showToast('Folder shared.');
     await refreshFolders();
   }
 }
@@ -396,7 +453,7 @@ async function submitHome(form) {
     },
     {
       expectedStatus: 200,
-      inlineError: document.getElementById('home-error'),
+      inlineError: byId('home-error'),
       statusMessages: {
         400: 'Choose an existing directory path.',
         500: 'Could not change the home path.',
@@ -435,7 +492,7 @@ async function submitNetwork(form) {
     },
     {
       expectedStatus: 200,
-      inlineError: document.getElementById('network-error'),
+      inlineError: byId('network-error'),
       statusMessages: {
         400: 'Enter off, n0, or a relay URL for relays.',
         500: 'Could not save the network settings.',
@@ -446,7 +503,7 @@ async function submitNetwork(form) {
   if (result.ok) {
     const data = await jsonOf(result);
     if (!data) return;
-    const note = document.getElementById('network-note');
+    const note = byId('network-note');
     note.hidden = !data.restart_required;
     note.textContent = data.restart_required
       ? 'Restart Synche to apply the network changes.'
@@ -463,16 +520,16 @@ function openOfferDialog(ds) {
     name: ds.offerName,
     merging: false,
   };
-  document.getElementById('offer-text').textContent =
-    `Accept folder "${ds.offerName}" offered by ${shortId(ds.offerFrom)}?`;
-  const form = document.getElementById('offer-form');
+  byId('offer-text').textContent =
+    `Accept folder "${ds.offerName}" offered by ${ds.offerFrom}?`;
+  const form = byId('offer-form');
   form.elements['name'].value = ds.offerName;
-  const note = document.getElementById('offer-note');
+  const note = byId('offer-note');
   note.hidden = true;
   note.textContent = '';
-  document.getElementById('offer-confirm').textContent = 'Accept offer';
-  clearInlineError(document.getElementById('offer-error'));
-  document.getElementById('offer-dialog').showModal();
+  byId('offer-confirm').textContent = 'Accept offer';
+  clearInlineError(byId('offer-error'));
+  showDialog(byId('offer-dialog'));
 }
 
 async function submitOffer(form) {
@@ -491,7 +548,7 @@ async function submitOffer(form) {
     },
     {
       expectedStatus: [204, 409],
-      inlineError: document.getElementById('offer-error'),
+      inlineError: byId('offer-error'),
       statusMessages: {
         400: 'Enter a folder name that does not start with a dot.',
         500: 'Could not accept the offer.',
@@ -502,11 +559,11 @@ async function submitOffer(form) {
   if (!result.ok) return;
   if (result.status === 409) {
     offerState.merging = true;
-    const note = document.getElementById('offer-note');
+    const note = byId('offer-note');
     note.hidden = false;
     note.textContent =
       'The target directory exists. Confirm to merge into it.';
-    document.getElementById('offer-confirm').textContent = 'Merge into it';
+    byId('offer-confirm').textContent = 'Merge into it';
     return;
   }
   form.closest('dialog').close();
@@ -518,12 +575,12 @@ async function submitOffer(form) {
 let confirmRun = null;
 
 function openConfirm({ title, text, label, run }) {
-  document.getElementById('confirm-title').textContent = title;
-  document.getElementById('confirm-text').textContent = text;
-  document.getElementById('confirm-accept').textContent = label;
-  clearInlineError(document.getElementById('confirm-error'));
+  byId('confirm-title').textContent = title;
+  byId('confirm-text').textContent = text;
+  byId('confirm-accept').textContent = label;
+  clearInlineError(byId('confirm-error'));
   confirmRun = run;
-  document.getElementById('confirm-dialog').showModal();
+  showDialog(byId('confirm-dialog'));
 }
 
 async function deleteDevice(id) {
@@ -532,7 +589,7 @@ async function deleteDevice(id) {
     { method: 'DELETE' },
     {
       expectedStatus: 200,
-      inlineError: document.getElementById('confirm-error'),
+      inlineError: byId('confirm-error'),
       statusMessages: {
         400: 'This device id is not valid.',
         404: 'This device is not paired.',
@@ -542,7 +599,7 @@ async function deleteDevice(id) {
   );
   if (!result.ok) return false;
   showToast('Device revoked.');
-  await refreshDevices();
+  await Promise.all([refreshDevices(), refreshFolders()]);
   return true;
 }
 
@@ -552,7 +609,7 @@ async function deleteFolder(id) {
     { method: 'DELETE' },
     {
       expectedStatus: 204,
-      inlineError: document.getElementById('confirm-error'),
+      inlineError: byId('confirm-error'),
       statusMessages: {
         400: 'This folder id is not valid.',
         404: 'This folder is already gone.',
@@ -572,7 +629,7 @@ async function clearVouches(id) {
     { method: 'POST' },
     {
       expectedStatus: 200,
-      inlineError: document.getElementById('confirm-error'),
+      inlineError: byId('confirm-error'),
       statusMessages: {
         400: 'This folder id is not valid.',
         404: 'This folder is already gone.',
@@ -591,15 +648,20 @@ async function clearVouches(id) {
 async function runAction(btn) {
   const ds = btn.dataset;
   switch (ds.action) {
-    case 'open-add-folder': {
-      const form = document.getElementById('add-folder-form');
-      form.reset();
-      clearInlineError(document.getElementById('add-folder-error'));
-      document.getElementById('add-folder-dialog').showModal();
+    case 'open-add-folder':
+      openDialog('add-folder-dialog');
       break;
-    }
-    case 'copy-own-id':
-      await copyOwnId();
+    case 'open-pair':
+      openDialog('pair-dialog');
+      break;
+    case 'open-share':
+      openShareDialog(ds.folderId);
+      break;
+    case 'copy-id':
+      await copyId(ds.copy);
+      break;
+    case 'switch-theme':
+      saveTheme(shownTheme() === 'dark' ? 'light' : 'dark');
       break;
     case 'revoke-device':
       openConfirm({
@@ -626,6 +688,7 @@ async function runAction(btn) {
       if (result.ok) {
         showToast('Device paired.');
       }
+      btn.disabled = false;
       await refreshDevices();
       break;
     }
@@ -643,6 +706,7 @@ async function runAction(btn) {
           },
         },
       );
+      btn.disabled = false;
       await refreshDevices();
       break;
     }
@@ -666,6 +730,7 @@ async function runAction(btn) {
       if (result.ok) {
         showToast('Device paired.');
       }
+      btn.disabled = false;
       await refreshDevices();
       break;
     }
@@ -832,7 +897,7 @@ document.addEventListener('submit', (event) => {
   } else if (form.id === 'add-folder-form') {
     event.preventDefault();
     submitAddFolder(form);
-  } else if (form.matches('[data-share-form]')) {
+  } else if (form.id === 'share-form') {
     event.preventDefault();
     submitShare(form);
   } else if (form.id === 'home-form') {
@@ -851,49 +916,35 @@ document
   .getElementById('confirm-accept')
   .addEventListener('click', async () => {
     if (!confirmRun) return;
-    const btn = document.getElementById('confirm-accept');
+    const btn = byId('confirm-accept');
     btn.disabled = true;
     const done = await confirmRun();
     btn.disabled = false;
     if (done) {
       confirmRun = null;
-      document.getElementById('confirm-dialog').close();
+      byId('confirm-dialog').close();
     }
   });
 
-document
-  .getElementById('folder-list')
-  .addEventListener(
-    'toggle',
-    (event) => {
-      if (event.target.open && event.target.dataset.folderId) {
-        loadFolderErrors(event.target.dataset.folderId);
-      }
-    },
-    true,
-  );
-
-document.getElementById('theme-toggle').addEventListener('click', (event) => {
+byId('theme-toggle').addEventListener('click', (event) => {
   const btn = event.target.closest('[data-theme-choice]');
-  if (!btn) return;
-  const choice = btn.dataset.themeChoice;
-  applyTheme(choice);
-  try {
-    localStorage.setItem(THEME_KEY, choice);
-  } catch (err) {}
+  if (btn) saveTheme(btn.dataset.themeChoice);
 });
 
-window.addEventListener('hashchange', () => showView(currentView()));
+window.addEventListener('hashchange', showView);
 
 applyTheme(savedTheme());
-showView(currentView());
+showView();
+window.setInterval(render, CLOCK_TICK_MS);
 
 async function init() {
-  await refreshInfo();
-  await refreshDevices();
-  await refreshFolders();
-  await refreshConflicts();
-  await refreshSettings();
+  await Promise.all([
+    refreshInfo(),
+    refreshSettings(),
+    refreshDevices(),
+    refreshFolders(),
+    refreshConflicts(),
+  ]);
 }
 
 init().catch((err) => console.error('Startup failed:', err));

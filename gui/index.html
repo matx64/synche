@@ -36,406 +36,336 @@
             role="status"
         ></div>
 
-        <header class="app-header">
-            <img
-                alt="Synche logo"
-                class="app-mark mark-light"
-                height="24"
-                src="/static/brand/synche-mark-small-jade.svg"
-                width="24"
-            />
-            <img
-                alt="Synche logo"
-                class="app-mark mark-dark"
-                height="24"
-                src="/static/brand/synche-mark-small-jade-bright.svg"
-                width="24"
-            />
-            <span class="app-wordmark">Synche</span>
-        </header>
+        <svg class="sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+            <symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" /></symbol>
+            <symbol id="i-laptop" viewBox="0 0 24 24"><rect height="12" rx="2" ry="2" width="18" x="3" y="4" /><line x1="2" x2="22" y1="20" y2="20" /></symbol>
+            <symbol id="i-alert" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" /><path d="M12 9v4" /><path d="M12 17h.01" /></symbol>
+            <symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2" /></symbol>
+            <symbol id="i-home" viewBox="0 0 24 24"><path d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" /></symbol>
+            <symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" /></symbol>
+            <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4" /><path d="M12 2v2" /><path d="M12 20v2" /><path d="m4.93 4.93 1.41 1.41" /><path d="m17.66 17.66 1.41 1.41" /><path d="M2 12h2" /><path d="M20 12h2" /><path d="m6.34 17.66-1.41 1.41" /><path d="m19.07 4.93-1.41 1.41" /></symbol>
+            <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M20 7h-9" /><path d="M14 17H5" /><circle cx="17" cy="17" r="3" /><circle cx="7" cy="7" r="3" /></symbol>
+            <symbol id="i-plus" viewBox="0 0 24 24"><path d="M5 12h14" /><path d="M12 5v14" /></symbol>
+            <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18" /><path d="m6 6 12 12" /></symbol>
+            <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5" /></symbol>
+            <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 17V3" /><path d="m6 11 6 6 6-6" /><path d="M19 21H5" /></symbol>
+            <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7" /><path d="M12 19V5" /></symbol>
+            <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 5v14" /><path d="m19 12-7 7-7-7" /></symbol>
+            <symbol id="i-arrow-left" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7" /><path d="M19 12H5" /></symbol>
+            <symbol id="i-branch" viewBox="0 0 24 24"><line x1="6" x2="6" y1="3" y2="15" /><circle cx="18" cy="6" r="3" /><circle cx="6" cy="18" r="3" /><path d="M18 9a9 9 0 0 1-9 9" /></symbol>
+            <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" /><path d="M21 3v5h-5" /><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" /><path d="M8 16H3v5" /></symbol>
+            <symbol id="i-copy" viewBox="0 0 24 24"><rect height="14" rx="2" ry="2" width="14" x="8" y="8" /><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /></symbol>
+        </svg>
 
-        <nav aria-label="Views" class="app-nav">
-            <a href="#overview">
-                <svg
-                    fill="none"
-                    height="18"
-                    stroke="currentColor"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    stroke-width="2"
-                    viewBox="0 0 24 24"
-                    width="18"
-                    xmlns="http://www.w3.org/2000/svg"
-                >
-                    <path
-                        d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"
+        <div class="app">
+            <aside class="sidebar">
+                <div class="brand">
+                    <img
+                        alt=""
+                        class="mark mark-light"
+                        height="24"
+                        src="/static/brand/synche-mark-small-jade.svg"
+                        width="24"
                     />
-                    <path
-                        d="M3 10a2 2 0 0 1 .709-1.528l7-5.999a2 2 0 0 1 2.582 0l7 5.999A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"
+                    <img
+                        alt=""
+                        class="mark mark-dark"
+                        height="24"
+                        src="/static/brand/synche-mark-small-jade-bright.svg"
+                        width="24"
                     />
-                </svg>
-                <span>Overview</span>
-            </a>
-            <a href="#devices">
-                <svg
-                    fill="none"
-                    height="18"
-                    stroke="currentColor"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    stroke-width="2"
-                    viewBox="0 0 24 24"
-                    width="18"
-                    xmlns="http://www.w3.org/2000/svg"
-                >
-                    <rect height="12" rx="2" ry="2" width="18" x="3" y="4" />
-                    <line x1="2" x2="22" y1="20" y2="20" />
-                </svg>
-                <span>Devices</span>
-            </a>
-            <a href="#folders">
-                <svg
-                    fill="none"
-                    height="18"
-                    stroke="currentColor"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    stroke-width="2"
-                    viewBox="0 0 24 24"
-                    width="18"
-                    xmlns="http://www.w3.org/2000/svg"
-                >
-                    <path
-                        d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"
-                    />
-                </svg>
-                <span>Folders</span>
-            </a>
-            <a href="#repos">
-                <svg
-                    fill="none"
-                    height="18"
-                    stroke="currentColor"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    stroke-width="2"
-                    viewBox="0 0 24 24"
-                    width="18"
-                    xmlns="http://www.w3.org/2000/svg"
-                >
-                    <line x1="6" x2="6" y1="3" y2="15" />
-                    <circle cx="18" cy="6" r="3" />
-                    <circle cx="6" cy="18" r="3" />
-                    <path d="M18 9a9 9 0 0 1-9 9" />
-                </svg>
-                <span>Repos</span>
-            </a>
-            <a href="#conflicts">
-                <svg
-                    fill="none"
-                    height="18"
-                    stroke="currentColor"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    stroke-width="2"
-                    viewBox="0 0 24 24"
-                    width="18"
-                    xmlns="http://www.w3.org/2000/svg"
-                >
-                    <path
-                        d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"
-                    />
-                    <path d="M12 9v4" />
-                    <path d="M12 17h.01" />
-                </svg>
-                <span>Conflicts</span>
-            </a>
-            <a href="#settings">
-                <svg
-                    fill="none"
-                    height="18"
-                    stroke="currentColor"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    stroke-width="2"
-                    viewBox="0 0 24 24"
-                    width="18"
-                    xmlns="http://www.w3.org/2000/svg"
-                >
-                    <path
-                        d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"
-                    />
-                    <circle cx="12" cy="12" r="3" />
-                </svg>
-                <span>Settings</span>
-            </a>
-        </nav>
-
-        <main class="app-main">
-            <section class="view" id="view-overview">
-                <section class="card">
-                    <h2>This device</h2>
-                    <div class="device-identity">
-                        <span class="device-name" id="overview-name"
-                            >Loading.</span
-                        >
-                        <span
-                            class="mono id-text"
-                            id="overview-id"
-                        ></span>
-                        <span class="muted" id="overview-version"></span>
-                    </div>
-                </section>
-
-                <div class="stat-row">
-                    <div class="stat">
-                        <strong id="stat-devices">0</strong>
-                        <span>Devices online</span>
-                    </div>
-                    <div class="stat">
-                        <strong id="stat-folders">0</strong>
-                        <span>Folders</span>
-                    </div>
-                    <div class="stat">
-                        <strong id="stat-conflicts">0</strong>
-                        <span>Conflicts</span>
-                    </div>
+                    <h1>Synche</h1>
                 </div>
 
-                <section class="card">
-                    <h3>Git</h3>
-                    <p class="muted" id="overview-git">Checking git.</p>
-                </section>
+                <div class="sync-status" data-tone="muted" id="sync-status">
+                    <span class="dot"></span>
+                    <strong id="sync-status-text">Loading</strong>
+                    <span id="sync-status-peers"></span>
+                </div>
 
-                <div class="notice-list" id="overview-warnings" hidden></div>
-            </section>
+                <nav aria-label="Views" class="app-nav">
+                <a href="#folders">
+                    <svg class="icon" aria-hidden="true"><use href="#i-folder" /></svg>
+                    <span>Folders</span>
+                    <span class="count" hidden id="count-folders"></span>
+                </a>
+                <a href="#devices">
+                    <svg class="icon" aria-hidden="true"><use href="#i-laptop" /></svg>
+                    <span>Devices</span>
+                    <span class="count" hidden id="count-devices"></span>
+                </a>
+                <a href="#conflicts">
+                    <svg class="icon" aria-hidden="true"><use href="#i-alert" /></svg>
+                    <span>Conflicts</span>
+                    <span class="count" hidden id="count-conflicts"></span>
+                </a>
+                <a href="#activity">
+                    <svg class="icon" aria-hidden="true"><use href="#i-activity" /></svg>
+                    <span>Activity</span>
+                    <span class="count" hidden id="count-activity"></span>
+                </a>
+                </nav>
 
-            <section class="view" hidden id="view-devices">
-                <section class="card">
-                    <h2>This device</h2>
-                    <p class="muted">
-                        Give this id to another device to pair with it.
-                    </p>
-                    <div class="own-id-row">
-                        <span class="mono id-text" id="own-id"></span>
-                        <button
-                            class="btn btn-ghost"
-                            data-action="copy-own-id"
-                            id="copy-own-id"
-                            type="button"
-                        >
-                            Copy
-                        </button>
-                    </div>
-                </section>
+                <a class="own-device" href="#devices/self">
+                    <span class="own-device-name">
+                        <svg class="icon" aria-hidden="true"><use href="#i-laptop" /></svg>
+                        <strong id="own-name"></strong>
+                        <span class="dot dot-sync"></span>
+                    </span>
+                    <span class="mono" id="own-addr"></span>
+                    <span class="mono own-home">
+                        <svg class="icon" aria-hidden="true"><use href="#i-home" /></svg>
+                        <span id="own-home"></span>
+                    </span>
+                </a>
 
-                <section class="card">
-                    <h2>Pair by device id</h2>
-                    <form id="pair-form">
-                        <input
-                            aria-label="Device id"
-                            autocomplete="off"
-                            name="device-id"
-                            placeholder="Device id"
-                            required
-                            spellcheck="false"
-                        />
-                        <input
-                            aria-label="Device name"
-                            autocomplete="off"
-                            name="device-name"
-                            placeholder="Name (optional)"
-                        />
-                        <p
-                            class="form-error"
-                            hidden
-                            id="pair-error"
-                            role="alert"
-                        ></p>
-                        <button class="btn btn-primary" type="submit">
-                            Pair device
-                        </button>
-                    </form>
-                </section>
-
-                <section class="card">
-                    <h3>Pairing requests</h3>
-                    <div class="list" id="pending-list">
-                        <div class="list-items"></div>
-                        <div class="empty-state">
-                            No devices are waiting to pair.
-                        </div>
-                    </div>
-                </section>
-
-                <section class="card">
-                    <h3>Nearby, not paired</h3>
-                    <div class="list" id="nearby-list">
-                        <div class="list-items"></div>
-                        <div class="empty-state">
-                            No unpaired devices on the local network.
-                        </div>
-                    </div>
-                </section>
-
-                <section class="card">
-                    <h3>Paired devices</h3>
-                    <div class="list" id="device-list">
-                        <div class="list-items"></div>
-                        <div class="empty-state">
-                            No paired devices. Add one by device id to start
-                            syncing.
-                        </div>
-                    </div>
-                </section>
-            </section>
-
-            <section class="view" hidden id="view-folders">
-                <header class="view-header">
-                    <h2>Folders</h2>
+                <div class="sidebar-foot">
+                    <span class="mono" id="own-version"></span>
                     <button
-                        class="btn btn-primary"
-                        data-action="open-add-folder"
+                        aria-label="Switch theme"
+                        class="icon-btn"
+                        data-action="switch-theme"
+                        title="Switch theme"
                         type="button"
                     >
-                        Add folder
+                        <svg class="icon theme-moon" aria-hidden="true"><use href="#i-moon" /></svg>
+                        <svg class="icon theme-sun" aria-hidden="true"><use href="#i-sun" /></svg>
                     </button>
-                </header>
-
-                <section class="card">
-                    <h3>Offers</h3>
-                    <div class="list" id="offer-list">
-                        <div class="list-items"></div>
-                        <div class="empty-state">
-                            No folders were offered by other devices.
-                        </div>
-                    </div>
-                </section>
-
-                <div class="list" id="folder-list">
-                    <div class="list-items"></div>
-                    <div class="empty-state">
-                        No folders. Add a folder under the home path to start
-                        syncing.
-                    </div>
-                </div>
-            </section>
-
-            <section class="view" hidden id="view-repos">
-                <div id="repo-groups"></div>
-                <div class="empty-state" hidden id="repos-empty">
-                    No git repositories in the synced folders.
-                </div>
-            </section>
-
-            <section class="view" hidden id="view-conflicts">
-                <div class="list" id="conflict-list">
-                    <div class="list-items"></div>
-                    <div class="empty-state">
-                        No conflicts. When two devices change the same file at
-                        the same time, both copies are kept here.
-                    </div>
-                </div>
-            </section>
-
-            <section class="view" hidden id="view-settings">
-                <section class="card">
-                    <h2>This device</h2>
-                    <dl class="settings-list" id="settings-device"></dl>
-                </section>
-
-                <section class="card">
-                    <h2>Home path</h2>
-                    <p class="muted">
-                        Folders are created under this path. Changing it
-                        restarts folder syncing; files are not moved.
-                    </p>
-                    <form id="home-form">
-                        <input
-                            aria-label="Home path"
-                            autocomplete="off"
-                            name="home-path"
-                            required
-                            spellcheck="false"
-                        />
-                        <p
-                            class="form-error"
-                            hidden
-                            id="home-error"
-                            role="alert"
-                        ></p>
-                        <button class="btn btn-primary" type="submit">
-                            Save home path
-                        </button>
-                    </form>
-                </section>
-
-                <section class="card">
-                    <h2>Network</h2>
-                    <form id="network-form">
-                        <label for="network-relays">Relays</label>
-                        <input
-                            aria-label="Relays"
-                            autocomplete="off"
-                            id="network-relays"
-                            name="relays"
-                            spellcheck="false"
-                        />
-                        <p class="muted">off, n0, or a relay URL</p>
-                        <label class="check-row">
-                            <input name="lan-discovery" type="checkbox" />
-                            <span>LAN discovery (mDNS)</span>
-                        </label>
-                        <label class="check-row">
-                            <input name="tailscale-approve" type="checkbox" />
-                            <span>
-                                Auto-approve Tailscale devices of the same
-                                user
-                            </span>
-                        </label>
-                        <p
-                            class="form-error"
-                            hidden
-                            id="network-error"
-                            role="alert"
-                        ></p>
-                        <p class="form-note" hidden id="network-note"></p>
-                        <button class="btn btn-primary" type="submit">
-                            Save network settings
-                        </button>
-                    </form>
-                </section>
-
-                <section class="card">
-                    <h2>Theme</h2>
-                    <div
-                        aria-label="Theme"
-                        class="segmented"
-                        id="theme-toggle"
-                        role="group"
+                    <a
+                        aria-label="Settings"
+                        class="icon-btn"
+                        href="#settings"
+                        title="Settings"
                     >
-                        <button
-                            data-theme-choice="system"
-                            type="button"
-                        >
-                            System
-                        </button>
-                        <button
-                            data-theme-choice="light"
-                            type="button"
-                        >
-                            Light
-                        </button>
-                        <button
-                            data-theme-choice="dark"
-                            type="button"
-                        >
-                            Dark
-                        </button>
+                        <svg class="icon" aria-hidden="true"><use href="#i-sliders" /></svg>
+                    </a>
+                </div>
+            </aside>
+
+            <main class="app-main">
+                <section class="view split" id="view-folders">
+                    <div class="pane-list">
+                        <header class="pane-head">
+                            <h2>Folders</h2>
+                            <button
+                                class="btn btn-ghost"
+                                data-action="open-add-folder"
+                                type="button"
+                            >
+                                <svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg>
+                                Add
+                            </button>
+                        </header>
+                        <div id="folder-list"></div>
+                    </div>
+                    <div class="pane-detail" id="folder-detail"></div>
+                </section>
+
+                <section class="view split" hidden id="view-devices">
+                    <div class="pane-list">
+                        <header class="pane-head">
+                            <h2>Devices</h2>
+                            <button
+                                class="btn btn-ghost"
+                                data-action="open-pair"
+                                type="button"
+                            >
+                                <svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg>
+                                Pair
+                            </button>
+                        </header>
+                        <div id="device-list"></div>
+                    </div>
+                    <div class="pane-detail" id="device-detail"></div>
+                </section>
+
+                <section class="view" hidden id="view-conflicts">
+                    <header class="detail-head">
+                        <span class="tile tile-conflict"><svg class="icon" aria-hidden="true"><use href="#i-alert" /></svg></span>
+                        <div class="detail-title">
+                            <h2>Conflicts</h2>
+                            <p>Files that two devices changed at the same time</p>
+                        </div>
+                    </header>
+                    <div class="detail-body" id="conflict-list"></div>
+                </section>
+
+                <section class="view" hidden id="view-activity">
+                    <header class="detail-head">
+                        <span class="tile"><svg class="icon" aria-hidden="true"><use href="#i-activity" /></svg></span>
+                        <div class="detail-title">
+                            <h2>Activity</h2>
+                            <p>Files received this session</p>
+                        </div>
+                    </header>
+                    <div class="detail-body" id="activity-list"></div>
+                </section>
+
+                <section class="view" hidden id="view-settings">
+                    <header class="detail-head">
+                        <span class="tile tile-muted"><svg class="icon" aria-hidden="true"><use href="#i-sliders" /></svg></span>
+                        <div class="detail-title">
+                            <h2>Settings</h2>
+                            <p>Home path, network and theme for this device</p>
+                        </div>
+                    </header>
+                    <div class="detail-body settings-body">
+                        <section class="card">
+                            <h3>This device</h3>
+                            <dl class="settings-list" id="settings-device"></dl>
+                        </section>
+
+                        <section class="card">
+                            <h3>Home path</h3>
+                            <p class="muted">
+                                Folders are created under this path. Changing it
+                                restarts folder syncing; files are not moved.
+                            </p>
+                            <form id="home-form">
+                                <input
+                                    aria-label="Home path"
+                                    autocomplete="off"
+                                    name="home-path"
+                                    required
+                                    spellcheck="false"
+                                />
+                                <p
+                                    class="form-error"
+                                    hidden
+                                    id="home-error"
+                                    role="alert"
+                                ></p>
+                                <button class="btn btn-primary" type="submit">
+                                    Save home path
+                                </button>
+                            </form>
+                        </section>
+
+                        <section class="card">
+                            <h3>Network</h3>
+                            <div class="notice-list" hidden id="settings-warnings"></div>
+                            <form id="network-form">
+                                <label for="network-relays">Relays</label>
+                                <input
+                                    aria-label="Relays"
+                                    autocomplete="off"
+                                    id="network-relays"
+                                    name="relays"
+                                    spellcheck="false"
+                                />
+                                <p class="muted">off, n0, or a relay URL</p>
+                                <label class="check-row">
+                                    <input name="lan-discovery" type="checkbox" />
+                                    <span>LAN discovery (mDNS)</span>
+                                </label>
+                                <label class="check-row">
+                                    <input name="tailscale-approve" type="checkbox" />
+                                    <span>
+                                        Auto-approve Tailscale devices of the same
+                                        user
+                                    </span>
+                                </label>
+                                <p
+                                    class="form-error"
+                                    hidden
+                                    id="network-error"
+                                    role="alert"
+                                ></p>
+                                <p class="form-note" hidden id="network-note"></p>
+                                <button class="btn btn-primary" type="submit">
+                                    Save network settings
+                                </button>
+                            </form>
+                        </section>
+
+                        <section class="card">
+                            <h3>Theme</h3>
+                            <div
+                                aria-label="Theme"
+                                class="segmented"
+                                id="theme-toggle"
+                                role="group"
+                            >
+                                <button
+                                    data-theme-choice="system"
+                                    type="button"
+                                >
+                                    System
+                                </button>
+                                <button
+                                    data-theme-choice="light"
+                                    type="button"
+                                >
+                                    Light
+                                </button>
+                                <button
+                                    data-theme-choice="dark"
+                                    type="button"
+                                >
+                                    Dark
+                                </button>
+                            </div>
+                        </section>
                     </div>
                 </section>
-            </section>
-        </main>
+            </main>
+        </div>
+
+        <dialog id="pair-dialog" aria-labelledby="pair-title">
+            <h2 id="pair-title">Pair a device</h2>
+            <p class="muted">
+                Paste the id shown on the other device, then accept the request
+                there.
+            </p>
+            <form id="pair-form">
+                <input
+                    aria-label="Device id"
+                    autocomplete="off"
+                    name="device-id"
+                    placeholder="Device id"
+                    required
+                    spellcheck="false"
+                />
+                <input
+                    aria-label="Device name"
+                    autocomplete="off"
+                    name="device-name"
+                    placeholder="Name (optional)"
+                />
+                <p class="form-error" hidden id="pair-error" role="alert"></p>
+                <div class="dialog-actions">
+                    <button class="btn btn-primary" type="submit">
+                        Pair device
+                    </button>
+                    <button
+                        class="btn btn-ghost"
+                        data-action="close-dialog"
+                        type="button"
+                    >
+                        Cancel
+                    </button>
+                </div>
+            </form>
+        </dialog>
+
+        <dialog id="share-dialog" aria-labelledby="share-title">
+            <h2 id="share-title">Share folder</h2>
+            <p class="muted" id="share-text"></p>
+            <form id="share-form">
+                <select aria-label="Device to share with" name="device"></select>
+                <p class="form-error" hidden id="share-error" role="alert"></p>
+                <div class="dialog-actions">
+                    <button class="btn btn-primary" type="submit">Share</button>
+                    <button
+                        class="btn btn-ghost"
+                        data-action="close-dialog"
+                        type="button"
+                    >
+                        Cancel
+                    </button>
+                </div>
+            </form>
+        </dialog>
 
         <dialog id="add-folder-dialog" aria-labelledby="add-folder-title">
             <h2 id="add-folder-title">Add folder</h2>

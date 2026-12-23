@@ -2,7 +2,8 @@
 
 Synche is peer-to-peer sync for your folders and git repos. The identity is a
 monochrome interface with one accent, jade, which carries a single meaning:
-in sync. Green never decorates buttons or links, so it stays unambiguous.
+in sync. Green marks synced or live state and the actions that start a sync
+(Sync, Accept, Pair); other buttons and links never use it.
 Violet is reserved for conflicts and crimson for errors.
 
 The full brand kit (all logo variants, palette exports, social sources) is
@@ -26,8 +27,8 @@ below are tracked here.
 | `synche-lockup-on-dark.svg` | Mark + wordmark for dark backgrounds |
 | `synche-mark-adaptive.svg` | Mark alone; switches color with the OS theme (docs) |
 | stacked / wordmark / one-color marks | Kept in the external kit only |
-| `gui/static/brand/synche-mark-small-jade.svg` | GUI header mark, light |
-| `gui/static/brand/synche-mark-small-jade-bright.svg` | GUI header mark, dark |
+| `gui/static/brand/synche-mark-small-jade.svg` | GUI sidebar mark, light |
+| `gui/static/brand/synche-mark-small-jade-bright.svg` | GUI sidebar mark, dark |
 
 Rules:
 
@@ -37,7 +38,7 @@ Rules:
 - Minimum sizes: mark 16 px (small variant), lockup 96 px wide, wordmark cap
   height 10 px.
 - Below 32 px use the `synche-mark-small-*` files from the kit: heavier
-  stroke so the thin arms do not break up. The GUI header (24 px) shows
+  stroke so the thin arms do not break up. The GUI sidebar (24 px) shows
   the small jade mark on light and the small bright-jade mark on dark,
   picked by CSS from both `prefers-color-scheme` and `data-theme`.
 - Jade mark with ink text on light; bright jade with paper text on dark.
@@ -121,6 +122,13 @@ controls, 600 headings and names, 700 only for display.
 
 Compact by default: 28 px controls, 4 px spacing grid, 5 px radius on
 controls, 8 px on panels, one primary action per view.
+
+## Layout
+
+A 216 px sidebar (sync status, navigation, this device), a 288 px list pane
+and a detail pane. Conflicts, Activity and Settings use the full width. Below
+860 px the sidebar becomes a top bar and the list and detail panes show one at
+a time.
 
 ## Theming
 

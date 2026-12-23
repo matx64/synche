@@ -38,7 +38,8 @@ just test        # cargo test -p synche --locked
 just test-budget # test-count budget (.config/test-budget)
 just deny        # cargo deny check (advisories, licenses, bans, sources)
 just e2e         # end-to-end journeys against two release binaries (scripts/e2e.sh)
-just ci          # fmt, lint, test budget, tests, deny — the same gate CI enforces
+just gui-check   # syntax check of the GUI scripts (needs Node.js)
+just ci          # fmt, lint, GUI check, test budget, tests, deny — the same gate CI enforces
 ```
 
 Running `cargo deny check` locally requires `cargo-deny` (`cargo binstall -y cargo-deny`, or `cargo install cargo-deny`).
