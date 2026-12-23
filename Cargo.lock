@@ -1702,26 +1702,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "iroh-mdns-address-lookup"
-version = "0.6.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c7e00b132891c9cfad726fb437b62315e722949d409717b6c7dcb535e9f24112"
-dependencies = [
- "data-encoding",
- "derive_more",
- "futures-util",
- "iroh",
- "iroh-base",
- "n0-error",
- "n0-future",
- "n0-watcher",
- "swarm-discovery",
- "tokio",
- "tokio-stream",
- "tracing",
-]
-
-[[package]]
 name = "iroh-metrics"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3628,6 +3608,7 @@ dependencies = [
  "axum",
  "blake3",
  "clap",
+ "data-encoding",
  "dirs",
  "ed25519-dalek",
  "futures",
@@ -3638,7 +3619,6 @@ dependencies = [
  "hyper-util",
  "ignore",
  "iroh",
- "iroh-mdns-address-lookup",
  "libc",
  "mime_guess",
  "notify",
@@ -3648,6 +3628,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "swarm-discovery",
  "tempfile",
  "thiserror 2.0.24",
  "tokio",
