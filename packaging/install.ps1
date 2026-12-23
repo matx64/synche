@@ -86,14 +86,14 @@ function Install-Synche($Binary) {
     Write-Host "If Windows Firewall asks, allow Synche on private networks."
 
     if (-not $updating -and [Environment]::UserInteractive -and -not $env:CI) {
-        Write-Host "Opening the web GUI, signed in."
+        Write-Host "Opening the web GUI."
         for ($try = 0; $try -lt 15; $try++) {
             & $binPath open
             if ($LASTEXITCODE -eq 0) { return }
             Start-Sleep -Seconds 1
         }
     }
-    Write-Host "Sign in to the web GUI:  synche open"
+    Write-Host "Open the web GUI:  synche open"
 }
 
 function Uninstall-Synche {

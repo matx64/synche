@@ -91,7 +91,7 @@ has_browser() {
 sign_in() {
     echo
     if [ "$service" -eq 1 ] && [ "$updating" -eq 0 ] && has_browser; then
-        echo "Opening the web GUI, signed in."
+        echo "Opening the web GUI."
         tries=0
         while [ "$tries" -lt 15 ]; do
             if "$bin_path" open 2>/dev/null; then
@@ -102,7 +102,7 @@ sign_in() {
         done
         echo "Synche did not answer yet."
     fi
-    echo "Sign in to the web GUI:  $command_name open"
+    echo "Open the web GUI:        $command_name open"
     echo "Without a browser here:  $command_name open --paste"
 }
 

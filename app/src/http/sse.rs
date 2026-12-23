@@ -40,6 +40,11 @@ pub enum SseEvent {
         device: String,
         error: String,
     },
+    DeviceDiscovered {
+        device: String,
+        name: Option<String>,
+    },
+    DevicesChanged {},
     PairingRequested {
         device: String,
         name: String,
@@ -103,6 +108,8 @@ impl SseEvent {
             SseEvent::DeviceConnected { .. } => "DeviceConnected",
             SseEvent::DeviceDisconnected { .. } => "DeviceDisconnected",
             SseEvent::DeviceError { .. } => "DeviceError",
+            SseEvent::DeviceDiscovered { .. } => "DeviceDiscovered",
+            SseEvent::DevicesChanged {} => "DevicesChanged",
             SseEvent::PairingRequested { .. } => "PairingRequested",
             SseEvent::PairingResolved { .. } => "PairingResolved",
             SseEvent::FolderOffered { .. } => "FolderOffered",

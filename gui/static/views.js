@@ -49,6 +49,7 @@ function age(ms) {
 
 function seenText(device) {
   if (device.connected) return "online";
+  if (device.awaiting_accept) return "not accepted yet";
   if (!device.last_seen) return "not seen yet";
   const seen = new Date(device.last_seen);
   const today = seen.toDateString() === new Date().toDateString();
@@ -58,7 +59,7 @@ function seenText(device) {
 }
 
 function status(tone, text) {
-  return `<span class="status" data-tone="${tone}">${tone === "plain" ? "" : '<span class="dot"></span>'}${e(text)}</span>`;
+  return `<span class="status" data-tone="${tone}">${tone === "plain" ? "" : '<span class="dot"></span>'}<span class="status-text" title="${e(text)}">${e(text)}</span></span>`;
 }
 
 function deviceStatus(device) {
@@ -135,6 +136,70 @@ function listGroup(title, rows) {
   return `<h3 class="list-group">${e(title)}</h3>${rows.join("")}`;
 }
 
+export function offerRow(offer, devices) {
+  const from = devices.find((device) => device.id === offer.from);
+  const fromName = from ? from.name : shortId(offer.from);
+  return listOffer({
+    iconName: "folder",
+    name: offer.name,
+    meta: `on ${e(fromName)}`,
+    actions: `<button class="btn btn-sync" data-action="accept-offer" data-folder-id="${e(offer.id)}" data-offer-name="${e(offer.name)}" data-offer-from="${e(fromName)}" type="button">${icon("plus")}Sync</button>`,
+  });
+}
+
+export function folderRow(folder, conflicts, devices) {
+  const { tone, text } = folderStatus(folder, conflicts, onlineSet(devices));
+  const names = folder.shares.map((share) => share.name || share.short);
+  return listOffer({
+    iconName: "folder",
+    name: folder.name,
+    meta: names.length ? `shared with ${e(names.join(", "))}` : "not shared yet",
+    actions: status(tone, text),
+  });
+}
+
+export function pendingRow(row) {
+  return listOffer({
+    iconName: "laptop",
+    name: row.name,
+    meta: `wants to pair · <span class="mono">${e(shortId(row.id))}</span>`,
+    actions: `<button class="btn btn-sync" data-action="accept-device" data-device-id="${e(row.id)}" type="button">${icon("check")}Accept</button><button class="icon-btn" data-action="reject-device" data-device-id="${e(row.id)}" aria-label="Reject ${e(row.name)}" title="Reject" type="button">${icon("x")}</button>`,
+  });
+}
+
+export function nearbyRow(row) {
+  const name = nameOrShort(row.name, row.id);
+  return listOffer({
+    iconName: "laptop",
+    name,
+    meta: `<span class="mono">${e(row.addr ?? shortId(row.id))}</span>`,
+    actions: `<button class="btn btn-sync" data-action="pair-nearby" data-device-id="${e(row.id)}" data-device-name="${e(name)}" type="button">${icon("plus")}Pair</button>`,
+  });
+}
+
+export function deviceRow(device) {
+  const waiting = !device.connected && !device.error;
+  return listOffer({
+    iconName: "laptop",
+    name: device.name,
+    meta: waiting ? "Accept the request on that device to connect" : e(device.addr ?? ""),
+    actions: waiting ? status("muted", "waiting") : deviceStatus(device),
+  });
+}
+
+export function hint(text, warnings) {
+  return `<p class="list-hint">${e(text)}</p>${warningRows(warnings)}`;
+}
+
+export function shareChoices(devices) {
+  return devices
+    .map(
+      (device) =>
+        `<label class="check-row"><input checked name="share" type="checkbox" value="${e(device.id)}" /><span>Share with ${e(device.name)}</span></label>`,
+    )
+    .join("");
+}
+
 export function folderList({ folders, offers, devices, conflicts, selected }) {
   const online = onlineSet(devices);
   const rows = folders.map((folder) => {
@@ -148,15 +213,7 @@ export function folderList({ folders, offers, devices, conflicts, selected }) {
       selected: folder.id === selected,
     });
   });
-  const offered = offers.map((offer) => {
-    const from = devices.find((device) => device.id === offer.from);
-    return listOffer({
-      iconName: "folder",
-      name: offer.name,
-      meta: `on ${e(from ? from.name : shortId(offer.from))}`,
-      actions: `<button class="btn btn-sync" data-action="accept-offer" data-folder-id="${e(offer.id)}" data-offer-name="${e(offer.name)}" data-offer-from="${e(from ? from.name : shortId(offer.from))}" type="button">${icon("plus")}Sync</button>`,
-    });
-  });
+  const offered = offers.map((offer) => offerRow(offer, devices));
   return [
     rows.length ? rows.join("") : emptyState("No folders yet. Add one to start syncing."),
     offered.length ? listGroup("Available from peers", offered) : "",
@@ -185,13 +242,17 @@ export function activityRows(folder) {
   ];
 }
 
+function addrCell(addr) {
+  return `<span class="mono cell-addr" title="${e(addr ?? "")}">${e(addr ?? "")}</span>`;
+}
+
 function shareRow(share, folder, devices) {
   const device = devices.find((row) => row.id === share.id);
   const name = share.name || share.short;
   return `<div class="table-row device-row">
     ${icon("laptop")}
     <strong class="grow">${e(name)}</strong>
-    <span class="mono cell-addr">${e(device?.addr ?? "")}</span>
+    ${addrCell(device?.addr)}
     <span class="mono cell-id" title="${e(share.id)}">${e(shortId(share.id))}</span>
     ${device ? deviceStatus(device) : status("muted", "not paired")}
     <button class="icon-btn" data-action="unshare-folder" data-folder-id="${e(folder.id)}" data-device-id="${e(share.id)}" aria-label="Stop sharing with ${e(name)}" title="Stop sharing" type="button">${icon("x")}</button>
@@ -244,7 +305,7 @@ export function folderDetail({ folder, devices, conflicts, info, settings, error
   const self = `<div class="table-row device-row">
     ${icon("laptop")}
     <strong class="grow">${e(info?.device_name)}</strong>
-    <span class="mono cell-addr">${e(info?.addr ?? "")}</span>
+    ${addrCell(info?.addr)}
     <span class="mono cell-id" title="${e(info?.device)}">${e(shortId(info?.device))}</span>
     ${status("sync", "this device")}
     <span class="icon-btn" aria-hidden="true"></span>
@@ -356,29 +417,14 @@ export function deviceList({ devices, pending, nearby, info, selected }) {
       selected: device.id === selected,
     }),
   );
-  const waiting = pending.map((row) =>
-    listOffer({
-      iconName: "laptop",
-      name: row.name,
-      meta: `<span class="mono">${e(shortId(row.id))}</span>`,
-      actions: `<button class="btn btn-sync" data-action="accept-device" data-device-id="${e(row.id)}" type="button">${icon("check")}Accept</button><button class="icon-btn" data-action="reject-device" data-device-id="${e(row.id)}" aria-label="Reject ${e(row.name)}" title="Reject" type="button">${icon("x")}</button>`,
-    }),
-  );
-  const near = nearby.map((row) => {
-    const name = nameOrShort(row.name, row.id);
-    return listOffer({
-      iconName: "laptop",
-      name,
-      meta: `<span class="mono">${e(row.addr ?? shortId(row.id))}</span>`,
-      actions: `<button class="btn btn-sync" data-action="pair-nearby" data-device-id="${e(row.id)}" data-device-name="${e(name)}" type="button">${icon("plus")}Pair</button>`,
-    });
-  });
+  const waiting = pending.map(pendingRow);
+  const near = nearby.map(nearbyRow);
   return [
     waiting.length ? listGroup("Pairing requests", waiting) : "",
     self,
     paired.join(""),
     listGroup("Nearby, not paired", near),
-    near.length ? "" : '<p class="list-hint">No unpaired devices found on the local network.</p>' + warningRows(info.warnings),
+    near.length ? "" : hint("No unpaired devices found on the local network.", info.warnings),
   ].join("");
 }
 
@@ -440,6 +486,7 @@ export function deviceDetail({ device, folders, conflicts, devices }) {
   })}
   <div class="detail-body">
     ${device.error ? notice("danger", "alert", e(device.error)) : ""}
+    ${device.awaiting_accept ? notice("muted", "laptop", `Open Synche on ${e(device.name)} and accept the pairing request there.`) : ""}
     ${section(
       "Connection",
       "",

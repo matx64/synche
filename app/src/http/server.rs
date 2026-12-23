@@ -1,10 +1,11 @@
+use crate::http::owner::Connection;
 use crate::http::{HttpState, api, auth, gui};
 use axum::{
     Router,
-    extract::Request,
+    extract::{ConnectInfo, Request},
     http::{HeaderName, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Redirect, Response},
     routing::get,
 };
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -50,7 +51,7 @@ pub async fn serve(listener: TcpListener, state: Arc<HttpState>) -> std::io::Res
     let app = served_router(state, bound.ip(), bound.port());
     axum::serve(
         listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        app.into_make_service_with_connect_info::<Connection>(),
     )
     .await
 }
@@ -85,7 +86,19 @@ async fn enforce_request_guard(guard: Arc<RequestGuard>, request: Request, next:
     if !origin_ok {
         return security_headers(StatusCode::FORBIDDEN.into_response());
     }
+    if let Some(address) = numeric_page(&request) {
+        return security_headers(Redirect::temporary(&address).into_response());
+    }
     security_headers(next.run(request).await)
+}
+
+fn numeric_page(request: &Request) -> Option<String> {
+    let ConnectInfo(connection) = request.extensions().get::<ConnectInfo<Connection>>()?;
+    let server = connection.server.filter(|addr| addr.ip().is_loopback())?;
+    let host = request.headers().get(header::HOST)?.to_str().ok()?;
+    let (name, _) = split_host_port(host)?;
+    (name == "localhost" && request.uri().path() == "/" && is_safe_method(request.method()))
+        .then(|| format!("http://{server}/"))
 }
 
 fn is_auth_redeem(request: &Request) -> bool {

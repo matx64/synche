@@ -1,20 +1,23 @@
 use std::collections::BTreeMap;
 
 use crate::config::RelayChoice;
+use crate::discovery::SharedBook;
 use crate::folder::activity::Transfer;
 use crate::folder::{ApiCommand, FolderMsg, ResolveAction};
 use crate::http::HttpState;
 use crate::http::auth;
+use crate::http::owner::{self, Connection};
 use crate::http::sign_in;
 use crate::http::sse::SseEvent;
-use crate::identity::TrustError;
+use crate::identity::{TrustError, TrustStore};
 use crate::model::DeviceId;
+use crate::net::registry::SessionSet;
 use crate::supervisor::{self, SupCommand};
 use crate::util::paths::{RelativePath, device_id_from_text, device_id_text};
 use crate::util::sync::MutexExt;
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{ConnectInfo, Path, State},
     http::{HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{
@@ -66,10 +69,18 @@ async fn token_gate(
     request: axum::extract::Request,
     next: Next,
 ) -> Response {
-    if token_allowed(&state, request.headers()) {
+    let connection = request
+        .extensions()
+        .get::<ConnectInfo<Connection>>()
+        .map(|info| info.0);
+    if signed_in(&state, request.headers(), connection).await {
         return next.run(request).await;
     }
     unauthorized()
+}
+
+async fn signed_in(state: &HttpState, headers: &HeaderMap, connection: Option<Connection>) -> bool {
+    token_allowed(state, headers) || owner::request_allowed(state.owner, connection, headers).await
 }
 
 fn token_allowed(state: &HttpState, headers: &HeaderMap) -> bool {
@@ -89,7 +100,6 @@ pub fn routes(state: Arc<HttpState>) -> Router {
     let ungated = Router::new()
         .route("/api/ticket", post(auth::issue_ticket))
         .route("/auth", get(auth::paste_form).post(auth::redeem))
-        .route("/api/sign-in", post(sign_in::request))
         .route("/api/info", get(info))
         .route("/api/events", get(events))
         .route("/api/devices", get(devices))
@@ -159,7 +169,12 @@ fn activity_rows(state: &HttpState, rows: &[Transfer]) -> Vec<serde_json::Value>
         .collect()
 }
 
-async fn info(State(state): State<Arc<HttpState>>, headers: HeaderMap) -> Response {
+async fn info(
+    State(state): State<Arc<HttpState>>,
+    connection: Option<axum::Extension<ConnectInfo<Connection>>>,
+    headers: HeaderMap,
+) -> Response {
+    let signed_in = signed_in(&state, &headers, connection.map(|info| info.0.0)).await;
     let settings = state.trust.settings().await;
     let mut warnings = Vec::new();
     let tailscale = state.tailscale.borrow().clone();
@@ -185,7 +200,8 @@ async fn info(State(state): State<Arc<HttpState>>, headers: HeaderMap) -> Respon
         "device_name": state.device_name,
         "addr": local_addr(),
         "http_port": state.http_port,
-        "signed_in": token_allowed(&state, &headers),
+        "signed_in": signed_in,
+        "sign_in_command": (!signed_in).then(|| sign_in::command_line("open --paste")),
         "sync_ports": state.sync_ports,
         "git": {
             "supported": state.git.supported(),
@@ -233,36 +249,43 @@ fn device_error(status: StatusCode, e: TrustError) -> Response {
 
 async fn devices(State(state): State<Arc<HttpState>>) -> Response {
     let now = state.clock.now_ms();
+    ok_json(devices_view(&state.trust, &state.sessions, &state.book, now).await)
+}
+
+pub async fn devices_view(
+    trust: &TrustStore,
+    sessions: &SessionSet,
+    book: &SharedBook,
+    now: i64,
+) -> serde_json::Value {
     let mut rows = Vec::new();
-    for (id, name) in state.trust.devices() {
-        let connected = state.sessions.is_live(&id);
-        let error = state.sessions.error(&id);
+    for (id, name) in trust.devices() {
+        let waiting = sessions.is_awaiting_accept(&id);
+        let connected = sessions.is_live(&id) && !waiting;
+        let error = sessions.error(&id);
         let (candidates, success) = {
-            let book = state.book.locked();
+            let book = book.locked();
             (book.candidates(&id, now), book.last_success(&id))
         };
         let addr = candidates
             .first()
             .map(|candidate| candidate.addr)
             .or(success.map(|(addr, _)| addr));
-        let last_seen = state
-            .sessions
-            .ended_at(&id)
-            .max(success.map(|(_, at_ms)| at_ms));
+        let last_seen = sessions.ended_at(&id).max(success.map(|(_, at_ms)| at_ms));
         let path = connected.then(|| path_kind(&candidates));
         rows.push(json!({
             "id": device_id_text(id),
             "short": crate::util::paths::short_id(id.as_bytes()),
             "name": name,
             "connected": connected,
+            "awaiting_accept": waiting,
             "path": path,
             "addr": addr.map(|addr| addr.ip().to_string()),
             "last_seen": last_seen,
             "error": error,
         }));
     }
-    let pending: Vec<serde_json::Value> = state
-        .trust
+    let pending: Vec<serde_json::Value> = trust
         .pending_requests()
         .await
         .into_iter()
@@ -275,12 +298,11 @@ async fn devices(State(state): State<Arc<HttpState>>) -> Response {
             })
         })
         .collect();
-    let nearby: Vec<serde_json::Value> = state
-        .book
+    let nearby: Vec<serde_json::Value> = book
         .locked()
         .lan_peers()
         .into_iter()
-        .filter(|peer| !state.trust.is_trusted(&peer.id))
+        .filter(|peer| !trust.is_trusted(&peer.id))
         .map(|peer| {
             json!({
                 "id": device_id_text(peer.id),
@@ -290,14 +312,14 @@ async fn devices(State(state): State<Arc<HttpState>>) -> Response {
             })
         })
         .collect();
-    ok_json(json!({
+    json!({
         "devices": rows,
         "pending": pending,
         "nearby": nearby,
-    }))
+    })
 }
 
-fn path_kind(candidates: &[crate::discovery::book::Candidate]) -> String {
+pub fn path_kind(candidates: &[crate::discovery::book::Candidate]) -> String {
     use crate::discovery::book::Source;
     for candidate in candidates {
         match candidate.source {

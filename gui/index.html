@@ -29,11 +29,9 @@
 
     <body>
         <div
-            aria-atomic="true"
-            aria-live="polite"
             class="toast-region"
+            aria-live="polite"
             id="toast-region"
-            role="status"
         ></div>
 
         <svg class="sprite" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
@@ -52,12 +50,13 @@
             <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="m5 12 7-7 7 7" /><path d="M12 19V5" /></symbol>
             <symbol id="i-arrow-down" viewBox="0 0 24 24"><path d="M12 5v14" /><path d="m19 12-7 7-7-7" /></symbol>
             <symbol id="i-arrow-left" viewBox="0 0 24 24"><path d="m12 19-7-7 7-7" /><path d="M19 12H5" /></symbol>
+            <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14" /><path d="m12 5 7 7-7 7" /></symbol>
             <symbol id="i-branch" viewBox="0 0 24 24"><line x1="6" x2="6" y1="3" y2="15" /><circle cx="18" cy="6" r="3" /><circle cx="6" cy="18" r="3" /><path d="M18 9a9 9 0 0 1-9 9" /></symbol>
             <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8" /><path d="M21 3v5h-5" /><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" /><path d="M8 16H3v5" /></symbol>
             <symbol id="i-copy" viewBox="0 0 24 24"><rect height="14" rx="2" ry="2" width="14" x="8" y="8" /><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" /></symbol>
         </svg>
 
-        <div class="app">
+        <div class="app" id="app">
             <aside class="sidebar">
                 <div class="brand">
                     <img
@@ -316,35 +315,166 @@
                                 </button>
                             </div>
                         </section>
+
+                        <section class="card">
+                            <h3>Setup</h3>
+                            <p class="muted">
+                                Go through the first steps again: home folder,
+                                devices and first folder.
+                            </p>
+                            <div>
+                                <a class="btn btn-ghost" href="#setup">Run setup again</a>
+                            </div>
+                        </section>
                     </div>
                 </section>
             </main>
         </div>
 
+        <main class="setup" hidden id="setup" aria-label="Set up Synche">
+            <header class="setup-head">
+                <div class="brand">
+                    <img alt="" class="mark mark-light" height="24" src="/static/brand/synche-mark-small-jade.svg" width="24" />
+                    <img alt="" class="mark mark-dark" height="24" src="/static/brand/synche-mark-small-jade-bright.svg" width="24" />
+                    <h1>Synche</h1>
+                </div>
+                <ol aria-label="Setup steps" class="setup-progress" id="setup-progress">
+                    <li><span>Welcome</span></li>
+                    <li><span>Home folder</span></li>
+                    <li><span>Devices</span></li>
+                    <li><span>First folder</span></li>
+                    <li><span>Done</span></li>
+                </ol>
+                <button class="btn btn-ghost" data-action="leave-setup" id="setup-skip" type="button">Skip setup</button>
+            </header>
+
+            <section class="setup-step" id="setup-welcome">
+                <h2 tabindex="-1">Keep your folders the same on every computer</h2>
+                <p class="setup-lead">
+                    Synche copies files and git repositories straight between
+                    your devices. No account and no cloud in the middle.
+                </p>
+                <ol class="setup-plan">
+                    <li><svg class="icon" aria-hidden="true"><use href="#i-home" /></svg><p><strong>Choose a home folder</strong> on this device</p></li>
+                    <li><svg class="icon" aria-hidden="true"><use href="#i-laptop" /></svg><p><strong>Pair another device</strong> that runs Synche</p></li>
+                    <li><svg class="icon" aria-hidden="true"><use href="#i-folder" /></svg><p><strong>Share a folder</strong> and it stays in sync</p></li>
+                </ol>
+                <div class="setup-actions" id="setup-start">
+                    <button class="btn btn-primary" data-action="setup-step" data-step="home" type="button">
+                        Set up <span id="setup-device-name"></span>
+                        <svg class="icon" aria-hidden="true"><use href="#i-arrow-right" /></svg>
+                    </button>
+                </div>
+                <div class="card" hidden id="setup-unlock">
+                    <h3>Prove this is your Synche</h3>
+                    <p class="muted">
+                        You are opening Synche from another device or another
+                        user account. Run this on the computer where Synche
+                        runs, then paste the ticket it prints:
+                    </p>
+                    <code class="command" id="setup-command"></code>
+                    <form id="setup-ticket-form">
+                        <input aria-label="Ticket" autocomplete="off" name="ticket" placeholder="Ticket" required spellcheck="false" />
+                        <p class="form-error" hidden role="alert"></p>
+                        <button class="btn btn-primary" type="submit">Sign in</button>
+                    </form>
+                </div>
+            </section>
+
+            <section class="setup-step" hidden id="setup-home">
+                <h2 tabindex="-1">Where should synced folders live?</h2>
+                <p class="setup-lead">
+                    Every folder you sync becomes a subfolder of this one. Each
+                    device can use a different place.
+                </p>
+                <form id="setup-home-form">
+                    <label for="setup-home-path">Home folder</label>
+                    <input autocomplete="off" class="mono" id="setup-home-path" name="home-path" required spellcheck="false" />
+                    <p class="form-error" hidden role="alert"></p>
+                    <p class="muted">The folder has to exist already. You can change it later in Settings.</p>
+                    <div class="setup-actions">
+                        <button class="btn btn-ghost" data-action="setup-step" data-step="welcome" type="button">Back</button>
+                        <button class="btn btn-primary" type="submit">Continue</button>
+                    </div>
+                </form>
+            </section>
+
+            <section class="setup-step" hidden id="setup-devices">
+                <h2 tabindex="-1">Pair your other device</h2>
+                <p class="setup-lead">
+                    Start Synche on the other computer. When it shows up here,
+                    pair it, then accept the request over there.
+                </p>
+                <div class="setup-list" id="setup-device-list"></div>
+                <details class="setup-more">
+                    <summary>Not listed? Pair with a device id</summary>
+                    <p class="muted">Paste this device's id on the other one:</p>
+                    <div class="setup-id">
+                        <span class="mono id-text" id="setup-id"></span>
+                        <button class="btn btn-ghost" data-action="copy-id" id="setup-copy-id" type="button">
+                            <svg class="icon" aria-hidden="true"><use href="#i-copy" /></svg>Copy
+                        </button>
+                    </div>
+                    <p class="muted">Or paste the other device's id here:</p>
+                    <form id="setup-pair-form">
+                        <input aria-label="Device id" autocomplete="off" name="device-id" placeholder="Device id" required spellcheck="false" />
+                        <p class="form-error" hidden role="alert"></p>
+                        <button class="btn btn-ghost" type="submit">Pair device</button>
+                    </form>
+                </details>
+                <div class="setup-actions">
+                    <button class="btn btn-ghost" data-action="setup-step" data-step="home" type="button">Back</button>
+                    <button class="btn btn-primary" data-action="setup-step" data-step="folder" id="setup-devices-next" type="button">Skip for now</button>
+                </div>
+            </section>
+
+            <section class="setup-step" hidden id="setup-folder">
+                <h2 tabindex="-1">Sync your first folder</h2>
+                <p class="setup-lead">
+                    Name a folder. Synche creates it in your home folder, or
+                    uses the one that is already there.
+                </p>
+                <div class="setup-list" hidden id="setup-folder-list"></div>
+                <form id="setup-folder-form">
+                    <label for="setup-folder-name">Folder name</label>
+                    <input autocomplete="off" id="setup-folder-name" name="name" placeholder="Documents" required />
+                    <div class="setup-share" id="setup-share"></div>
+                    <p class="form-error" hidden role="alert"></p>
+                    <button class="btn btn-ghost" type="submit">
+                        <svg class="icon" aria-hidden="true"><use href="#i-plus" /></svg>Add folder
+                    </button>
+                </form>
+                <div class="setup-actions">
+                    <button class="btn btn-ghost" data-action="setup-step" data-step="devices" type="button">Back</button>
+                    <button class="btn btn-primary" data-action="setup-step" data-step="done" id="setup-folder-next" type="button">Skip for now</button>
+                </div>
+            </section>
+
+            <section class="setup-step" hidden id="setup-done">
+                <h2 tabindex="-1">Synche is ready</h2>
+                <p class="setup-lead">
+                    It keeps working in the background while it runs. This page
+                    shows what is syncing.
+                </p>
+                <dl class="card settings-list">
+                    <div><dt>Home folder</dt><dd class="mono" id="setup-done-home"></dd></div>
+                    <div><dt>Devices</dt><dd id="setup-done-devices"></dd></div>
+                    <div><dt>Folders</dt><dd id="setup-done-folders"></dd></div>
+                </dl>
+                <div class="setup-actions">
+                    <button class="btn btn-ghost" data-action="setup-step" data-step="folder" type="button">Back</button>
+                    <button class="btn btn-primary" data-action="leave-setup" type="button">Open Synche</button>
+                </div>
+            </section>
+        </main>
+
         <dialog id="sign-in-dialog" aria-labelledby="sign-in-title">
             <h2 id="sign-in-title">Sign in to Synche</h2>
-            <p class="muted" id="sign-in-text" role="status"></p>
-            <div class="dialog-actions" id="sign-in-start">
-                <button
-                    class="btn btn-primary"
-                    data-action="sign-in"
-                    type="button"
-                >
-                    Sign in
-                </button>
-                <button
-                    class="btn btn-ghost"
-                    data-action="close-dialog"
-                    type="button"
-                >
-                    Cancel
-                </button>
-            </div>
+            <p class="muted">
+                You can look around. To make changes from here, run this on the
+                computer where Synche runs, then paste the ticket it prints:
+            </p>
             <form id="sign-in-form">
-                <p class="muted">
-                    No browser? Run this where you started Synche, then paste
-                    the ticket it prints:
-                </p>
                 <code class="command" id="sign-in-command"></code>
                 <input
                     aria-label="Ticket"
@@ -357,7 +487,7 @@
                 <p class="form-error" hidden id="sign-in-error" role="alert"></p>
                 <div class="dialog-actions">
                     <button class="btn btn-primary" type="submit">
-                        Use ticket
+                        Sign in
                     </button>
                     <button
                         class="btn btn-ghost"

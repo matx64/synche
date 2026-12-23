@@ -14,13 +14,15 @@ import {
   settingsDeviceRows,
   warningRows,
 } from './views.js';
+import { SETUP_STEPS, finishSetup, renderSetup, setupToOpen, showStep } from './setup.js';
+import { recordPresence } from './notify.js';
 
 const VIEWS = ['folders', 'devices', 'conflicts', 'activity', 'settings'];
+const SETUP = 'setup';
 const THEME_KEY = 'synche-theme';
 const CLOCK_TICK_MS = 30_000;
-const SIGN_IN_POLL_MS = 1000;
 
-const cache = {
+export const cache = {
   info: null,
   devices: [],
   pending: [],
@@ -30,17 +32,30 @@ const cache = {
   conflicts: [],
   settings: null,
   errors: new Map(),
+  reachable: true,
 };
 
 const byId = (id) => document.getElementById(id);
 
 function route() {
   const [name, item = ''] = window.location.hash.replace(/^#/, '').split('/');
+  if (name === SETUP) return { view: SETUP, item: SETUP_STEPS.includes(item) ? item : SETUP_STEPS[0] };
   return VIEWS.includes(name) ? { view: name, item } : { view: 'folders', item: '' };
 }
 
+export function inSetup() {
+  return route().view === SETUP;
+}
+
 function showView() {
-  const { view } = route();
+  const { view, item } = route();
+  byId('setup').hidden = view !== SETUP;
+  byId('app').hidden = view === SETUP;
+  if (view === SETUP) {
+    render();
+    showStep(item);
+    return;
+  }
   for (const name of VIEWS) {
     byId(`view-${name}`).hidden = name !== view;
     const link = document.querySelector(`.sidebar a[href="#${name}"]`);
@@ -91,6 +106,10 @@ function setCount(view, count, tone) {
 
 function render() {
   if (!cache.info || !cache.folders) return;
+  if (inSetup()) {
+    renderSetup(cache, setHtml);
+    return;
+  }
   renderSidebar();
   renderFolders();
   renderDevices();
@@ -99,6 +118,7 @@ function render() {
 }
 
 function overallStatus(onlineIds) {
+  if (!cache.reachable) return ['danger', 'Synche is not running'];
   const folders = cache.folders;
   const online = onlineIds.size;
   const receiving = folders.reduce(
@@ -124,11 +144,13 @@ function renderSidebar() {
   const [tone, text] = overallStatus(onlineIds);
   byId('sync-status').dataset.tone = tone;
   byId('sync-status-text').textContent = text;
-  byId('sync-status-peers').textContent = cache.devices.length
-    ? `${plural(online, 'peer')} online`
-    : 'Pair one to start';
+  byId('sync-status-peers').textContent = !cache.reachable
+    ? 'Trying to reach it again'
+    : cache.devices.length
+      ? `${plural(online, 'peer')} online`
+      : 'Pair one to start';
   setCount('folders', cache.folders.length, 'plain');
-  setCount('devices', cache.devices.length, cache.pending.length ? 'sync' : 'plain');
+  setCount('devices', cache.pending.length || cache.devices.length, cache.pending.length ? 'sync' : 'plain');
   setCount('conflicts', cache.conflicts.length, 'conflict');
   byId('own-name').textContent = info.device_name;
   byId('own-addr').textContent = info.addr ?? '';
@@ -195,12 +217,16 @@ function shownTheme() {
   return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
 
+function succeeded(message) {
+  showToast(message, { tone: 'success' });
+}
+
 async function copyId(id) {
   try {
     await navigator.clipboard.writeText(id);
-    showToast('Device id copied.');
+    succeeded('Device id copied.');
   } catch (err) {
-    showToast('Copy failed. Select the id and copy it manually.');
+    showToast('Copy failed. Select the id and copy it manually.', { tone: 'error' });
   }
 }
 
@@ -209,7 +235,7 @@ async function jsonOf(result) {
     return await result.response.json();
   } catch (err) {
     console.error('Could not read the Synche response:', err);
-    showToast('Could not read Synche response.');
+    showToast('Could not read the Synche response.', { tone: 'error' });
     return null;
   }
 }
@@ -217,8 +243,9 @@ async function jsonOf(result) {
 function fillSettingsForm() {
   const settings = cache.settings;
   if (!settings) return;
-  const homeForm = byId('home-form');
-  homeForm.elements['home-path'].value = settings.home_path;
+  for (const id of ['home-form', 'setup-home-form']) {
+    byId(id).elements['home-path'].value = settings.home_path;
+  }
   const networkForm = byId('network-form');
   networkForm.elements['relays'].value = settings.relays;
   networkForm.elements['lan-discovery'].checked =
@@ -338,37 +365,14 @@ function showDialog(dialog) {
 }
 
 function openSignIn() {
-  const dialog = byId('sign-in-dialog');
-  if (dialog.open) return;
-  openDialog('sign-in-dialog', (form) => {
-    form.hidden = true;
-    byId('sign-in-start').hidden = false;
-    byId('sign-in-text').textContent =
-      'You can look around without signing in. To make changes, sign in: Synche opens your browser signed in.';
+  if (inSetup()) {
+    window.location.hash = `#${SETUP}`;
+    return;
+  }
+  if (byId('sign-in-dialog').open) return;
+  openDialog('sign-in-dialog', () => {
+    byId('sign-in-command').textContent = cache.info?.sign_in_command ?? 'synche open --paste';
   });
-  const poll = window.setInterval(checkSignedIn, SIGN_IN_POLL_MS);
-  dialog.addEventListener('close', () => window.clearInterval(poll), { once: true });
-}
-
-async function checkSignedIn() {
-  const info = await fetch('/api/info')
-    .then((response) => response.json())
-    .catch(() => null);
-  if (info?.signed_in) await refreshInfo();
-}
-
-async function startSignIn(btn) {
-  btn.disabled = true;
-  const result = await requestApi('/api/sign-in', { method: 'POST' });
-  btn.disabled = false;
-  const data = result.ok && (await jsonOf(result));
-  if (!data) return;
-  byId('sign-in-text').textContent = data.opened
-    ? 'Synche is opening in your browser, signed in. Continue there.'
-    : 'Synche could not open a browser for you.';
-  byId('sign-in-command').textContent = data.command;
-  byId('sign-in-start').hidden = true;
-  byId('sign-in-form').hidden = false;
 }
 
 async function submitTicket(form) {
@@ -381,7 +385,7 @@ async function submitTicket(form) {
       body: new URLSearchParams({ ticket: form.elements['ticket'].value.trim() }),
     },
     {
-      inlineError: byId('sign-in-error'),
+      inlineError: form.querySelector('.form-error'),
       statusMessages: { 401: 'This ticket is wrong, expired or already used.' },
     },
   );
@@ -395,8 +399,12 @@ function showSignedIn(signedIn) {
   if (signedIn && dialog.open) {
     dialog.close();
     document.querySelectorAll('.form-error').forEach(clearInlineError);
-    showToast('Signed in.');
+    succeeded('Signed in.');
   }
+}
+
+function goToStep(step) {
+  window.location.hash = `#${SETUP}/${step}`;
 }
 
 let shareFolderId = null;
@@ -418,7 +426,7 @@ function openShareDialog(folderId) {
 
 async function submitPair(form) {
   const id = form.elements['device-id'].value.trim();
-  const name = form.elements['device-name'].value.trim();
+  const name = form.elements['device-name']?.value.trim();
   const submitBtn = form.querySelector('button[type="submit"]');
   submitBtn.disabled = true;
   const result = await requestApi(
@@ -430,7 +438,7 @@ async function submitPair(form) {
     },
     {
       expectedStatus: 200,
-      inlineError: byId('pair-error'),
+      inlineError: form.querySelector('.form-error'),
       statusMessages: {
         400: 'Enter a valid device id.',
         500: 'Could not pair the device.',
@@ -439,8 +447,9 @@ async function submitPair(form) {
   );
   submitBtn.disabled = false;
   if (result.ok) {
-    form.closest('dialog').close();
-    showToast('Device paired. Accept the request on the other device.');
+    form.closest('dialog')?.close();
+    form.reset();
+    succeeded('Now accept the request on the other device.');
     await refreshDevices();
   }
 }
@@ -458,30 +467,28 @@ async function submitAddFolder(form) {
     },
     {
       expectedStatus: 201,
-      inlineError: byId('add-folder-error'),
+      inlineError: form.querySelector('.form-error'),
       statusMessages: {
         400: 'Choose a single folder name that does not start with a dot.',
         500: 'Could not create the folder.',
       },
     },
   );
-  submitBtn.disabled = false;
-  if (result.ok) {
-    form.closest('dialog').close();
-    showToast('Folder added.');
-    const data = await jsonOf(result);
+  const data = result.ok && (await jsonOf(result));
+  if (data) {
+    form.closest('dialog')?.close();
+    const picked = [...form.querySelectorAll('[name="share"]:checked')].map((el) => el.value);
+    for (const device of picked) await shareFolder(data.id, device, null);
+    form.reset();
+    succeeded(picked.length ? 'Folder added and shared.' : 'Folder added.');
     await refreshFolders();
-    if (data) window.location.hash = `#folders/${data.id}`;
+    if (!inSetup()) window.location.hash = `#folders/${data.id}`;
   }
+  submitBtn.disabled = false;
 }
 
-async function submitShare(form) {
-  const folderId = shareFolderId;
-  const device = form.elements['device'].value;
-  if (!folderId || !device) return;
-  const submitBtn = form.querySelector('button[type="submit"]');
-  submitBtn.disabled = true;
-  const result = await requestApi(
+function shareFolder(folderId, device, inlineError) {
+  return requestApi(
     `/api/folders/${encodeURIComponent(folderId)}/share`,
     {
       method: 'POST',
@@ -490,7 +497,7 @@ async function submitShare(form) {
     },
     {
       expectedStatus: 204,
-      inlineError: byId('share-error'),
+      inlineError,
       statusMessages: {
         400: 'Pick a paired device to share with.',
         404: 'This folder is gone.',
@@ -498,16 +505,28 @@ async function submitShare(form) {
       },
     },
   );
+}
+
+async function submitShare(form) {
+  const device = form.elements['device'].value;
+  if (!shareFolderId || !device) return;
+  const submitBtn = form.querySelector('button[type="submit"]');
+  submitBtn.disabled = true;
+  const result = await shareFolder(shareFolderId, device, byId('share-error'));
   submitBtn.disabled = false;
   if (result.ok) {
     form.closest('dialog').close();
-    showToast('Folder shared.');
+    succeeded('Folder shared. The other device can accept it now.');
     await refreshFolders();
   }
 }
 
 async function submitHome(form) {
   const homePath = String(form.elements['home-path'].value ?? '').trim();
+  if (inSetup() && homePath === cache.settings?.home_path) {
+    goToStep('devices');
+    return;
+  }
   const submitBtn = form.querySelector('button[type="submit"]');
   submitBtn.disabled = true;
   const result = await requestApi(
@@ -519,7 +538,7 @@ async function submitHome(form) {
     },
     {
       expectedStatus: 200,
-      inlineError: byId('home-error'),
+      inlineError: form.querySelector('.form-error'),
       statusMessages: {
         400: 'Choose an existing directory path.',
         500: 'Could not change the home path.',
@@ -528,8 +547,12 @@ async function submitHome(form) {
   );
   submitBtn.disabled = false;
   if (result.ok) {
-    showToast('Home path saved. Folder syncing restarts under it.');
-    await refreshFolders();
+    if (inSetup()) {
+      goToStep('devices');
+    } else {
+      succeeded('Home path saved. Folder syncing restarts under it.');
+    }
+    await Promise.all([refreshSettings(), refreshFolders()]);
   }
 }
 
@@ -574,7 +597,7 @@ async function submitNetwork(form) {
     note.textContent = data.restart_required
       ? 'Restart Synche to apply the network changes.'
       : '';
-    showToast('Network settings saved.');
+    succeeded('Network settings saved.');
   }
 }
 
@@ -634,7 +657,7 @@ async function submitOffer(form) {
   }
   form.closest('dialog').close();
   offerState = null;
-  showToast('Folder accepted.');
+  succeeded('Folder accepted.');
   await refreshFolders();
 }
 
@@ -664,7 +687,7 @@ async function deleteDevice(id) {
     },
   );
   if (!result.ok) return false;
-  showToast('Device revoked.');
+  succeeded('Device revoked.');
   await Promise.all([refreshDevices(), refreshFolders()]);
   return true;
 }
@@ -684,7 +707,7 @@ async function deleteFolder(id) {
     },
   );
   if (!result.ok) return false;
-  showToast('Folder removed from syncing.');
+  succeeded('Folder removed from syncing.');
   await refreshFolders();
   return true;
 }
@@ -706,7 +729,7 @@ async function clearVouches(id) {
   if (!result.ok) return false;
   const data = await jsonOf(result);
   if (data) {
-    showToast(data.removed === 1 ? 'Cleared 1 vouch.' : `Cleared ${data.removed} vouches.`);
+    succeeded(data.removed === 1 ? 'Cleared 1 vouch.' : `Cleared ${data.removed} vouches.`);
   }
   return true;
 }
@@ -720,8 +743,12 @@ async function runAction(btn) {
     case 'open-sign-in':
       openSignIn();
       break;
-    case 'sign-in':
-      await startSignIn(btn);
+    case 'setup-step':
+      goToStep(ds.step);
+      break;
+    case 'leave-setup':
+      finishSetup();
+      window.location.hash = '#folders';
       break;
     case 'open-pair':
       openDialog('pair-dialog');
@@ -758,7 +785,7 @@ async function runAction(btn) {
         },
       );
       if (result.ok) {
-        showToast('Device paired.');
+        succeeded('Device paired.');
       }
       btn.disabled = false;
       await refreshDevices();
@@ -800,7 +827,7 @@ async function runAction(btn) {
         },
       );
       if (result.ok) {
-        showToast('Device paired.');
+        succeeded(`Now accept the request on ${ds.deviceName}.`);
       }
       btn.disabled = false;
       await refreshDevices();
@@ -822,7 +849,7 @@ async function runAction(btn) {
       );
       btn.disabled = false;
       if (result.ok) {
-        showToast('Rescan started.');
+        succeeded('Rescan started.');
       }
       break;
     }
@@ -842,7 +869,7 @@ async function runAction(btn) {
       );
       btn.disabled = false;
       if (result.ok) {
-        showToast('Folder re-adopted. A scan runs now.');
+        succeeded('Folder re-adopted. A scan runs now.');
         await refreshFolders();
       }
       break;
@@ -883,6 +910,7 @@ async function runAction(btn) {
       );
       btn.disabled = false;
       if (result.ok) {
+        succeeded('Stopped sharing with that device.');
         await refreshFolders();
       }
       break;
@@ -911,7 +939,7 @@ async function runAction(btn) {
       );
       btn.disabled = false;
       if (result.ok) {
-        showToast('Conflict resolved.');
+        succeeded('Conflict resolved.');
         await refreshConflicts();
       }
       break;
@@ -963,19 +991,19 @@ document.addEventListener('click', (event) => {
 
 document.addEventListener('submit', (event) => {
   const form = event.target;
-  if (form.id === 'sign-in-form') {
+  if (form.id === 'sign-in-form' || form.id === 'setup-ticket-form') {
     event.preventDefault();
     submitTicket(form);
-  } else if (form.id === 'pair-form') {
+  } else if (form.id === 'pair-form' || form.id === 'setup-pair-form') {
     event.preventDefault();
     submitPair(form);
-  } else if (form.id === 'add-folder-form') {
+  } else if (form.id === 'add-folder-form' || form.id === 'setup-folder-form') {
     event.preventDefault();
     submitAddFolder(form);
   } else if (form.id === 'share-form') {
     event.preventDefault();
     submitShare(form);
-  } else if (form.id === 'home-form') {
+  } else if (form.id === 'home-form' || form.id === 'setup-home-form') {
     event.preventDefault();
     submitHome(form);
   } else if (form.id === 'network-form') {
@@ -1008,22 +1036,38 @@ byId('theme-toggle').addEventListener('click', (event) => {
 
 window.addEventListener('hashchange', showView);
 window.addEventListener('focus', () => {
-  if (cache.info?.signed_in === false) refreshInfo();
+  if (cache.reachable) refreshAll();
 });
 document.addEventListener(SIGN_IN_NEEDED, openSignIn);
 
 applyTheme(savedTheme());
 showView();
-window.setInterval(render, CLOCK_TICK_MS);
+window.setInterval(() => {
+  render();
+  if (cache.reachable && !document.hidden) refreshDevices();
+}, CLOCK_TICK_MS);
 
-async function init() {
-  await Promise.all([
+export function setReachable(reachable) {
+  cache.reachable = reachable;
+  render();
+}
+
+export function refreshAll() {
+  return Promise.all([
     refreshInfo(),
     refreshSettings(),
     refreshDevices(),
     refreshFolders(),
     refreshConflicts(),
   ]);
+}
+
+async function init() {
+  await refreshAll();
+  recordPresence();
+  if (!cache.info || !cache.folders || inSetup()) return;
+  const step = setupToOpen(cache);
+  if (step) window.location.replace(`#${SETUP}/${step}`);
 }
 
 init().catch((err) => console.error('Startup failed:', err));
