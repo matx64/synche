@@ -14,9 +14,9 @@ pub struct LogGuards {
 
 fn default_directive() -> &'static str {
     if cfg!(debug_assertions) {
-        "synche=debug,warn"
+        "synche=debug,swarm_discovery=error,warn"
     } else {
-        "synche=info,warn"
+        "synche=info,swarm_discovery=error,warn"
     }
 }
 

@@ -1,3 +1,4 @@
+use super::lan::{LanDiscovery, LanEvents};
 use super::link::IrohLink;
 use crate::config::RelayChoice;
 use crate::identity::DeviceKey;
@@ -5,10 +6,8 @@ use crate::model::DeviceId;
 use iroh::endpoint::presets;
 use iroh::endpoint::{BindOpts, IdleTimeout, QuicTransportConfig};
 use iroh::endpoint_info::UserData;
-use iroh_mdns_address_lookup::{DiscoveryEvent, MdnsAddressLookup};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -16,8 +15,6 @@ use tokio::sync::Mutex as TokioMutex;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
-
-pub type LanEvents = Pin<Box<dyn futures::Stream<Item = DiscoveryEvent> + Send>>;
 
 pub const ALPN: &[u8] = b"synche/1";
 const MAX_PENDING_HANDSHAKES: usize = 64;
@@ -55,12 +52,12 @@ impl EndpointOptions {
     }
 }
 
-fn user_data(name: &str) -> Option<UserData> {
+fn lan_name(name: &str) -> String {
     let mut end = name.len().min(UserData::MAX_LENGTH);
     while !name.is_char_boundary(end) {
         end -= 1;
     }
-    UserData::try_from(name[..end].to_string()).ok()
+    name[..end].to_string()
 }
 
 fn relay_mode(choice: &RelayChoice) -> iroh::RelayMode {
@@ -83,7 +80,7 @@ pub struct NetEndpoint {
     handshakes: TokioMutex<mpsc::Receiver<Handshake>>,
     handshake_tx: mpsc::Sender<Handshake>,
     handshake_permits: Arc<Semaphore>,
-    lan: Option<MdnsAddressLookup>,
+    _lan: Option<LanDiscovery>,
     lan_events: TokioMutex<Option<LanEvents>>,
 }
 
@@ -101,14 +98,11 @@ impl NetEndpoint {
             .keep_alive_interval(KEEPALIVE_INTERVAL)
             .max_idle_timeout(Some(idle))
             .build();
-        let mut builder = iroh::Endpoint::builder(presets::Minimal)
+        let builder = iroh::Endpoint::builder(presets::Minimal)
             .secret_key(key.iroh_secret())
             .alpns(vec![ALPN.to_vec()])
             .relay_mode(relay_mode(&options.relays))
             .transport_config(transport);
-        if let Some(data) = options.lan_device_name.as_deref().and_then(user_data) {
-            builder = builder.user_data_for_address_lookup(data);
-        }
         let inner = builder
             .bind_addr(SocketAddr::new(
                 IpAddr::from(Ipv4Addr::UNSPECIFIED),
@@ -122,25 +116,15 @@ impl NetEndpoint {
             .map_err(|e| io::Error::other(e.to_string()))?
             .bind()
             .await?;
-        let (lan, lan_events) = if options.lan_device_name.is_some() {
-            match MdnsAddressLookup::builder().build(inner.id()) {
-                Ok(lookup) => {
-                    match inner.address_lookup() {
-                        Ok(services) => services.add(lookup.clone()),
-                        Err(e) => {
-                            tracing::warn!("address lookup services are unavailable: {e}");
-                        }
-                    }
-                    let events: LanEvents = Box::pin(lookup.subscribe().await);
-                    (Some(lookup), Some(events))
-                }
+        let (lan, lan_events) = match options.lan_device_name.as_deref() {
+            Some(name) => match LanDiscovery::start(&inner, lan_name(name)) {
+                Ok((lan, events)) => (Some(lan), Some(events)),
                 Err(e) => {
                     tracing::warn!("LAN discovery is unavailable: {e}");
                     (None, None)
                 }
-            }
-        } else {
-            (None, None)
+            },
+            None => (None, None),
         };
         let lan_events = TokioMutex::new(lan_events);
         let (handshake_tx, handshakes) = mpsc::channel(16);
@@ -150,23 +134,13 @@ impl NetEndpoint {
             handshakes: TokioMutex::new(handshakes),
             handshake_tx,
             handshake_permits: Arc::new(Semaphore::new(MAX_PENDING_HANDSHAKES)),
-            lan,
+            _lan: lan,
             lan_events,
         })
     }
 
-    pub fn lan_lookup(&self) -> Option<MdnsAddressLookup> {
-        self.lan.clone()
-    }
-
     pub async fn take_lan_events(&self) -> Option<LanEvents> {
         self.lan_events.lock().await.take()
-    }
-
-    pub fn set_device_name(&self, name: &str) {
-        if self.lan.is_some() {
-            self.inner.set_user_data_for_address_lookup(user_data(name));
-        }
     }
 
     pub fn local_ports(&self) -> Vec<u16> {

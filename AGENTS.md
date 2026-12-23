@@ -54,7 +54,7 @@ app/src/
   net/                 iroh endpoint (ALPN synche/1), postcard codec, sessions (session/steady:
                        the post-handshake loop, session/repo_states: RepoState publisher),
                        transfer (file and git streams), git_port, SessionSet registry, exchange
-  discovery/           address book, dialer, LAN (iroh-mdns-address-lookup), Tailscale LocalAPI
+  discovery/           address book, dialer, LAN (events from net::lan), Tailscale LocalAPI
   folder/              one actor per folder: scan/walk/apply/apply_remote/author/pull/commit/
                        marker/ignore/watch/serve/resets/activity + pull_worker; sys/ holds the shared
                        stat surface with unix.rs and windows.rs platform halves
@@ -151,7 +151,7 @@ Folder shares live in the store (`shares` table) and in each folder ctx (`set_sh
 ### Networking notes
 
 - `relays = "off"` (default) builds the endpoint without relays. `relays = "n0"` accepts inbound relay connections, but outbound dials by `DeviceId` alone carry no relay URL, so a dial waits on LAN/Tailscale/static paths or on the peer dialing first.
-- LAN discovery is the `iroh-mdns-address-lookup` subscription taken by `NetEndpoint::bind_with` and drained by `discovery::lan::run`; event delivery is lossy by design (bounded channel).
+- LAN discovery is `net::lan::LanDiscovery` (`swarm-discovery` in iroh's mDNS format), started by `NetEndpoint::bind_with` and drained by `discovery::lan::run`. It must announce on every local IPv4 interface, never only the default one: Windows may pick a tunnel or a virtual switch as the default. An unchanged announcement is not repeated; one dropped on a full channel is retried on the next announcement.
 - The dialer (`discovery::dialer`) owns all outbound dials and probe sweeps; `DialerHandle::inbound` must be called only after session admission. A session ending with the `control stream failed` problem is a probe that closed itself — log at debug, not warn.
 - Two Synche instances on one machine: separate `--config-dir` roots (distinct data dirs and identities) and distinct `[ports] sync` + HTTP ports.
 
@@ -182,4 +182,4 @@ The suite stays small. A test is a liability: it costs run time and maintenance,
 
 ## Logging
 
-Subscriber wired in `main.rs` via `util::logging::init`. Returns a `LogGuards` that **must outlive `main`**. Daily-rotated files under the state dir (`synche.log.<date>`, last 14 kept); stdout ANSI when a TTY. Default level `synche=debug,warn` in debug builds, `synche=info,warn` in release; override with `RUST_LOG`. No emojis in log messages; context comes from spans, not message bodies.
+Subscriber wired in `main.rs` via `util::logging::init`. Returns a `LogGuards` that **must outlive `main`**. Daily-rotated files under the state dir (`synche.log.<date>`, last 14 kept); stdout ANSI when a TTY. Default level `synche=debug,swarm_discovery=error,warn` in debug builds, `synche=info,swarm_discovery=error,warn` in release (the mDNS library warns on every send without working IPv6); override with `RUST_LOG`. No emojis in log messages; context comes from spans, not message bodies.
