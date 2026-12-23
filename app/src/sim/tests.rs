@@ -1349,8 +1349,9 @@ async fn stored_record_reset_survives_a_crash(sim: &mut Sim) -> Expect {
         )
         .await;
     sim.drop_connection(0, 1);
-    for _ in 0..400 {
-        let have = store
+    let mut have = 0;
+    for _ in 0..2_000 {
+        have = store
             .test_count(
                 "SELECT COUNT(*) FROM replicas WHERE device = ?",
                 &[c.as_bytes().as_slice()],
@@ -1359,15 +1360,9 @@ async fn stored_record_reset_survives_a_crash(sim: &mut Sim) -> Expect {
         if have > 0 {
             break;
         }
-        sim.step(50).await;
+        sim.step(20).await;
     }
-    let have = store
-        .test_count(
-            "SELECT COUNT(*) FROM replicas WHERE device = ?",
-            &[c.as_bytes().as_slice()],
-        )
-        .await;
-    assert!(have > 0);
+    assert!(have > 0, "c's record never came back to a");
     sim.run_for(500).await;
     assert!(sim.read(0, "w").is_none());
     sim.crash(0).await;

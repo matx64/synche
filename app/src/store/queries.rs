@@ -634,7 +634,7 @@ pub(super) fn file_row_from_row(row: &SqliteRow) -> Result<FileRow, StoreError> 
 pub(super) async fn folder_version_axes(
     pool: &Pool<Sqlite>,
     folder_id: FolderId,
-) -> Result<Vec<ReplicaId>, StoreError> {
+) -> Result<std::collections::BTreeSet<ReplicaId>, StoreError> {
     let rows = sqlx::query("SELECT version FROM files WHERE folder_id = ?")
         .bind(folder_to_blob(folder_id).as_slice())
         .fetch_all(pool)
@@ -647,5 +647,5 @@ pub(super) async fn folder_version_axes(
             out.insert(replica);
         }
     }
-    Ok(out.into_iter().collect())
+    Ok(out)
 }

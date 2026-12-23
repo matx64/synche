@@ -198,9 +198,17 @@ impl Store {
                 out.insert(DeviceId::from_bytes(bytes));
             }
         }
-        for replica_id in folder_version_axes(&self.pool, folder_id).await? {
-            if let Some(record) = self.record(replica_id).await? {
-                out.insert(record.device);
+        let axes = folder_version_axes(&self.pool, folder_id).await?;
+        let replica_rows = sqlx::query("SELECT replica, device FROM replicas")
+            .fetch_all(&self.pool)
+            .await?;
+        for row in replica_rows {
+            let replica = row.try_get::<i64, _>("replica")? as ReplicaId;
+            let device: Vec<u8> = row.try_get("device")?;
+            if axes.contains(&replica)
+                && let Ok(bytes) = <[u8; 32]>::try_from(device.as_slice())
+            {
+                out.insert(DeviceId::from_bytes(bytes));
             }
         }
         Ok(out.into_iter().collect())
