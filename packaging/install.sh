@@ -114,7 +114,7 @@ install_binary() {
     cp "$binary" "$tmp_bin"
     chmod 0755 "$tmp_bin"
     if ! "$tmp_bin" --version >/dev/null; then
-        die "$binary does not run on this system"
+        die "$binary does not run on this system (Linux releases need glibc 2.31 or newer)"
     fi
     mv -f "$tmp_bin" "$bin_path"
 }
