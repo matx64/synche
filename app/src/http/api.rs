@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use crate::config::RelayChoice;
+use crate::folder::activity::Transfer;
 use crate::folder::{ApiCommand, FolderMsg, ResolveAction};
 use crate::http::HttpState;
 use crate::http::auth;
@@ -122,6 +123,40 @@ pub fn routes(state: Arc<HttpState>) -> Router {
     ungated.merge(gated)
 }
 
+fn local_addr() -> Option<String> {
+    let socket = std::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    socket
+        .connect((std::net::Ipv4Addr::new(192, 0, 2, 1), 9))
+        .ok()?;
+    Some(socket.local_addr().ok()?.ip().to_string())
+}
+
+fn home_text(home: &std::path::Path) -> String {
+    let relative = dirs::home_dir().and_then(|user| {
+        let rest = home.strip_prefix(&user).ok()?;
+        let short = std::path::Path::new("~");
+        Some(if rest.as_os_str().is_empty() {
+            short.to_path_buf()
+        } else {
+            short.join(rest)
+        })
+    });
+    relative.as_deref().unwrap_or(home).display().to_string()
+}
+
+fn activity_rows(state: &HttpState, rows: &[Transfer]) -> Vec<serde_json::Value> {
+    rows.iter()
+        .map(|row| {
+            json!({
+                "path": row.path,
+                "device": device_id_text(row.device),
+                "name": state.trust.device_name(&row.device),
+                "at": row.at_ms,
+            })
+        })
+        .collect()
+}
+
 async fn info(State(state): State<Arc<HttpState>>) -> Response {
     let settings = state.trust.settings().await;
     let mut warnings = Vec::new();
@@ -146,6 +181,7 @@ async fn info(State(state): State<Arc<HttpState>>) -> Response {
         "device": device_id_text(state.device),
         "device_short": crate::util::paths::short_id(state.device.as_bytes()),
         "device_name": state.device_name,
+        "addr": local_addr(),
         "http_port": state.http_port,
         "sync_ports": state.sync_ports,
         "git": {
@@ -198,7 +234,18 @@ async fn devices(State(state): State<Arc<HttpState>>) -> Response {
     for (id, name) in state.trust.devices() {
         let connected = state.sessions.is_live(&id);
         let error = state.sessions.error(&id);
-        let candidates = state.book.locked().candidates(&id, now);
+        let (candidates, success) = {
+            let book = state.book.locked();
+            (book.candidates(&id, now), book.last_success(&id))
+        };
+        let addr = candidates
+            .first()
+            .map(|candidate| candidate.addr)
+            .or(success.map(|(addr, _)| addr));
+        let last_seen = state
+            .sessions
+            .ended_at(&id)
+            .max(success.map(|(_, at_ms)| at_ms));
         let path = connected.then(|| path_kind(&candidates));
         rows.push(json!({
             "id": device_id_text(id),
@@ -206,6 +253,8 @@ async fn devices(State(state): State<Arc<HttpState>>) -> Response {
             "name": name,
             "connected": connected,
             "path": path,
+            "addr": addr.map(|addr| addr.ip().to_string()),
+            "last_seen": last_seen,
             "error": error,
         }));
     }
@@ -346,7 +395,16 @@ async fn folders(State(state): State<Arc<HttpState>>) -> Response {
         let counts = state.store.folder_counts(id).await.unwrap_or_default();
         view["items"] = json!(counts.items);
         view["needs"] = json!(counts.needs);
+        view["pending"] = json!(counts.pending);
         view["errors"] = json!(counts.errors);
+        let activity = ctx
+            .as_ref()
+            .map(|ctx| ctx.activity.view())
+            .unwrap_or_default();
+        view["activity"] = json!({
+            "active": activity_rows(&state, &activity.active),
+            "recent": activity_rows(&state, &activity.recent),
+        });
         view["warning"] = json!(ctx.as_ref().and_then(|ctx| ctx.warning()));
         let divergences = ctx
             .as_ref()
@@ -906,6 +964,7 @@ async fn settings(State(state): State<Arc<HttpState>>) -> Response {
     let settings = state.trust.settings().await;
     ok_json(json!({
         "home_path": settings.home_path.display().to_string(),
+        "home_text": home_text(&settings.home_path),
         "relays": settings.relays.as_text(),
         "lan_discovery": settings.lan_discovery,
         "tailscale_auto_approve": settings.tailscale_auto_approve,

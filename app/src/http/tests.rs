@@ -979,11 +979,10 @@ async fn test_api_contract() {
                 folder: "1".to_string(),
                 pulls: 1,
                 paths: vec!["a".to_string()],
-                bytes_done: 1,
-                bytes_total: 2,
+                pending: 1,
             },
             "FolderActivity",
-            &["folder", "pulls", "paths", "bytes_done", "bytes_total"],
+            &["folder", "pulls", "paths", "pending"],
         ),
         (
             SseEvent::ConflictResolved {

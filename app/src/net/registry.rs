@@ -1,6 +1,7 @@
 use super::link::Link;
 use super::messages::Close;
 use super::transfer::STREAM_PING;
+use crate::identity::now_unix_ms;
 use crate::model::DeviceId;
 use crate::util::sync::MutexExt;
 use std::collections::{HashMap, HashSet};
@@ -39,12 +40,14 @@ impl LiveSession {
 
 struct LiveSet {
     map: StdMutex<HashMap<DeviceId, LiveSession>>,
+    ended: StdMutex<HashMap<DeviceId, i64>>,
 }
 
 impl LiveSet {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             map: StdMutex::new(HashMap::new()),
+            ended: StdMutex::new(HashMap::new()),
         })
     }
 
@@ -85,6 +88,7 @@ impl Drop for ClaimHandle {
             && Arc::ptr_eq(&existing.eject, &self.eject)
         {
             live.remove(&self.key);
+            self.live.ended.locked().insert(self.key, now_unix_ms());
         }
     }
 }
@@ -141,6 +145,10 @@ impl SessionSet {
 
     pub fn is_live(&self, key: &DeviceId) -> bool {
         self.live.lock().contains_key(key)
+    }
+
+    pub fn ended_at(&self, key: &DeviceId) -> Option<i64> {
+        self.live.ended.locked().get(key).copied()
     }
 
     pub fn live_keys(&self) -> Vec<DeviceId> {

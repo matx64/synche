@@ -225,9 +225,13 @@ impl Store {
             "SELECT
                (SELECT COUNT(*) FROM files WHERE folder_id = ? AND deleted = 0 AND ignored = 0) AS items,
                (SELECT COUNT(*) FROM needs WHERE folder_id = ?) AS needs,
-               (SELECT COUNT(*) FROM item_errors WHERE folder_id = ?)
-                 + (SELECT COUNT(*) FROM needs WHERE folder_id = ? AND state = 'failed') AS errors",
+               (SELECT COUNT(*) FROM needs
+                WHERE folder_id = ? AND state NOT IN ('ignored', 'failed')) AS pending,
+               (SELECT COUNT(*) FROM (
+                  SELECT path FROM item_errors WHERE folder_id = ?
+                  UNION SELECT path FROM needs WHERE folder_id = ? AND state = 'failed')) AS errors",
         )
+        .bind(folder_to_blob(folder_id).as_slice())
         .bind(folder_to_blob(folder_id).as_slice())
         .bind(folder_to_blob(folder_id).as_slice())
         .bind(folder_to_blob(folder_id).as_slice())
@@ -237,6 +241,7 @@ impl Store {
         Ok(FolderCounts {
             items: row.try_get::<i64, _>("items")? as u64,
             needs: row.try_get::<i64, _>("needs")? as u64,
+            pending: row.try_get::<i64, _>("pending")? as u64,
             errors: row.try_get::<i64, _>("errors")? as u64,
         })
     }

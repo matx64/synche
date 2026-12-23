@@ -335,6 +335,7 @@ pub struct FileRow {
 pub struct FolderCounts {
     pub items: u64,
     pub needs: u64,
+    pub pending: u64,
     pub errors: u64,
 }
 
