@@ -82,6 +82,8 @@ pub(super) fn git(env: &GitEnv) -> Command {
         .args(NO_REPO_PROGRAMS)
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("LC_ALL", "C")
+        .env("GIT_COMMITTER_NAME", "Synche")
+        .env("GIT_COMMITTER_EMAIL", "synche@localhost")
         .envs(env.iter().map(|(name, value)| (name, value)))
         .stdin(Stdio::null())
         .kill_on_drop(true);
