@@ -61,7 +61,7 @@ jobs:
             archive_name: synche-linux-aarch64.tar.gz
             container: rust:1-bullseye
 
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             archive_name: synche-macos-x86_64.tar.gz
 
@@ -134,7 +134,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-22.04, ubuntu-24.04-arm, macos-latest, windows-latest]
+        os: [ubuntu-latest, ubuntu-22.04, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
     env:
       SYNCHE_DOWNLOAD_URL: http://127.0.0.1:8099
     steps:
