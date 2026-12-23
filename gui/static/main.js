@@ -111,6 +111,8 @@ function overallStatus(onlineIds) {
   if (failed > 0) return ['danger', plural(failed, 'failed file')];
   if (cache.devices.length === 0) return ['muted', 'No paired devices'];
   if (online === 0) return ['muted', 'Offline'];
+  const waiting = folders.reduce((sum, folder) => sum + folder.pending, 0);
+  if (waiting > 0) return ['muted', `Waiting for ${plural(waiting, 'file')}`];
   return ['sync', 'Up to date'];
 }
 
