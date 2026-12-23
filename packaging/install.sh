@@ -6,11 +6,17 @@ usage() {
 usage: install.sh [--uninstall] [BINARY]
 
 Installs Synche as a per-user service and the binary to ~/.local/bin/synche.
+Run it again to update.
 
-  BINARY        path to the synche binary to install (default: ./synche)
+  BINARY        path to a synche binary to install; without it, the latest
+                release is downloaded and its checksum verified
   --uninstall   stop and disable the service, remove the unit/plist and the
                 binary; config, data and synced folders are kept
   --help        show this help
+
+environment:
+  SYNCHE_DOWNLOAD_URL   where to download from (default:
+                        https://github.com/matx64/synche/releases/latest/download)
 EOF
 }
 
@@ -19,43 +25,106 @@ die() {
     exit 1
 }
 
+cleanup() {
+    [ -z "$tmp_bin" ] || rm -f "$tmp_bin"
+    [ -z "$tmp_dir" ] || rm -rf "$tmp_dir"
+}
+
+sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$1"
+    else
+        shasum -a 256 "$1"
+    fi | cut -d ' ' -f 1
+}
+
+download() {
+    command -v curl >/dev/null 2>&1 || die "curl not found"
+    case $(uname -m) in
+        x86_64|amd64) arch=x86_64 ;;
+        aarch64|arm64) arch=aarch64 ;;
+        *) die "no release for $(uname -m); build from source: https://github.com/matx64/synche/blob/main/docs/BUILD.md" ;;
+    esac
+    archive=synche-$os-$arch.tar.gz
+    tmp_dir=$(mktemp -d)
+    echo "Downloading $archive"
+    for file in "$archive" "$archive.sha256"; do
+        curl -fsSL --retry 3 -o "$tmp_dir/$file" "$download_url/$file" \
+            || die "could not download $download_url/$file"
+    done
+    expected=$(cut -d ' ' -f 1 "$tmp_dir/$archive.sha256")
+    [ -n "$expected" ] && [ "$(sha256_of "$tmp_dir/$archive")" = "$expected" ] \
+        || die "checksum mismatch for $archive"
+    mkdir "$tmp_dir/release"
+    tar -xzf "$tmp_dir/$archive" -C "$tmp_dir/release" --strip-components 1
+    binary=$tmp_dir/release/synche
+    script_dir=$tmp_dir/release/packaging
+}
+
 summary() {
-    echo "Synche installed."
-    echo "  binary:  $bin_path"
-    if [ "$os" = linux ]; then
-        echo "  service: synche.service (systemd user unit at $unit_path)"
-    else
-        echo "  service: dev.synche (LaunchAgent at $agents_dir/dev.synche.plist)"
-    fi
     echo
-    echo "Web GUI:  http://127.0.0.1:42880"
-    echo "Sign in:  run \`synche open\` (add $bin_dir to your PATH if needed)"
-    echo "Logs:"
-    if [ "$os" = linux ]; then
-        echo "  journalctl --user -u synche"
-        echo "  $data_dir/logs (Synche's own daily logs)"
+    echo "$("$bin_path" --version) installed."
+    echo "  binary:   $bin_path"
+    if [ "$service" -eq 0 ]; then
+        echo "  service:  none (no systemd user session here); start Synche with \`$command_name\`"
+    elif [ "$os" = linux ]; then
+        echo "  service:  synche.service (starts at login)"
+        echo "  output:   journalctl --user -u synche"
     else
-        echo "  $log_dir/synche.out.log and synche.err.log (service stdout/stderr)"
-        echo "  $data_dir/logs (Synche's own daily logs)"
+        echo "  service:  dev.synche (starts at login)"
+        echo "  output:   $log_dir"
     fi
+    echo "  logs:     $data_dir/logs"
+    echo "  web GUI:  http://127.0.0.1:42880"
+    if [ "$command_name" != synche ]; then
+        echo
+        echo "$bin_dir is not on your PATH. To run \`synche\` by name, add this line to your shell profile:"
+        echo "  export PATH=\"\$HOME/.local/bin:\$PATH\""
+    fi
+}
+
+has_browser() {
+    [ -t 1 ] && [ -z "${SSH_CONNECTION:-}" ] || return 1
+    [ "$os" = macos ] || [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]
+}
+
+sign_in() {
+    echo
+    if [ "$service" -eq 1 ] && [ "$updating" -eq 0 ] && has_browser; then
+        echo "Opening the web GUI, signed in."
+        tries=0
+        while [ "$tries" -lt 15 ]; do
+            if "$bin_path" open 2>/dev/null; then
+                return
+            fi
+            tries=$((tries + 1))
+            sleep 1
+        done
+        echo "Synche did not answer yet."
+    fi
+    echo "Sign in to the web GUI:  $command_name open"
+    echo "Without a browser here:  $command_name open --paste"
 }
 
 install_binary() {
     [ -f "$binary" ] || die "binary not found: $binary"
     mkdir -p "$bin_dir"
-    tmp=$bin_dir/.synche.install.$$
-    trap 'rm -f "$tmp"' EXIT
-    cp "$binary" "$tmp"
-    chmod 0755 "$tmp"
-    if ! "$tmp" --version >/dev/null 2>&1; then
-        die "$binary is not a runnable synche binary (wrong architecture?)"
+    [ ! -f "$bin_path" ] || updating=1
+    tmp_bin=$bin_dir/.synche.install.$$
+    cp "$binary" "$tmp_bin"
+    chmod 0755 "$tmp_bin"
+    if ! "$tmp_bin" --version >/dev/null; then
+        die "$binary does not run on this system"
     fi
-    mv -f "$tmp" "$bin_path"
+    mv -f "$tmp_bin" "$bin_path"
 }
 
 install_linux() {
-    command -v systemctl >/dev/null 2>&1 \
-        || die "systemctl not found; a systemd user session is required"
+    if ! systemctl --user show-environment >/dev/null 2>&1; then
+        service=0
+        install_binary
+        return
+    fi
     [ -f "$script_dir/systemd/synche.service" ] \
         || die "missing $script_dir/systemd/synche.service (run from a Synche checkout)"
     unit_dir=$config_dir/systemd/user
@@ -63,10 +132,12 @@ install_linux() {
     install_binary
     mkdir -p "$unit_dir"
     cp "$script_dir/systemd/synche.service" "$unit_path"
-    systemctl --user daemon-reload \
-        || die "could not reach the systemd user manager (try: loginctl enable-linger $USER)"
+    systemctl --user daemon-reload
     systemctl --user enable --quiet synche.service
     systemctl --user restart synche.service
+    sleep 1
+    systemctl --user is-active --quiet synche.service \
+        || die "the service does not stay up; see: journalctl --user -u synche"
 }
 
 install_macos() {
@@ -82,7 +153,12 @@ install_macos() {
         "$script_dir/launchd/dev.synche.plist" > "$agents_dir/dev.synche.plist"
     uid=$(id -u)
     launchctl bootout "gui/$uid/dev.synche" >/dev/null 2>&1 || true
-    launchctl bootstrap "gui/$uid" "$agents_dir/dev.synche.plist"
+    tries=0
+    until launchctl bootstrap "gui/$uid" "$agents_dir/dev.synche.plist" 2>/dev/null; do
+        tries=$((tries + 1))
+        [ "$tries" -lt 10 ] || die "launchctl could not start dev.synche"
+        sleep 1
+    done
 }
 
 uninstall() {
@@ -109,43 +185,58 @@ uninstall() {
     rm -f "$bin_path"
 }
 
-binary=
-uninstall_flag=0
-for arg in "$@"; do
-    case $arg in
-        --uninstall) uninstall_flag=1 ;;
-        --help|-h) usage; exit 0 ;;
-        -*) usage >&2; exit 2 ;;
-        *) [ -z "$binary" ] || { usage >&2; exit 2; }; binary=$arg ;;
+main() {
+    binary=
+    uninstall_flag=0
+    updating=0
+    service=1
+    tmp_bin=
+    tmp_dir=
+    download_url=${SYNCHE_DOWNLOAD_URL:-https://github.com/matx64/synche/releases/latest/download}
+    trap cleanup EXIT
+    trap 'exit 1' HUP INT TERM
+    for arg in "$@"; do
+        case $arg in
+            --uninstall) uninstall_flag=1 ;;
+            --help|-h) usage; exit 0 ;;
+            -*) usage >&2; exit 2 ;;
+            *) [ -z "$binary" ] || { usage >&2; exit 2; }; binary=$arg ;;
+        esac
+    done
+    case $(uname -s) in
+        Linux) os=linux ;;
+        Darwin) os=macos ;;
+        *) die "unsupported platform: $(uname -s) (on Windows use install.ps1, see docs/INSTALL.md)" ;;
     esac
-done
-[ -n "$binary" ] || binary=./synche
 
-case $(uname -s) in
-    Linux) os=linux ;;
-    Darwin) os=macos ;;
-    *) die "unsupported platform: $(uname -s) (on Windows run synche.exe manually, see docs/INSTALL.md)" ;;
-esac
+    [ -n "${HOME:-}" ] || die "HOME is not set"
+    script_dir=$(unset CDPATH; cd -P "$(dirname "$0")" && pwd)
+    bin_dir=$HOME/.local/bin
+    bin_path=$bin_dir/synche
+    case ":$PATH:" in
+        *":$bin_dir:"*) command_name=synche ;;
+        *) command_name=$bin_path ;;
+    esac
 
-[ -n "${HOME:-}" ] || die "HOME is not set"
-script_dir=$(unset CDPATH; cd -P "$(dirname "$0")" && pwd)
-bin_dir=$HOME/.local/bin
-bin_path=$bin_dir/synche
-
-if [ "$os" = linux ]; then
-    config_dir=${XDG_CONFIG_HOME:-$HOME/.config}
-    data_dir=${XDG_DATA_HOME:-$HOME/.local/share}/synche
-else
-    data_dir=$HOME/Library/Application Support/synche
-fi
-
-if [ "$uninstall_flag" -eq 1 ]; then
-    uninstall
-else
     if [ "$os" = linux ]; then
-        install_linux
+        config_dir=${XDG_CONFIG_HOME:-$HOME/.config}
+        data_dir=${XDG_DATA_HOME:-$HOME/.local/share}/synche
     else
-        install_macos
+        data_dir=$HOME/Library/Application Support/synche
     fi
-    summary
-fi
+
+    if [ "$uninstall_flag" -eq 1 ]; then
+        uninstall
+    else
+        [ -n "$binary" ] || download
+        if [ "$os" = linux ]; then
+            install_linux
+        else
+            install_macos
+        fi
+        summary
+        sign_in
+    fi
+}
+
+main "$@"

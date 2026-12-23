@@ -1,56 +1,64 @@
 # Synche Installation
 
-This guide covers the installation of **Synche** from a prebuilt binary.
-
 ## 1. Installation
 
-1.  Download the latest release from the [**GitHub Releases page**](https://github.com/matx64/synche/releases/latest).
-2.  Extract the archive to a permanent location (e.g., `~/synche`, `/Applications/synche`, `C:\Tools\Synche`). The archive contains a single self-contained executable — the web GUI is embedded in the binary.
+> [!NOTE]
+> The install commands work from release 0.1.0 on. Until it is out, [build from source](BUILD.md) and pass the binary to the script: `./packaging/install.sh target/release/synche`.
 
-3.  **(Optional)** To run `synche` from any terminal, put it on your `PATH`.
-    -   **Linux/macOS**: copy it to `~/.local/bin` (the location the service installer below uses):
-        ```sh
-        mkdir -p ~/.local/bin && cp synche ~/.local/bin/
-        ```
-    -   **Windows**: Add the Synche directory to your `Path` environment variable.
-
-## 2. Running Synche
-
-Start the application from your terminal:
+**Linux and macOS**
 
 ```sh
-synche
+curl -fsSL https://github.com/matx64/synche/releases/latest/download/install.sh | sh
 ```
 
--   The Web GUI is available at **`http://localhost:42880`** and is reachable from the local machine only. To expose the GUI on your LAN, start Synche with `--http-bind 0.0.0.0` (or set `[http] bind` in `config.toml`) — the GUI is then reachable via the machine's IP addresses (e.g. `http://192.168.1.10:42880`), including addresses that appear after startup (VPN, Tailscale); accessing it by hostname (e.g. `machine.local`) stays blocked. The API has no user accounts: endpoints that change trust, sharing, or data require a session cookie that only `synche open` can mint from the API token (see [API.md](API.md)); still, expose it only on a trusted network.
--   Synche home directory is created by default at: `~/Synche` (Unix) or `C:\Users\<User>\Synche` (Windows).
--   Opening the GUI URL directly shows everything read-only; actions such as pairing a device answer `HTTP 401` until you sign in. Run `synche open` in a second terminal (`cargo run -p synche -- open` from a source checkout) to open the GUI signed in.
--   Stop the process with `Ctrl+C`.
+**Windows** (PowerShell, no administrator rights)
 
-**Windows Smart App Control** blocks unsigned executables, including the build scripts `cargo` compiles and an unsigned `synche.exe` (`os error 4551`). Turn Smart App Control off, or build and run Synche in WSL.
+```powershell
+irm https://github.com/matx64/synche/releases/latest/download/install.ps1 | iex
+```
 
-**Windows**: there is no service installer. Start `synche.exe` manually (double-click or from a terminal); to start it at logon, create a Task Scheduler entry — e.g. `schtasks /create /tn Synche /tr "C:\Tools\Synche\synche.exe" /sc onlogon` or use the Task Scheduler GUI — and stop it by ending the `synche.exe` process (Task Manager).
+The command downloads the latest release for your system, verifies its SHA256 checksum, installs it for your user, starts it in the background and opens the web GUI, signed in. Run the same command again to update: your configuration, data and synced folders stay as they are.
 
-### Firewall
+| | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| Binary | `~/.local/bin/synche` | `~/.local/bin/synche` | `%LOCALAPPDATA%\Programs\Synche\synche.exe` |
+| Starts at login through | systemd user unit `synche.service` | LaunchAgent `dev.synche` | `Run` entry in the user registry |
+| On your `PATH` | the script prints the line to add if needed | the script prints the line to add if needed | added for you, in new terminals |
 
-Peer-to-peer sync requires inbound UDP traffic on `42882` (the sync transport, QUIC); LAN discovery speaks standard mDNS multicast (UDP 5353). The web GUI (`42880`) binds to `127.0.0.1` only, so it needs no firewall rule unless you expose it with `--http-bind`. On Windows, allow `synche` on private networks when the firewall asks; LAN discovery stays empty when that prompt was dismissed or the network is set to Public.
+Linux builds need glibc 2.31 or newer (Debian 11, Ubuntu 20.04 and later). Without a systemd user session, as in some WSL setups and containers, only the binary is installed; start it with `synche`. On a server, run `loginctl enable-linger` so Synche keeps running after you log out.
 
-## 3. Running as a service (Linux and macOS)
-
-From the extracted release archive, or from a Synche checkout (any directory containing the `packaging/` folder), run the installer with the path to the binary:
+**From a downloaded archive or your own build**: each [release archive](https://github.com/matx64/synche/releases/latest) holds the binary and the same scripts. Pass the binary to install that one:
 
 ```sh
 ./packaging/install.sh ./synche
 ```
 
-The script:
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\install.ps1 synche.exe
+```
 
--   installs the binary to `~/.local/bin/synche` (mode 0755);
--   **Linux**: copies a systemd **user** unit to `~/.config/systemd/user/synche.service` and starts it (`systemctl --user`); systemd restarts Synche whenever it exits, except after `systemctl --user stop`. The unit runs Synche with conservative sandboxing: no new privileges, private `/tmp`, the system read-only with `$HOME` and `$XDG_RUNTIME_DIR` writable — your synced folders, wherever `home_path` points inside your home, stay fully accessible.
--   **macOS**: writes a LaunchAgent (`dev.synche`) to `~/Library/LaunchAgents/` and boots it; launchd restarts Synche whenever it exits, until the agent is booted out.
--   never uses `sudo` and never touches system paths; running it twice is safe — a reinstall replaces the binary and restarts the service so it runs the new version.
+**Windows Smart App Control** blocks unsigned executables, including `synche.exe` and the build scripts `cargo` compiles (`os error 4551`). Turn Smart App Control off, or run Synche in WSL.
 
-Sign in with `synche open` (add `~/.local/bin` to your `PATH` if needed); the GUI is at `http://127.0.0.1:42880`, local-only like the manual run.
+## 2. Running Synche
+
+To run Synche in a terminal instead of the background, start `synche` and stop it with `Ctrl+C`. In both cases:
+
+-   The Web GUI is available at **`http://localhost:42880`** and is reachable from the local machine only. To expose the GUI on your LAN, start Synche with `--http-bind 0.0.0.0` (or set `[http] bind` in `config.toml`) — the GUI is then reachable via the machine's IP addresses (e.g. `http://192.168.1.10:42880`), including addresses that appear after startup (VPN, Tailscale); accessing it by hostname (e.g. `machine.local`) stays blocked. The API has no user accounts: endpoints that change trust, sharing, or data require a session cookie that only `synche open` can mint from the API token (see [API.md](API.md)); still, expose it only on a trusted network.
+-   Synche home directory is created by default at: `~/Synche` (Unix) or `C:\Users\<User>\Synche` (Windows).
+-   Opening the GUI URL directly shows everything read-only; actions such as pairing a device answer `HTTP 401` until you sign in. Run `synche open` in a second terminal (`cargo run -p synche -- open` from a source checkout) to open the GUI signed in.
+-   Without a browser on the device, or if the browser cannot open the sign-in file, run `synche open --paste`: it prints a URL and a one-time ticket to paste there.
+
+### Firewall
+
+Peer-to-peer sync requires inbound UDP traffic on `42882` (the sync transport, QUIC); LAN discovery speaks standard mDNS multicast (UDP 5353). The web GUI (`42880`) binds to `127.0.0.1` only, so it needs no firewall rule unless you expose it with `--http-bind`. On Windows, allow `synche` on private networks when the firewall asks; LAN discovery stays empty when that prompt was dismissed or the network is set to Public.
+
+## 3. What the service does
+
+-   **Linux**: systemd restarts Synche whenever it exits, except after `systemctl --user stop`. The unit applies conservative sandboxing: no new privileges, private `/tmp`, the system read-only with `$HOME` and `$XDG_RUNTIME_DIR` writable. Your synced folders, wherever `home_path` points inside your home, stay fully accessible.
+-   **macOS**: launchd restarts Synche whenever it exits, until the agent is booted out.
+-   **Windows**: Synche starts at sign-in without a window. Nothing restarts it if it exits.
+
+The scripts never use `sudo` or administrator rights and never touch system paths.
 
 ## 4. Managing the service
 
@@ -75,15 +83,31 @@ launchctl bootout gui/$(id -u)/dev.synche       # stop (bootstrap again to start
 
 Service output goes to `~/Library/Logs/Synche/synche.out.log` and `synche.err.log`; Synche's own daily-rotated logs are written to `~/Library/Application Support/synche/logs`.
 
-**Windows**: not applicable — start `synche.exe` manually (see section 2).
+**Windows**:
+
+```powershell
+Get-Process synche                                                              # status
+Stop-Process -Name synche                                                       # stop
+conhost.exe --headless "$env:LOCALAPPDATA\Programs\Synche\synche.exe"           # start
+```
+
+Synche's own daily-rotated logs are written to `%APPDATA%\synche\logs`.
 
 ## 5. Uninstalling
 
+Linux and macOS:
+
 ```sh
-packaging/install.sh --uninstall
+curl -fsSL https://github.com/matx64/synche/releases/latest/download/install.sh | sh -s -- --uninstall
 ```
 
-This stops and disables the service, removes the installed unit/plist and deletes `~/.local/bin/synche`. It never deletes your configuration (`config.toml`), Synche's data (identity key, API token, sync store, its own logs) or your synced folders — remove those yourself if you truly want a wipe.
+Windows:
+
+```powershell
+& ([scriptblock]::Create((irm https://github.com/matx64/synche/releases/latest/download/install.ps1))) -Uninstall
+```
+
+This stops Synche and removes its startup entry and the binary. It never deletes your configuration (`config.toml`), Synche's data (identity key, API token, sync store, its own logs) or your synced folders — remove those yourself if you truly want a wipe.
 
 ## 6. Configuration
 
