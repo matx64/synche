@@ -3,7 +3,7 @@ use crate::discovery::{SharedBook, shared_book};
 use crate::folder::pull_worker::PullWorker;
 use crate::folder::serve::Offers;
 use crate::folder::{FolderRegistry, WallClock};
-use crate::http::sign_in::SignIn;
+use crate::http::owner::{self, Connection};
 use crate::http::sse;
 use crate::http::sse::SseEvent;
 use crate::http::{HttpState, server};
@@ -41,6 +41,7 @@ impl TickClock {
 }
 
 const TOKEN: [u8; 32] = [7; 32];
+const OWNER_PORT: u16 = 9;
 
 struct TestHttp {
     _dir: tempfile::TempDir,
@@ -119,11 +120,7 @@ async fn test_http() -> TestHttp {
         clock: clock.clone(),
         crashed: deps.crashed.clone(),
         git: deps.git,
-        sign_in: SignIn::new(
-            SocketAddr::from(([127, 0, 0, 1], 1)),
-            root.join("open"),
-            |page| std::fs::rename(page, page.with_file_name("opened")).map_err(|e| e.to_string()),
-        ),
+        owner: |connection| connection.client.port() == OWNER_PORT,
     });
     let router = server::served_router(state.clone(), std::net::IpAddr::from([127, 0, 0, 1]), 1)
         .layer(TraceLayer::new_for_http());
@@ -551,73 +548,111 @@ async fn test_token_tickets() {
     )
     .await;
     assert_eq!(status_after["live"], json!(false));
-    let sign_in = |peer: [u8; 4], host: &str, origin: &str| {
-        let mut request = request_with(
-            Method2::Post,
-            "/api/sign-in",
-            host,
-            Body::empty(),
-            vec![("origin", origin.to_string())],
-        );
-        request
-            .extensions_mut()
-            .insert(ConnectInfo(SocketAddr::from((peer, 9))));
-        request
-    };
-    let opened_page = env.state.sign_in.dir().join("opened");
-    for (peer, host, origin, status, opened) in [
+    let local = [127, 0, 0, 1];
+    let own = "http://127.0.0.1:1";
+    for (client, port, host, origin, extra, status) in [
+        (local, OWNER_PORT, "127.0.0.1:1", own, None, 422),
+        (local, 8, "127.0.0.1:1", own, None, 401),
+        ([192, 168, 0, 9], OWNER_PORT, "127.0.0.1:1", own, None, 401),
         (
-            [127, 0, 0, 1],
-            "localhost:1",
+            local,
+            OWNER_PORT,
+            "127.0.0.1:1",
             "http://evil.example:1",
-            StatusCode::FORBIDDEN,
-            Value::Null,
+            None,
+            403,
         ),
         (
-            [192, 168, 0, 9],
+            local,
+            OWNER_PORT,
+            "127.0.0.1:1",
+            "http://localhost:1",
+            None,
+            401,
+        ),
+        (
+            local,
+            OWNER_PORT,
+            "127.0.0.1:1",
+            "http://[::1]:1",
+            None,
+            401,
+        ),
+        (
+            local,
+            OWNER_PORT,
             "localhost:1",
             "http://localhost:1",
-            StatusCode::OK,
-            json!(false),
+            None,
+            401,
         ),
         (
-            [127, 0, 0, 1],
-            "[::1]:1",
-            "http://[::1]:1",
-            StatusCode::OK,
-            json!(true),
+            local,
+            OWNER_PORT,
+            "127.0.0.1:1",
+            own,
+            Some("x-forwarded-for"),
+            401,
+        ),
+        (
+            local,
+            OWNER_PORT,
+            "127.0.0.1:1",
+            own,
+            Some("forwarded"),
+            401,
         ),
     ] {
-        let response = send(router, sign_in(peer, host, origin)).await;
-        assert_eq!(response.status(), status, "{peer:?} {origin}");
-        assert!(response.headers().get(header::SET_COOKIE).is_none());
-        let body = body_json(response).await;
-        assert_eq!(body["opened"], opened, "{peer:?} {origin}");
-        assert_eq!(opened_page.exists(), opened == json!(true));
-        assert!(body.get("ticket").is_none());
+        let mut headers = vec![
+            ("origin", origin.to_string()),
+            ("content-type", "application/json".to_string()),
+        ];
+        headers.extend(extra.map(|name| (name, "192.168.0.9".to_string())));
+        let mut request = request_with(
+            Method2::Post,
+            "/api/devices",
+            host,
+            json_body(&json!({})),
+            headers,
+        );
+        request.extensions_mut().insert(ConnectInfo(Connection {
+            client: SocketAddr::from((client, port)),
+            server: Some(SocketAddr::from((local, 1))),
+        }));
+        assert_eq!(
+            send(router, request).await.status().as_u16(),
+            status,
+            "{client:?}:{port} {host} {origin} {extra:?}"
+        );
     }
-    let page = std::fs::read_to_string(&opened_page).expect("sign-in page");
-    assert!(page.contains("action=\"http://127.0.0.1:1/auth\""));
-    let ticket = page
-        .split_once("name=\"ticket\" value=\"")
-        .and_then(|(_, rest)| rest.split_once('"'))
-        .expect("ticket in the page")
-        .0;
-    let redeem = request_with(
-        Method2::Post,
-        "/auth",
-        "localhost:1",
-        Body::from(format!("ticket={ticket}")),
-        vec![("origin", "null".to_string())],
-    );
-    assert_eq!(send(router, redeem).await.status(), StatusCode::SEE_OTHER);
-    let again = send(
-        router,
-        sign_in([127, 0, 0, 1], "localhost:1", "http://localhost:1"),
-    )
-    .await;
-    assert_eq!(body_json(again).await["opened"], json!(true));
-    assert_eq!(std::fs::read_to_string(&opened_page).expect("page"), page);
+    for listen in ["127.0.0.1:0", "[::1]:0"] {
+        let listener = std::net::TcpListener::bind(listen).expect("listener");
+        let server = listener.local_addr().expect("server address");
+        let stream = std::net::TcpStream::connect(server).expect("client");
+        let client = stream.local_addr().expect("client address");
+        let connection = |client, server| Connection {
+            client,
+            server: Some(server),
+        };
+        assert!(owner::is_same_user(connection(client, server)), "{listen}");
+        let mut other = client;
+        other.set_port(server.port());
+        assert!(!owner::is_same_user(connection(other, server)), "{listen}");
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+             0: 0100007F:A780 0100007F:C001 01 00000000:00000000 00:00000000 00000000  1000        0 1\n\
+             1: 0100007F:C002 0100007F:A780 06 00000000:00000000 00:00000000 00000000  1000        0 2\n\
+             2: 0100007F:C001 0100007F:A780 01 00000000:00000000 00:00000000 00000000  1001        0 3\n";
+        for (port, uid) in [(0xC001, Some(1001)), (0xC002, None), (0xC003, None)] {
+            let connection = Connection {
+                client: SocketAddr::from((local, port)),
+                server: Some(SocketAddr::from((local, 0xA780))),
+            };
+            assert_eq!(owner::client_uid(table, connection), uid, "{port:x}");
+        }
+    }
 }
 
 #[tokio::test]
@@ -973,6 +1008,15 @@ async fn test_api_contract() {
             "DeviceConnected",
             &["device", "path"],
         ),
+        (
+            SseEvent::DeviceDiscovered {
+                device: "abc".to_string(),
+                name: None,
+            },
+            "DeviceDiscovered",
+            &["device", "name"],
+        ),
+        (SseEvent::DevicesChanged {}, "DevicesChanged", &[]),
         (
             SseEvent::PairingRequested {
                 device: "abc".to_string(),

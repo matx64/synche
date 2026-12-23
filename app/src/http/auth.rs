@@ -87,14 +87,6 @@ impl Auth {
         }
     }
 
-    pub fn revoke_ticket(&self, issued: &str) {
-        if let Some(bytes) = hex_decode(issued) {
-            self.tickets
-                .locked()
-                .retain(|ticket| ticket.value[..] != bytes[..]);
-        }
-    }
-
     pub fn ticket_live(&self, presented: &str, now_ms: i64) -> bool {
         let Some(bytes) = hex_decode(presented) else {
             return false;

@@ -1,6 +1,7 @@
 const NETWORK_ERROR_MESSAGE = "Could not reach Synche.";
 const DEFAULT_ERROR_MESSAGE = "Request failed.";
 const TOAST_TIMEOUT_MS = 5000;
+const MAX_TOASTS = 4;
 
 export const SIGN_IN_NEEDED = "synche-sign-in-needed";
 
@@ -30,19 +31,7 @@ function isExpectedStatus(response, expectedStatus) {
 }
 
 function toastRegion() {
-  let region = document.getElementById("toast-region");
-  if (region) {
-    return region;
-  }
-
-  region = document.createElement("div");
-  region.id = "toast-region";
-  region.className = "toast-region";
-  region.setAttribute("role", "status");
-  region.setAttribute("aria-live", "polite");
-  region.setAttribute("aria-atomic", "true");
-  document.body.append(region);
-  return region;
+  return document.getElementById("toast-region");
 }
 
 function httpErrorMessage(response, statusMessages) {
@@ -64,17 +53,70 @@ export function clearInlineError(inlineError) {
   inlineError.hidden = true;
 }
 
-export function showToast(message) {
+const TOAST_ICONS = { success: "check", info: "activity", error: "alert", conflict: "alert" };
+
+function toastIcon(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  use.setAttribute("href", `#i-${name}`);
+  svg.append(use);
+  return svg;
+}
+
+export function showToast(
+  message,
+  { tone = "info", icon = TOAST_ICONS[tone], duration = TOAST_TIMEOUT_MS, key = message, action, onClose } = {},
+) {
+  const region = toastRegion();
+  [...region.children].find((el) => el.dataset.key === key)?.remove();
+
   const toast = document.createElement("div");
   toast.className = "toast";
-  toast.setAttribute("role", "alert");
-  toast.textContent = message;
+  toast.dataset.tone = tone;
+  toast.dataset.key = key;
+  toast.setAttribute("role", tone === "error" ? "alert" : "status");
 
-  toastRegion().append(toast);
+  const text = document.createElement("p");
+  text.textContent = message;
+  toast.append(toastIcon(icon), text);
 
-  window.setTimeout(() => {
+  let timer = 0;
+  const close = () => {
+    window.clearTimeout(timer);
     toast.remove();
-  }, TOAST_TIMEOUT_MS);
+    onClose?.();
+  };
+  const start = () => {
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => toast.isConnected && close(), duration);
+  };
+
+  if (action) {
+    const link = document.createElement("a");
+    link.className = "btn btn-ghost";
+    link.href = action.href;
+    link.textContent = action.label;
+    link.addEventListener("click", close);
+    toast.append(link);
+  }
+  const dismiss = document.createElement("button");
+  dismiss.className = "icon-btn";
+  dismiss.type = "button";
+  dismiss.setAttribute("aria-label", "Dismiss");
+  dismiss.append(toastIcon("x"));
+  dismiss.addEventListener("click", close);
+  toast.append(dismiss);
+
+  toast.addEventListener("pointerenter", () => window.clearTimeout(timer));
+  toast.addEventListener("pointerleave", start);
+  toast.addEventListener("focusin", () => window.clearTimeout(timer));
+  toast.addEventListener("focusout", start);
+
+  region.append(toast);
+  if (region.children.length > MAX_TOASTS) region.firstElementChild.remove();
+  start();
 }
 
 function showInlineError(message, inlineError) {
@@ -85,8 +127,11 @@ function showInlineError(message, inlineError) {
 }
 
 export function showApiError(message, inlineError) {
-  showInlineError(message, inlineError);
-  showToast(message);
+  if (inlineError) {
+    showInlineError(message, inlineError);
+  } else {
+    showToast(message, { tone: "error" });
+  }
 }
 
 export async function requestApi(

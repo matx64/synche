@@ -17,9 +17,13 @@ Core v1 reworks the daemon end to end. The notes below cover the merged rework P
 - Live transfers and recent activity per folder, device addresses and last-seen times, in the GUI and the API.
 - Release pipeline: builds for five targets with SHA256 checksums, release notes taken from this file, and end-to-end journeys run by `scripts/e2e.sh` in CI and before a release (#96).
 - Per-user service packaging: `packaging/install.sh` installs the binary to `~/.local/bin/synche` and registers a systemd user unit on Linux or a LaunchAgent on macOS — no sudo, no system paths; `--uninstall` keeps config, data, and synced folders (#97).
-- One-command install, update and uninstall: `install.sh` (Linux, macOS) and `install.ps1` (Windows) download the latest release, verify its checksum, start Synche in the background and open the GUI signed in.
+- One-command install, update and uninstall: `install.sh` (Linux, macOS) and `install.ps1` (Windows) download the latest release, verify its checksum, start Synche in the background and open the GUI.
+- The web GUI works without signing in for the user Synche runs as. Only another device or another account on the computer needs a ticket.
+- Full-screen setup on the first visit: home folder, pairing, first folder. Settings can run it again.
+- Notifications in the web GUI for nearby devices, pairing requests, devices going online or offline, offered folders, conflicts and failed files.
 
 ### Changed
+- The Devices page updates by itself, and a paired device that has not accepted yet says so.
 - Release archives have no version in their name, and the macOS ones are `.tar.gz`. Linux binaries now run on glibc 2.31 or newer.
 - The web GUI has a new layout: a sidebar with the sync status and this device, a list pane, and a detail pane. Repositories moved into the folder they belong to.
 - The whole daemon now lives in one crate, `app`, with the `synche` binary (#76).

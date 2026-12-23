@@ -2,6 +2,7 @@ pub mod api;
 pub mod assets;
 pub mod auth;
 pub mod gui;
+pub mod owner;
 pub mod server;
 pub mod sign_in;
 pub mod sse;
@@ -50,7 +51,7 @@ pub struct HttpState {
     pub clock: Arc<dyn WallClock>,
     pub crashed: Arc<StdMutex<HashMap<u128, String>>>,
     pub git: GitCapability,
-    pub sign_in: sign_in::SignIn,
+    pub owner: owner::OwnerCheck,
 }
 
 pub use crate::supervisor::SupCommand;

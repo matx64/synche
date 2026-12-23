@@ -1,43 +1,69 @@
 import {
+  cache,
+  refreshAll,
   refreshConflicts,
   refreshDevices,
   refreshFolders,
   refreshInfo,
   refreshSettings,
+  setReachable,
 } from './main.js';
+import {
+  conflictDetected,
+  deviceDiscovered,
+  deviceFailed,
+  folderOffered,
+  itemFailed,
+  pairingRequested,
+  presenceChanged,
+} from './notify.js';
 
-const es = new EventSource('/api/events');
+const RETRY_MS = 2000;
 
-es.addEventListener('DeviceConnected', () => refreshDevices());
-es.addEventListener('DeviceDisconnected', () => refreshDevices());
-es.addEventListener('DeviceError', () => refreshDevices());
-es.addEventListener('PairingRequested', () => refreshDevices());
-es.addEventListener('PairingResolved', () => {
-  refreshDevices();
-  refreshFolders();
-});
-es.addEventListener('FolderOffered', () => refreshFolders());
-es.addEventListener('FolderStateChanged', () => refreshFolders());
-es.addEventListener('FolderActivity', () => refreshFolders());
-es.addEventListener('ItemFailed', () => refreshFolders());
-es.addEventListener('RepoStateChanged', () => refreshFolders());
-es.addEventListener('ConflictDetected', () => refreshConflicts());
-es.addEventListener('ConflictResolved', () => refreshConflicts());
-es.addEventListener('SettingsChanged', () => {
-  refreshSettings();
-  refreshFolders();
-  refreshInfo();
-});
-
-es.onerror = (error) => {
-  console.error('SSE connection error:', error);
-  reload();
+const HANDLERS = {
+  DeviceConnected: [refreshDevices, presenceChanged],
+  DeviceDisconnected: [refreshDevices, presenceChanged],
+  DeviceError: [refreshDevices, deviceFailed],
+  DeviceDiscovered: [refreshDevices, deviceDiscovered],
+  DevicesChanged: [refreshDevices],
+  PairingRequested: [refreshDevices, pairingRequested],
+  PairingResolved: [() => Promise.all([refreshDevices(), refreshFolders()])],
+  FolderOffered: [refreshFolders, folderOffered],
+  FolderStateChanged: [refreshFolders],
+  FolderActivity: [refreshFolders],
+  ItemFailed: [refreshFolders, itemFailed],
+  RepoStateChanged: [refreshFolders],
+  ConflictDetected: [refreshConflicts, conflictDetected],
+  ConflictResolved: [refreshConflicts],
+  SettingsChanged: [() => Promise.all([refreshSettings(), refreshFolders(), refreshInfo()])],
 };
 
-function reload() {
-  console.log('Server connection error. Reloading page...');
-  es.close();
-  setTimeout(() => {
-    window.location.reload();
-  }, 1000);
+let dropped = false;
+
+async function reconnected() {
+  if (!dropped) return;
+  dropped = false;
+  const version = cache.info?.version;
+  setReachable(true);
+  await refreshAll();
+  if (version && cache.info.version !== version) window.location.reload();
 }
+
+function connect() {
+  const source = new EventSource('/api/events');
+  for (const [name, [refresh, notify]] of Object.entries(HANDLERS)) {
+    source.addEventListener(name, async (event) => {
+      await refresh();
+      notify?.(JSON.parse(event.data).data);
+    });
+  }
+  source.onopen = reconnected;
+  source.onerror = () => {
+    dropped = true;
+    setReachable(false);
+    source.close();
+    window.setTimeout(connect, RETRY_MS);
+  };
+}
+
+connect();

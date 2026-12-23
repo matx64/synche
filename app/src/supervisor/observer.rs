@@ -1,7 +1,7 @@
 use super::SupDeps;
-use crate::discovery::Source;
 use crate::folder::WorktreeView;
 use crate::folder::serve::Offers;
+use crate::http::api::{devices_view, path_kind};
 use crate::http::{RepoDivergence, RepoPeer, RepoWorktree, SseEvent};
 use crate::identity::now_unix_ms;
 use crate::model::DeviceId;
@@ -16,18 +16,6 @@ pub const OBSERVER_TICK_MS: u64 = 1_000;
 pub const CONFLICT_TICKS: u32 = 5;
 const ACTIVITY_PATHS: usize = 5;
 
-fn path_kind(candidates: &[crate::discovery::book::Candidate]) -> String {
-    for candidate in candidates {
-        match candidate.source {
-            Source::Tailscale => return "tailscale".to_string(),
-            Source::LanMdns => return "lan".to_string(),
-            Source::Static => return "static".to_string(),
-            Source::LastSuccess => {}
-        }
-    }
-    "last-success".to_string()
-}
-
 pub(super) async fn observe(
     deps: SupDeps,
     offers: Arc<Offers>,
@@ -37,6 +25,8 @@ pub(super) async fn observe(
 ) {
     let mut live: HashSet<DeviceId> = HashSet::new();
     let mut errors: HashMap<DeviceId, String> = HashMap::new();
+    let mut discovered: HashSet<DeviceId> = HashSet::new();
+    let mut devices = serde_json::Value::Null;
     let mut pending: HashSet<DeviceId> = HashSet::new();
     let mut offered: HashSet<u128> = HashSet::new();
     let mut folder_state: HashMap<u128, (String, u64, Option<String>)> = HashMap::new();
@@ -54,7 +44,12 @@ pub(super) async fn observe(
         }
         tick = tick.wrapping_add(1);
         let now = now_unix_ms();
-        let connected: HashSet<DeviceId> = deps.sessions.live_keys().into_iter().collect();
+        let connected: HashSet<DeviceId> = deps
+            .sessions
+            .live_keys()
+            .into_iter()
+            .filter(|device| !deps.sessions.is_awaiting_accept(device))
+            .collect();
         for device in connected.difference(&live) {
             let candidates = book.locked().candidates(device, now);
             let _ = events
@@ -90,23 +85,17 @@ pub(super) async fn observe(
                 })
                 .ok();
         }
-        let requests: HashSet<DeviceId> = deps
-            .trust
-            .pending_requests()
-            .await
-            .into_iter()
-            .map(|request| request.key)
-            .collect();
-        for device in requests.difference(&pending) {
-            let name = deps
-                .trust
-                .device_name(device)
-                .unwrap_or_else(|| "unknown".to_string());
+        let requested = deps.trust.pending_requests().await;
+        let requests: HashSet<DeviceId> = requested.iter().map(|request| request.key).collect();
+        for request in requested {
+            if pending.contains(&request.key) {
+                continue;
+            }
             let _ = events
                 .send(SseEvent::PairingRequested {
-                    device: device_id_text(*device),
-                    name,
-                    short: short_id(device.as_bytes()),
+                    device: device_id_text(request.key),
+                    name: request.name,
+                    short: short_id(request.key.as_bytes()),
                 })
                 .ok();
         }
@@ -118,7 +107,29 @@ pub(super) async fn observe(
                 .ok();
         }
         pending = requests;
-        for offer in offers.list() {
+        let nearby = book.locked().lan_peers();
+        for peer in nearby {
+            if !discovered.insert(peer.id)
+                || deps.trust.is_trusted(&peer.id)
+                || pending.contains(&peer.id)
+            {
+                continue;
+            }
+            let _ = events
+                .send(SseEvent::DeviceDiscovered {
+                    device: device_id_text(peer.id),
+                    name: peer.name,
+                })
+                .ok();
+        }
+        let devices_now = devices_view(&deps.trust, &deps.sessions, &book, now).await;
+        if devices != devices_now {
+            devices = devices_now;
+            let _ = events.send(SseEvent::DevicesChanged {}).ok();
+        }
+        let offers_now = offers.list();
+        offered.retain(|id| offers_now.iter().any(|offer| offer.folder_id == *id));
+        for offer in offers_now {
             if offered.insert(offer.folder_id) {
                 let _ = events
                     .send(SseEvent::FolderOffered {

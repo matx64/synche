@@ -1,48 +1,13 @@
-use super::HttpState;
 use super::auth::TICKET_TTL_MS;
-use axum::{
-    Json,
-    extract::{ConnectInfo, State},
-    http::StatusCode,
-    response::{IntoResponse, Response},
-};
-use serde_json::json;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
 
 const OPENER_GRACE: Duration = Duration::from_secs(3);
 const OPENER_POLL: Duration = Duration::from_millis(50);
 const STALE_PAGE: Duration = Duration::from_millis(2 * TICKET_TTL_MS.unsigned_abs());
-const REDEEM_POLL: Duration = Duration::from_secs(1);
-
-pub type OpenPage = fn(&Path) -> Result<(), String>;
-
-pub struct SignIn {
-    bound: SocketAddr,
-    dir: PathBuf,
-    open: OpenPage,
-    last_opened_ms: Mutex<Option<i64>>,
-}
-
-impl SignIn {
-    pub fn new(bound: SocketAddr, dir: PathBuf, open: OpenPage) -> Self {
-        Self {
-            bound,
-            dir,
-            open,
-            last_opened_ms: Mutex::new(None),
-        }
-    }
-
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-}
 
 pub fn browser_addr(bound: SocketAddr) -> SocketAddr {
     let ip = match bound.ip() {
@@ -51,72 +16,6 @@ pub fn browser_addr(bound: SocketAddr) -> SocketAddr {
         ip => ip,
     };
     SocketAddr::new(ip, bound.port())
-}
-
-pub async fn request(
-    State(state): State<Arc<HttpState>>,
-    peer: Option<axum::Extension<ConnectInfo<SocketAddr>>>,
-) -> Response {
-    let local = peer.is_some_and(|peer| peer.0.0.ip().to_canonical().is_loopback());
-    let opened = if local {
-        tokio::spawn(open_signed_in(state))
-            .await
-            .map_err(|e| e.to_string())
-            .and_then(|opened| opened)
-    } else {
-        Err("the request came from another device".to_string())
-    };
-    if let Err(reason) = &opened {
-        tracing::info!("could not open a browser to sign in: {reason}");
-    }
-    let body = json!({ "opened": opened.is_ok(), "command": command_line("open --paste") });
-    (StatusCode::OK, Json(body)).into_response()
-}
-
-async fn open_signed_in(state: Arc<HttpState>) -> Result<(), String> {
-    if cfg!(windows) && state.sign_in.bound.ip().is_unspecified() {
-        return Err("another program can take the loopback address of this bind".to_string());
-    }
-    let mut last_opened_ms = state.sign_in.last_opened_ms.lock().await;
-    let now = state.clock.now_ms();
-    if last_opened_ms.is_some_and(|last| (0..TICKET_TTL_MS).contains(&(now - last))) {
-        return Ok(());
-    }
-    let ticket = state
-        .auth
-        .issue(now)
-        .ok_or("too many sign-ins are waiting")?;
-    let open = state.sign_in.open;
-    let dir = state.sign_in.dir.clone();
-    let html = page(browser_addr(state.sign_in.bound), &ticket);
-    let opened = tokio::task::spawn_blocking(move || {
-        let path = write_page(&dir, &html)?;
-        open(&path).map(|()| path.clone()).inspect_err(|_| {
-            let _ = std::fs::remove_file(&path);
-        })
-    })
-    .await
-    .map_err(|e| e.to_string())
-    .and_then(|opened| opened);
-    match opened {
-        Ok(path) => {
-            *last_opened_ms = Some(now);
-            tokio::spawn(remove_when_used(state.clone(), ticket, path));
-            Ok(())
-        }
-        Err(e) => {
-            state.auth.revoke_ticket(&ticket);
-            Err(e)
-        }
-    }
-}
-
-async fn remove_when_used(state: Arc<HttpState>, ticket: String, path: PathBuf) {
-    let deadline = Instant::now() + Duration::from_millis(TICKET_TTL_MS.unsigned_abs());
-    while Instant::now() < deadline && state.auth.ticket_live(&ticket, state.clock.now_ms()) {
-        tokio::time::sleep(REDEEM_POLL).await;
-    }
-    let _ = tokio::fs::remove_file(&path).await;
 }
 
 pub fn page_dir(data_dir: &Path) -> PathBuf {
@@ -213,31 +112,11 @@ fn opener(path: &Path) -> Result<Command, String> {
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn opener(path: &Path) -> Result<Command, String> {
-    const NO_DESKTOP: &str = "there is no desktop session";
-    if std::env::var_os("INVOCATION_ID").is_some()
-        && let Ok(output) = Command::new("systemctl")
-            .args(["--user", "show-environment"])
-            .output()
-        && output.status.success()
-    {
-        let manager = String::from_utf8_lossy(&output.stdout);
-        if manager
-            .lines()
-            .any(|line| line.starts_with("DISPLAY=") || line.starts_with("WAYLAND_DISPLAY="))
-        {
-            let mut command = Command::new("systemd-run");
-            command
-                .args(["--user", "--quiet", "--collect", "--wait"])
-                .args(["--property=KillMode=process", "--", "xdg-open"])
-                .arg(path);
-            return Ok(command);
-        }
-    }
     let desktop = ["DISPLAY", "WAYLAND_DISPLAY", "BROWSER"]
         .iter()
         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
     if !desktop {
-        return Err(NO_DESKTOP.to_string());
+        return Err("there is no desktop session".to_string());
     }
     let mut command = Command::new("xdg-open");
     command.arg(path);

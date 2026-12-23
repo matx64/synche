@@ -99,6 +99,7 @@ pub struct SessionSet {
     live: Arc<LiveSet>,
     errors: Arc<StdMutex<HashMap<DeviceId, String>>>,
     revoked: Arc<StdMutex<HashSet<DeviceId>>>,
+    awaiting: StdMutex<HashSet<DeviceId>>,
 }
 
 impl SessionSet {
@@ -113,6 +114,7 @@ impl SessionSet {
             live: LiveSet::new(),
             errors: Arc::new(StdMutex::new(HashMap::new())),
             revoked: Arc::new(StdMutex::new(HashSet::new())),
+            awaiting: StdMutex::new(HashSet::new()),
         })
     }
 
@@ -141,6 +143,19 @@ impl SessionSet {
         if let Some(session) = existing {
             session.eject_with(Close::NotTrusted);
         }
+    }
+
+    pub fn note_awaiting_accept(&self, key: &DeviceId, awaiting: bool) {
+        let mut set = self.awaiting.locked();
+        if awaiting {
+            set.insert(*key);
+        } else {
+            set.remove(key);
+        }
+    }
+
+    pub fn is_awaiting_accept(&self, key: &DeviceId) -> bool {
+        self.awaiting.locked().contains(key)
     }
 
     pub fn is_live(&self, key: &DeviceId) -> bool {

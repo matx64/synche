@@ -45,13 +45,13 @@ Synche keeps the same folders on all your devices. They connect directly to each
 
    These commands work from release 0.1.0 on. Until it is out, [build from source](docs/BUILD.md).
 
-2. The web GUI opens, signed in. To open it again later:
+2. The web GUI opens and walks you through the setup. To open it again later:
 
    ```sh
    synche open
    ```
 
-3. Do the same on a second device. Under **Devices**, click **Pair** on one and **Accept** on the other.
+3. Do the same on a second device. The setup finds it on your network. To pair later, under **Devices**, click **Pair** on one and **Accept** on the other.
 
 4. Under **Folders**, click **Add** and share the folder with the other device. Click **Sync** there to start.
 

@@ -11,13 +11,13 @@ This example synchronizes a directory named `my-project` between two devices on 
 
 ### Step 1: Run Synche on both devices
 
-The installer starts Synche on the laptop and on the desktop and opens the web GUI, signed in. If you built from source, start `synche` in a terminal. To open the GUI again on either device:
+The installer starts Synche on the laptop and on the desktop and opens the web GUI, which walks you through a short setup: home folder, pairing, first folder. You can follow it, or skip it and use the steps below. If you built from source, start `synche` in a terminal. To open the GUI again on either device:
 
 ```sh
 synche open
 ```
 
-`synche open` opens `http://127.0.0.1:42880` in your browser and signs you in. In the **Devices** view, select this device to see its id — that is the id the other device pairs with.
+`synche open` opens `http://127.0.0.1:42880` in your browser. In the **Devices** view, select this device to see its id — that is the id the other device pairs with.
 
 ### Step 2: Pair the devices
 
@@ -152,10 +152,10 @@ only. With an unspecified bind (`0.0.0.0`), the GUI is reachable via any of
 the machine's IP addresses — including VPN/Tailscale/DHCP addresses that
 appear after startup; hostnames (`machine.local`, MagicDNS) stay rejected.
 There are no user accounts: endpoints that change trust, sharing, or data —
-devices, sharing, offers, deletes, conflicts, worktrees, settings — require a
-session cookie that only **Sign in** or `synche open` can get; creating a
-folder and rescanning it are open (see [API.md](API.md)). A non-loopback bind
-has no auth and is logged as a warning.
+devices, sharing, offers, deletes, conflicts, worktrees, settings — work only
+for the user Synche runs as, or after signing in with a ticket from
+`synche open --paste`; creating a folder and rescanning it are open (see
+[API.md](API.md)). A non-loopback bind is logged as a warning.
 
 ### Running two instances on one host
 

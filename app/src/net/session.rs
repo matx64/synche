@@ -608,8 +608,17 @@ async fn exchange(
         eject = claim.ejected() => Err(eject),
     };
     let (advertised, incoming) = match pre {
-        Ok(Ok(ready)) => ready,
-        Ok(Err(end)) => return end,
+        Ok(Ok(ready)) => {
+            deps.sessions.note_awaiting_accept(remote, false);
+            ready
+        }
+        Ok(Err(end)) => {
+            if let Some(close) = end.received {
+                deps.sessions
+                    .note_awaiting_accept(remote, close == Close::PairingPending);
+            }
+            return end;
+        }
         Err(close) => {
             rt.close_signal.signal(close);
             let deadline = *rt.closing_at.get_or_init(|| Instant::now() + CLOSE_DRAIN);
