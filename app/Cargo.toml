@@ -25,14 +25,14 @@ blake3 = "1"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 toml_edit = "0.25"
 unicode-normalization = "0.1"
-ed25519-dalek = { version = "2", default-features = false, features = ["std", "fast"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["alloc", "fast"] }
 thiserror = "2"
 getrandom = "0.4"
 async-trait = "0.1.89"
 toml = { version = "1", features = ["serde"] }
 dirs = "7"
 clap = { version = "4.6", features = ["derive"] }
-iroh = { version = "1.6", default-features = false, features = ["tls-ring", "fast-apple-datapath"] }
+iroh = { version = "1.7", default-features = false, features = ["tls-ring", "fast-apple-datapath"] }
 iroh-mdns-address-lookup = "0.6.1"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
