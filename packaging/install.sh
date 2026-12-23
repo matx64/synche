@@ -66,7 +66,7 @@ summary() {
     echo "$("$bin_path" --version) installed."
     echo "  binary:   $bin_path"
     if [ "$service" -eq 0 ]; then
-        echo "  service:  none (no systemd user session here); start Synche with \`$command_name\`"
+        echo "  service:  none (no systemd user session here); start Synche with \`$command_name\`, or restart it if it is running"
     elif [ "$os" = linux ]; then
         echo "  service:  synche.service (starts at login)"
         echo "  output:   journalctl --user -u synche"
@@ -109,7 +109,6 @@ sign_in() {
 install_binary() {
     [ -f "$binary" ] || die "binary not found: $binary"
     mkdir -p "$bin_dir"
-    [ ! -f "$bin_path" ] || updating=1
     tmp_bin=$bin_dir/.synche.install.$$
     cp "$binary" "$tmp_bin"
     chmod 0755 "$tmp_bin"
@@ -129,6 +128,7 @@ install_linux() {
         || die "missing $script_dir/systemd/synche.service (run from a Synche checkout)"
     unit_dir=$config_dir/systemd/user
     unit_path=$unit_dir/synche.service
+    ! systemctl --user is-active --quiet synche.service || updating=1
     install_binary
     mkdir -p "$unit_dir"
     cp "$script_dir/systemd/synche.service" "$unit_path"
@@ -152,7 +152,9 @@ install_macos() {
         -e "s|__SYNCHE_LOG_DIR__|$log_dir|g" \
         "$script_dir/launchd/dev.synche.plist" > "$agents_dir/dev.synche.plist"
     uid=$(id -u)
-    launchctl bootout "gui/$uid/dev.synche" >/dev/null 2>&1 || true
+    if launchctl bootout "gui/$uid/dev.synche" >/dev/null 2>&1; then
+        updating=1
+    fi
     tries=0
     until launchctl bootstrap "gui/$uid" "$agents_dir/dev.synche.plist" 2>/dev/null; do
         tries=$((tries + 1))

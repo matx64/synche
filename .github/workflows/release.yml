@@ -94,7 +94,7 @@ jobs:
       - name: Prepare package for release
         run: |
           set -e
-          RELEASE_DIR="synche-${{ github.ref_name }}-${{ matrix.target }}"
+          RELEASE_DIR="synche-${GITHUB_REF_NAME//\//-}-${{ matrix.target }}"
 
           mkdir -p "$RELEASE_DIR"
 
@@ -106,7 +106,7 @@ jobs:
           cp -r packaging "$RELEASE_DIR/packaging"
 
           if [ "${{ matrix.os }}" = "windows-latest" ]; then
-            tar -a -c -f "${{ matrix.archive_name }}" "$RELEASE_DIR"
+            7z a "${{ matrix.archive_name }}" "$RELEASE_DIR"
           else
             tar -czf "${{ matrix.archive_name }}" "$RELEASE_DIR"
           fi
@@ -176,20 +176,27 @@ jobs:
           Start-Process python -ArgumentList '-m', 'http.server', '8099', '--bind', '127.0.0.1', '--directory', 'assets' -WindowStyle Hidden
           Start-Sleep 3
           $bin = "$env:LOCALAPPDATA\Programs\Synche\synche.exe"
-          foreach ($round in 'install', 'update') {
+          tar.exe -xf assets/synche-windows-x86_64.zip
+          Set-Location (Get-ChildItem -Directory synche-*-windows-msvc).FullName
+          foreach ($round in 'install', 'update', 'local binary') {
             Write-Host "== $round"
-            (Invoke-WebRequest -UseBasicParsing "$env:SYNCHE_DOWNLOAD_URL/install.ps1" -OutFile install.ps1)
-            Get-Content install.ps1 -Raw | Invoke-Expression
+            if ($round -eq 'local binary') {
+              powershell -ExecutionPolicy Bypass -File packaging\install.ps1 synche.exe
+            } else {
+              powershell -ExecutionPolicy Restricted -Command "irm $env:SYNCHE_DOWNLOAD_URL/install.ps1 | iex"
+            }
+            if ($LASTEXITCODE -ne 0) { throw "$round failed" }
+            $info = $null
             for ($try = 0; $try -lt 15; $try++) {
               Start-Sleep 1
-              try { $info = Invoke-RestMethod http://127.0.0.1:42880/api/info; break } catch { $info = $null }
+              try { $info = Invoke-RestMethod http://127.0.0.1:42880/api/info; break } catch { }
             }
             if (-not $info) { throw 'Synche does not answer after the install' }
             $info
           }
           $path = [Environment]::GetEnvironmentVariable('Path', 'User')
           if ($path -notlike '*Programs\Synche*') { throw 'not on the user PATH' }
-          & ([scriptblock]::Create((Get-Content install.ps1 -Raw))) -Uninstall
+          & ([scriptblock]::Create((irm "$env:SYNCHE_DOWNLOAD_URL/install.ps1"))) -Uninstall
           if (Test-Path $bin) { throw 'the binary is still there' }
           if (Get-Process synche -ErrorAction SilentlyContinue) { throw 'Synche still runs' }
         shell: powershell

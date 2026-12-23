@@ -1,8 +1,11 @@
 param([string]$Binary, [switch]$Uninstall)
 
+function Get-Installed($BinPath) {
+    Get-Process synche -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $BinPath }
+}
+
 function Stop-Synche($BinPath) {
-    Get-Process synche -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -eq $BinPath } |
+    Get-Installed $BinPath |
         ForEach-Object { Stop-Process -Id $_.Id -Force; $_.WaitForExit() }
 }
 
@@ -28,10 +31,13 @@ function Get-Release($Dir) {
     Invoke-WebRequest -UseBasicParsing "$url/$archive" -OutFile $zip
     Invoke-WebRequest -UseBasicParsing "$url/$archive.sha256" -OutFile "$zip.sha256"
     $expected = ((Get-Content "$zip.sha256" -Raw).Trim() -split '\s+')[0]
-    if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    $actual = [BitConverter]::ToString($sha.ComputeHash([IO.File]::ReadAllBytes($zip))) -replace '-'
+    if ($actual -ne $expected) {
         throw "checksum mismatch for $archive"
     }
-    Expand-Archive $zip -DestinationPath $Dir
+    & "$env:SystemRoot\System32\tar.exe" -xf $zip -C $Dir
+    if ($LASTEXITCODE -ne 0) { throw "could not extract $archive" }
     (Get-ChildItem $Dir -Recurse -Filter synche.exe | Select-Object -First 1).FullName
 }
 
@@ -42,13 +48,18 @@ function Install-Synche($Binary) {
     $temp = Join-Path ([IO.Path]::GetTempPath()) "synche-install-$PID"
     New-Item -ItemType Directory -Force $temp | Out-Null
     try {
-        if (-not $Binary) { $Binary = Get-Release $temp }
+        if ($Binary) {
+            $Binary = (Resolve-Path -LiteralPath $Binary).ProviderPath
+        } else {
+            $Binary = Get-Release $temp
+        }
         $version = & $Binary --version
         if ($LASTEXITCODE -ne 0) { throw "$Binary does not run on this system" }
-        $updating = Test-Path $binPath
-        Stop-Synche $binPath
         New-Item -ItemType Directory -Force $binDir | Out-Null
-        Copy-Item $Binary $binPath -Force
+        Copy-Item -LiteralPath $Binary "$binPath.new" -Force
+        $updating = [bool](Get-Installed $binPath)
+        Stop-Synche $binPath
+        Move-Item "$binPath.new" $binPath -Force
     } finally {
         Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -59,6 +70,10 @@ function Install-Synche($Binary) {
     $launch = "`"$env:SystemRoot\System32\conhost.exe`" --headless `"$binPath`""
     Set-ItemProperty $runKey -Name Synche -Value $launch
     Start-Process "$env:SystemRoot\System32\conhost.exe" -ArgumentList '--headless', "`"$binPath`""
+    Start-Sleep -Seconds 2
+    if (-not (Get-Installed $binPath)) {
+        throw "Synche was installed but does not stay up; is another copy running? Logs: $env:APPDATA\synche\logs"
+    }
 
     Write-Host ""
     Write-Host "$version installed."
@@ -72,9 +87,9 @@ function Install-Synche($Binary) {
     if (-not $updating -and [Environment]::UserInteractive -and -not $env:CI) {
         Write-Host "Opening the web GUI, signed in."
         for ($try = 0; $try -lt 15; $try++) {
+            & $binPath open
+            if ($LASTEXITCODE -eq 0) { return }
             Start-Sleep -Seconds 1
-            $open = Start-Process $binPath -ArgumentList 'open' -NoNewWindow -Wait -PassThru
-            if ($open.ExitCode -eq 0) { return }
         }
     }
     Write-Host "Sign in to the web GUI:  synche open"

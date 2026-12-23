@@ -446,13 +446,10 @@ async fn batch_refused_by_guard_failure(sim: &mut Sim) -> Expect {
         .await
         .expect("purge");
     sim.write(0, "n", "sent while the folder row is gone");
-    for _ in 0..200 {
-        if matches!(sim.state(1), FolderStateKind::Paused(_)) {
-            break;
-        }
-        sim.run_for(100).await;
-    }
-    assert!(matches!(sim.state(1), FolderStateKind::Paused(_)));
+    sim.until("the folder paused", || {
+        matches!(sim.state(1), FolderStateKind::Paused(_))
+    })
+    .await;
     sim.running(1)
         .store
         .upsert_folder(&row)
@@ -477,13 +474,10 @@ async fn batch_commit_failure_pauses_exchange(sim: &mut Sim) -> Expect {
     .await
     .expect("trigger on");
     sim.write(0, "n", "written while commits fail");
-    for _ in 0..200 {
-        if matches!(sim.state(1), FolderStateKind::Paused(_)) {
-            break;
-        }
-        sim.run_for(100).await;
-    }
-    assert!(matches!(sim.state(1), FolderStateKind::Paused(_)));
+    sim.until("the folder paused", || {
+        matches!(sim.state(1), FolderStateKind::Paused(_))
+    })
+    .await;
     sqlx::query("DROP TRIGGER block_progress")
         .execute(sim.running(1).store.test_pool())
         .await
