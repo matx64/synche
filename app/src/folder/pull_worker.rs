@@ -1,8 +1,10 @@
+use crate::folder::activity::Transfer;
 use crate::folder::commit;
 use crate::folder::needs::NeedRow;
 use crate::folder::{
     FolderCtx, FolderMsg, FolderRegistry, PULL_PER_PEER_CAP, PULL_WORKER_CAP, Puller,
 };
+use crate::identity::now_unix_ms;
 use crate::model::{DeviceId, FolderId};
 use crate::net::link::Link;
 use crate::net::registry::SessionSet;
@@ -211,8 +213,16 @@ async fn fetch(state: &WorkerState, ctx: &Arc<FolderCtx>, job: &Job) -> Result<P
         let Some(link) = state.sessions.link(&peer) else {
             continue;
         };
+        let transfer = ctx.activity.start(Transfer {
+            path: job.need.path.as_str().to_string(),
+            device: peer,
+            at_ms: now_unix_ms(),
+        });
         match pull_once(link.as_ref(), job, &hash, &tmp, &part).await {
-            Ok(()) => return Ok(part),
+            Ok(()) => {
+                transfer.received(now_unix_ms());
+                return Ok(part);
+            }
             Err(PullError::NotAvailable) => {
                 state.skips.locked().insert((job.folder, hash, peer));
             }

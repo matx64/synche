@@ -66,8 +66,7 @@ pub enum SseEvent {
         folder: String,
         pulls: u32,
         paths: Vec<String>,
-        bytes_done: u64,
-        bytes_total: u64,
+        pending: u64,
     },
     ItemFailed {
         folder: String,

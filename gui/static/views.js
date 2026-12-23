@@ -12,6 +12,8 @@ export function escapeHtml(value) {
   );
 }
 
+const e = escapeHtml;
+
 export function shortId(id) {
   const text = String(id ?? "");
   if (text.length <= 13) {
@@ -20,261 +22,488 @@ export function shortId(id) {
   return `${text.slice(0, 8)}…${text.slice(-4)}`;
 }
 
-function plural(count, word) {
+export function plural(count, word) {
   return `${count} ${word}${count === 1 ? "" : "s"}`;
 }
 
 function basename(path) {
   const text = String(path ?? "");
-  const i = text.lastIndexOf("/");
-  return i >= 0 ? text.slice(i + 1) : text;
+  return text.slice(text.lastIndexOf("/") + 1);
 }
 
 function nameOrShort(name, id) {
   return name || shortId(id);
 }
 
-const ICON_PATHS = {
-  "arrow-down": '<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>',
-  "arrow-up": '<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>',
-  x: '<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
-};
-
-function icon(name, size = 12) {
-  return `<svg fill="none" height="${size}" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" viewBox="0 0 24 24" width="${size}" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">${ICON_PATHS[name]}</svg>`;
+function icon(name) {
+  return `<svg class="icon" aria-hidden="true"><use href="#i-${name}" /></svg>`;
 }
 
-function aheadBehind(ahead, behind) {
-  return `<span class="mono ahead-behind" role="img" aria-label="${Number(ahead)} ahead, ${Number(behind)} behind" title="ahead, behind"><span class="ab">${icon("arrow-up")}${escapeHtml(ahead)}</span><span class="ab">${icon("arrow-down")}${escapeHtml(behind)}</span></span>`;
+function age(ms) {
+  const seconds = Math.max(0, (Date.now() - ms) / 1000);
+  if (seconds < 60) return "now";
+  if (seconds < 3600) return `${Math.floor(seconds / 60)}m`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)}h`;
+  return `${Math.floor(seconds / 86400)}d`;
 }
 
-function pill(kind, label) {
-  return `<span class="pill pill-${kind}">${escapeHtml(label)}</span>`;
+function seenText(device) {
+  if (device.connected) return "online";
+  if (!device.last_seen) return "not seen yet";
+  const seen = new Date(device.last_seen);
+  const today = seen.toDateString() === new Date().toDateString();
+  return today
+    ? `seen ${seen.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`
+    : `seen ${seen.toLocaleDateString([], { month: "short", day: "numeric" })}`;
 }
 
-function devicePill(device) {
-  if (device.error) {
-    return pill("danger", device.error);
-  }
-  return device.connected
-    ? pill("sync", "Connected")
-    : pill("muted", "Disconnected");
+function status(tone, text) {
+  return `<span class="status" data-tone="${tone}">${tone === "plain" ? "" : '<span class="dot"></span>'}${e(text)}</span>`;
 }
 
-function folderStatePill(state) {
-  const text = String(state ?? "");
-  if (text.startsWith("error")) {
-    return pill("danger", text);
-  }
-  if (text === "active") {
-    return pill("sync", "active");
-  }
-  return pill("muted", text);
+function deviceStatus(device) {
+  if (device.error) return status("danger", device.error);
+  return status(device.connected ? "sync" : "muted", seenText(device));
 }
 
-export function deviceRow(device) {
-  const path = device.path
-    ? `<span class="row-meta">via ${escapeHtml(device.path)}</span>`
-    : "";
-  return `<div class="list-item">
-    <div class="row-main">
-      <span class="row-title"><span class="item-name">${escapeHtml(device.name)}</span>${devicePill(device)}</span>
-      <span class="row-meta mono" title="${escapeHtml(device.id)}">${escapeHtml(device.short)}<span class="sr-only">${escapeHtml(device.id)}</span></span>
-      ${path}
-    </div>
-    <div class="row-actions">
-      <button class="btn btn-danger-soft btn-sm" data-action="revoke-device" data-device-id="${escapeHtml(device.id)}" data-device-name="${escapeHtml(device.name)}" type="button">Revoke</button>
-    </div>
-  </div>`;
-}
-
-export function pendingRow(request) {
-  return `<div class="list-item">
-    <div class="row-main">
-      <span class="row-title">${escapeHtml(request.name)}</span>
-      <span class="row-meta mono">${escapeHtml(request.short)}</span>
-    </div>
-    <div class="row-actions">
-      <button class="btn btn-primary btn-sm" data-action="accept-device" data-device-id="${escapeHtml(request.id)}" type="button">Accept</button>
-      <button class="btn btn-ghost btn-sm" data-action="reject-device" data-device-id="${escapeHtml(request.id)}" type="button">Reject</button>
-    </div>
-  </div>`;
-}
-
-export function nearbyRow(peer) {
-  const addr = peer.addr ? ` · ${escapeHtml(peer.addr)}` : "";
-  return `<div class="list-item">
-    <div class="row-main">
-      <span class="row-title">${escapeHtml(peer.name)}</span>
-      <span class="row-meta mono">${escapeHtml(peer.short)}${addr}</span>
-    </div>
-    <div class="row-actions">
-      <button class="btn btn-ghost btn-sm" data-action="pair-nearby" data-device-id="${escapeHtml(peer.id)}" data-device-name="${escapeHtml(peer.name)}" type="button">Pair</button>
-    </div>
-  </div>`;
-}
-
-export function offerRow(offer) {
-  return `<div class="list-item">
-    <div class="row-main">
-      <span class="row-title">${escapeHtml(offer.name)}</span>
-      <span class="row-meta">offered by <span class="mono">${escapeHtml(shortId(offer.from))}</span></span>
-    </div>
-    <div class="row-actions">
-      <button class="btn btn-primary btn-sm" data-action="accept-offer" data-folder-id="${escapeHtml(offer.id)}" data-offer-name="${escapeHtml(offer.name)}" data-offer-from="${escapeHtml(offer.from)}" type="button">Review offer</button>
-    </div>
-  </div>`;
-}
-
-function worktreeToggle(worktree, folderId) {
-  if (worktree.state !== "synced" && worktree.state !== "local") {
-    return "";
-  }
-  const local = worktree.state === "local";
-  return `<button class="btn btn-ghost btn-sm" data-action="toggle-worktree-local" data-folder-id="${escapeHtml(folderId)}" data-worktree-path="${escapeHtml(worktree.path)}" data-worktree-local="${local ? "false" : "true"}" type="button">${local ? "Publish" : "Local only"}</button>`;
-}
-
-function worktreeLine(worktree, folderId) {
-  const note = worktree.note ? ` title="${escapeHtml(worktree.note)}"` : "";
-  const head = worktree.head ? ` · ${escapeHtml(worktree.head)}` : "";
-  return `<div class="repo-line wrap"${note}><code>${escapeHtml(worktree.path)}</code><span>${escapeHtml(worktree.state)}${head}</span>${worktreeToggle(worktree, folderId)}</div>`;
-}
-
-function repoCard(repo, folderId) {
-  const head = repo.head
-    ? `<span class="chip mono">${escapeHtml(repo.head)}</span>`
-    : "";
-  const dirty =
-    repo.dirty === true
-      ? `<span class="chip chip-dirty">dirty</span>`
-      : repo.dirty === false
-        ? `<span class="chip">clean</span>`
-        : "";
-  const peers = (repo.peers || [])
-    .map(
-      (peer) =>
-        `<div class="repo-line"><span>${escapeHtml(nameOrShort(peer.name, peer.device))}</span>${aheadBehind(peer.ahead, peer.behind)}</div>`,
-    )
-    .join("");
-  const diverged = (repo.diverged || [])
-    .map(
-      (row) =>
-        `<div class="repo-line diverged"><span>${escapeHtml(nameOrShort(row.name, row.device))} · ${escapeHtml(row.branch)}</span>${aheadBehind(row.ahead, row.behind)}</div>`,
-    )
-    .join("");
-  const worktrees = (repo.worktrees || [])
-    .map((worktree) => worktreeLine(worktree, folderId))
-    .join("");
-  return `<div class="repo-card">
-    <div class="repo-head"><code>${escapeHtml(repo.path)}</code>${head}${dirty}</div>
-    ${peers}
-    ${diverged}
-    ${worktrees}
-  </div>`;
-}
-
-export function repoGroup(folder) {
-  const repos = folder.repos || [];
-  if (repos.length === 0) {
-    return "";
-  }
-  return `<section class="card repo-group">
-    <h3>${escapeHtml(folder.name)}</h3>
-    ${repos.map((repo) => repoCard(repo, folder.id)).join("")}
+function section(title, note, body, action = "") {
+  return `<section class="block">
+    <header class="block-head"><h3>${e(title)}</h3>${note ? `<span>${e(note)}</span>` : ""}${action}</header>
+    ${body}
   </section>`;
 }
 
-export function folderCard(folder, candidates, hasDevices) {
-  const warning = folder.warning
-    ? `<p class="notice">${escapeHtml(folder.warning)}</p>`
-    : "";
-  const shares = folder.shares || [];
-  const chips = shares
-    .map(
-      (share) =>
-        `<span class="share-chip"><span>${escapeHtml(share.name || share.short)}</span><button class="share-x" data-action="unshare-folder" data-folder-id="${escapeHtml(folder.id)}" data-device-id="${escapeHtml(share.id)}" aria-label="Stop sharing with ${escapeHtml(share.name || share.short)}" type="button">${icon("x")}</button></span>`,
-    )
-    .join("");
-  const shareForm = candidates.length
-    ? `<form class="share-form" data-share-form data-folder-id="${escapeHtml(folder.id)}">
-        <select aria-label="Device to share with" name="device">${candidates
-          .map(
-            (device) =>
-              `<option value="${escapeHtml(device.id)}">${escapeHtml(device.name)} (${escapeHtml(device.short)})</option>`,
-          )
-          .join("")}</select>
-        <button class="btn btn-ghost btn-sm" type="submit">Share</button>
-      </form>`
-    : `<p class="row-meta">${hasDevices ? "All paired devices have this folder." : "Pair a device to share this folder."}</p>`;
-  const adopt = String(folder.state || "").startsWith("paused")
-    ? `<button class="btn btn-ghost btn-sm" data-action="adopt-folder" data-folder-id="${escapeHtml(folder.id)}" type="button">Re-adopt</button>`
-    : "";
-  const counts = `${plural(folder.items, "item")} · ${plural(folder.needs, "need")} · ${plural(folder.errors, "error")}`;
-  return `<details class="folder-item" data-folder-id="${escapeHtml(folder.id)}">
-    <summary>
-      <span class="row-title"><span class="item-name">${escapeHtml(folder.name)}</span>${folderStatePill(folder.state)}</span>
-      <span class="row-meta">${counts}</span>
-    </summary>
-    ${warning}
-    <div class="folder-body">
-      <div class="folder-section">
-        <h4>Shared with</h4>
-        ${chips ? `<div class="share-chips">${chips}</div>` : `<p class="row-meta">Not shared with any device.</p>`}
-        ${shareForm}
-      </div>
-      <div class="folder-section">
-        <h4>Errors</h4>
-        <div class="folder-errors" data-errors-for="${escapeHtml(folder.id)}">Loading errors.</div>
-      </div>
-      <div class="row-actions">
-        <button class="btn btn-ghost btn-sm" data-action="rescan-folder" data-folder-id="${escapeHtml(folder.id)}" type="button">Rescan</button>
-        ${adopt}
-        <button class="btn btn-ghost btn-sm" data-action="clear-vouches" data-folder-id="${escapeHtml(folder.id)}" data-folder-name="${escapeHtml(folder.name)}" type="button">Clear vouches</button>
-        <button class="btn btn-danger-soft btn-sm" data-action="remove-folder" data-folder-id="${escapeHtml(folder.id)}" data-folder-name="${escapeHtml(folder.name)}" type="button">Stop syncing</button>
-      </div>
-    </div>
-  </details>`;
+function table(rows) {
+  return `<div class="table">${rows.join("")}</div>`;
 }
 
-export function conflictRow(conflict) {
-  return `<div class="list-item">
-    <div class="row-main">
-      <span class="row-title">${escapeHtml(basename(conflict.origin_path))}</span>
-      <span class="row-meta">${escapeHtml(conflict.folder)}</span>
-      <span class="row-meta mono">${escapeHtml(conflict.copy_path)}</span>
-    </div>
-    <div class="row-actions">
-      <button class="btn btn-ghost btn-sm" data-action="resolve-conflict" data-resolve="keep-mine" data-folder-id="${escapeHtml(conflict.folder_id)}" data-conflict="${escapeHtml(conflict.copy_path)}" type="button">Keep current</button>
-      <button class="btn btn-primary btn-sm" data-action="resolve-conflict" data-resolve="keep-theirs" data-folder-id="${escapeHtml(conflict.folder_id)}" data-conflict="${escapeHtml(conflict.copy_path)}" type="button">Use this copy</button>
-    </div>
+function emptyState(text) {
+  return `<p class="empty-state">${e(text)}</p>`;
+}
+
+function notice(tone, name, body, action = "") {
+  return `<div class="banner" data-tone="${tone}">${icon(name)}<p>${body}</p>${action}</div>`;
+}
+
+function detailHead({ back, tile, title, subtitle, actions }) {
+  return `<header class="detail-head">
+    <a class="icon-btn back" href="#${back}" aria-label="Back to ${back}">${icon("arrow-left")}</a>
+    <span class="tile">${icon(tile)}</span>
+    <div class="detail-title"><h2>${e(title)}</h2><p class="mono">${e(subtitle)}</p></div>
+    <div class="detail-actions">${actions}</div>
+  </header>`;
+}
+
+export function folderStatus(folder, conflicts, online) {
+  const state = String(folder.state ?? "");
+  const own = conflicts.filter((row) => row.folder_id === folder.id).length;
+  const active = folder.activity.active.length;
+  const receiving = Math.max(active, folder.pending);
+  if (state.startsWith("error")) return { tone: "danger", text: "Stopped by an error" };
+  if (state.startsWith("paused")) return { tone: "danger", text: "Paused" };
+  if (active > 0 || (folder.pending > 0 && folder.shares.some((share) => online.has(share.id)))) {
+    return { tone: "sync", text: `Receiving ${plural(receiving, "file")}`, receiving };
+  }
+  if (folder.errors > 0) {
+    return { tone: "danger", text: plural(folder.errors, "failed file") };
+  }
+  if (own > 0) return { tone: "conflict", text: plural(own, "conflict") };
+  if (folder.pending > 0) {
+    return { tone: "muted", text: `Waiting for ${plural(folder.pending, "file")}` };
+  }
+  if (state === "scanning") return { tone: "muted", text: "Scanning" };
+  return { tone: "plain", text: "Up to date" };
+}
+
+function listLink({ href, iconName, name, meta, side, selected }) {
+  return `<a class="list-row" href="#${e(href)}"${selected ? ' aria-current="true"' : ""}>
+    ${icon(iconName)}
+    <span class="list-main"><strong>${e(name)}</strong>${meta}</span>
+    <span class="list-side">${e(side)}</span>
+  </a>`;
+}
+
+function listOffer({ iconName, name, meta, actions }) {
+  return `<div class="list-row list-row-idle">
+    ${icon(iconName)}
+    <span class="list-main"><span>${e(name)}</span><span class="status">${meta}</span></span>
+    <span class="list-actions">${actions}</span>
   </div>`;
 }
 
-export function errorBlock(data) {
-  const items = (data && data.items) || [];
-  const failed = (data && data.failed_needs) || [];
-  const lines = [
-    ...items.map(
-      (row) =>
-        `<div class="error-line"><span class="mono">${escapeHtml(row.path)}</span><span class="error-text">${escapeHtml(row.error)}</span></div>`,
-    ),
-    ...failed.map(
-      (row) =>
-        `<div class="error-line"><span class="mono">${escapeHtml(row.path)}</span><span class="error-text">${escapeHtml(row.error)}</span><span class="muted">${plural(row.attempts, "attempt")}</span></div>`,
-    ),
+function listGroup(title, rows) {
+  return `<h3 class="list-group">${e(title)}</h3>${rows.join("")}`;
+}
+
+export function folderList({ folders, offers, devices, conflicts, selected }) {
+  const online = onlineSet(devices);
+  const rows = folders.map((folder) => {
+    const { tone, text } = folderStatus(folder, conflicts, online);
+    return listLink({
+      href: `folders/${folder.id}`,
+      iconName: "folder",
+      name: folder.name,
+      meta: status(tone, text),
+      side: folder.shares.length ? plural(folder.shares.length + 1, "device") : "not shared",
+      selected: folder.id === selected,
+    });
+  });
+  const offered = offers.map((offer) => {
+    const from = devices.find((device) => device.id === offer.from);
+    return listOffer({
+      iconName: "folder",
+      name: offer.name,
+      meta: `on ${e(from ? from.name : shortId(offer.from))}`,
+      actions: `<button class="btn btn-sync" data-action="accept-offer" data-folder-id="${e(offer.id)}" data-offer-name="${e(offer.name)}" data-offer-from="${e(from ? from.name : shortId(offer.from))}" type="button">${icon("plus")}Sync</button>`,
+    });
+  });
+  return [
+    rows.length ? rows.join("") : emptyState("No folders yet. Add one to start syncing."),
+    offered.length ? listGroup("Available from peers", offered) : "",
+  ].join("");
+}
+
+export function onlineSet(devices) {
+  return new Set(devices.filter((device) => device.connected).map((device) => device.id));
+}
+
+export function activityRow(row, folderName = "") {
+  const from = nameOrShort(row.name, row.device);
+  const path = folderName ? `${folderName}/${row.path}` : row.path;
+  return `<div class="table-row activity-row">
+    ${icon(row.live ? "download" : "check")}
+    <span class="mono grow" title="${e(path)}">${e(path)}</span>
+    <span class="cell-note">${row.live ? "Receiving from" : "From"} ${e(from)}</span>
+    <span class="mono cell-time">${row.live ? "now" : e(age(row.at))}</span>
+  </div>`;
+}
+
+export function activityRows(folder) {
+  return [
+    ...folder.activity.active.map((row) => ({ ...row, live: true })),
+    ...folder.activity.recent,
   ];
-  return lines.length
-    ? lines.join("")
-    : `<p class="muted">No item errors.</p>`;
+}
+
+function shareRow(share, folder, devices) {
+  const device = devices.find((row) => row.id === share.id);
+  const name = share.name || share.short;
+  return `<div class="table-row device-row">
+    ${icon("laptop")}
+    <strong class="grow">${e(name)}</strong>
+    <span class="mono cell-addr">${e(device?.addr ?? "")}</span>
+    <span class="mono cell-id" title="${e(share.id)}">${e(shortId(share.id))}</span>
+    ${device ? deviceStatus(device) : status("muted", "not paired")}
+    <button class="icon-btn" data-action="unshare-folder" data-folder-id="${e(folder.id)}" data-device-id="${e(share.id)}" aria-label="Stop sharing with ${e(name)}" title="Stop sharing" type="button">${icon("x")}</button>
+  </div>`;
+}
+
+function errorRows(errors) {
+  const byPath = new Map([...errors.items, ...errors.failed_needs].map((row) => [row.path, row]));
+  return [...byPath.values()].map(
+    (row) => `<div class="table-row error-row">
+      ${icon("alert")}
+      <span class="mono grow" title="${e(row.path)}">${e(row.path)}</span>
+      <span class="cell-note">${e(row.error)}${row.attempts ? ` · ${plural(row.attempts, "attempt")}` : ""}</span>
+    </div>`,
+  );
+}
+
+function receivingBanner(folder) {
+  const [first, ...rest] = folder.activity.active;
+  if (!first) return "";
+  const more = rest.length ? ` and ${plural(rest.length, "more file")}` : "";
+  return notice(
+    "sync",
+    "download",
+    `<strong>Receiving</strong> <code>${e(first.path)}</code> <span>from ${e(nameOrShort(first.name, first.device))}${more}</span>`,
+  );
+}
+
+function stateBanner(folder) {
+  const state = String(folder.state ?? "");
+  if (state.startsWith("error")) return notice("danger", "alert", e(state));
+  if (!state.startsWith("paused")) return "";
+  return notice(
+    "danger",
+    "alert",
+    `<strong>Paused</strong> <span>${e(state.replace(/^paused:?\s*/, ""))}</span>`,
+    `<button class="btn btn-ghost" data-action="adopt-folder" data-folder-id="${e(folder.id)}" type="button">Re-adopt</button>`,
+  );
+}
+
+export function folderDetail({ folder, devices, conflicts, info, settings, errors }) {
+  const own = conflicts.filter((row) => row.folder_id === folder.id);
+  const home = settings ? settings.home_text : "";
+  const separator = home.includes("\\") ? "\\" : "/";
+  const rows = activityRows(folder);
+  const repos = folder.repos || [];
+  const canShare = devices.some(
+    (device) => !folder.shares.some((share) => share.id === device.id),
+  );
+  const self = `<div class="table-row device-row">
+    ${icon("laptop")}
+    <strong class="grow">${e(info?.device_name)}</strong>
+    <span class="mono cell-addr">${e(info?.addr ?? "")}</span>
+    <span class="mono cell-id" title="${e(info?.device)}">${e(shortId(info?.device))}</span>
+    ${status("sync", "this device")}
+    <span class="icon-btn" aria-hidden="true"></span>
+  </div>`;
+  const shareButton = canShare
+    ? `<button class="btn btn-ghost" data-action="open-share" data-folder-id="${e(folder.id)}" type="button">${icon("plus")}Share</button>`
+    : "";
+  return `${detailHead({
+    back: "folders",
+    tile: "folder",
+    title: folder.name,
+    subtitle: home ? `${home}${separator}${folder.name}` : "",
+    actions: `<button class="icon-btn" data-action="rescan-folder" data-folder-id="${e(folder.id)}" aria-label="Rescan ${e(folder.name)}" title="Rescan" type="button">${icon("refresh")}</button>
+      <button class="btn btn-danger-soft" data-action="remove-folder" data-folder-id="${e(folder.id)}" data-folder-name="${e(folder.name)}" type="button">${icon("x")}Stop syncing</button>`,
+  })}
+  <div class="detail-body">
+    ${stateBanner(folder)}
+    ${folder.warning ? notice("muted", "alert", e(folder.warning)) : ""}
+    ${receivingBanner(folder)}
+    ${own.length ? notice("conflict", "alert", `<strong>${plural(own.length, "conflict")}</strong> <span>Both versions are kept until you pick one.</span>`, '<a class="btn btn-ghost" href="#conflicts">Resolve</a>') : ""}
+    ${folder.errors > 0 && errors ? section("Failed files", plural(folder.errors, "file"), table(errorRows(errors))) : ""}
+    ${section(
+      "Shared with",
+      folder.shares.length ? plural(folder.shares.length + 1, "device") : "not shared yet",
+      table([self, ...folder.shares.map((share) => shareRow(share, folder, devices))]),
+      shareButton,
+    )}
+    ${repos.length ? section("Repositories", String(repos.length), table(repos.map((repo) => repoRow(repo, folder.id)))) : ""}
+    ${section(
+      "Recent activity",
+      "this session",
+      rows.length
+        ? table(rows.slice(0, 10).map((row) => activityRow(row)))
+        : emptyState("No files received this session."),
+    )}
+    <div class="note">${icon("branch")}<p>${gitNote(info)}</p></div>
+    <div class="maintenance"><p>Folder records from other devices look wrong?</p><button class="btn btn-ghost" data-action="clear-vouches" data-folder-id="${e(folder.id)}" data-folder-name="${e(folder.name)}" type="button">Clear vouches</button></div>
+  </div>`;
+}
+
+function gitNote(info) {
+  if (info && !info.git.supported) {
+    return "<strong>Git sync is off.</strong> It needs git 2.48 or newer. Files still sync and .git/ is left alone.";
+  }
+  return "<strong>Git aware.</strong> .gitignore rules apply. Commits and branches sync through git, and .git/ is never copied.";
+}
+
+function aheadBehind(ahead, behind) {
+  return `<span class="mono ahead-behind" role="img" aria-label="${Number(ahead)} ahead, ${Number(behind)} behind" title="ahead, behind">${icon("arrow-up")}${e(ahead)}${icon("arrow-down")}${e(behind)}</span>`;
+}
+
+function repoLine(tone, label, side) {
+  return `<div class="repo-line" data-tone="${tone}"><span>${label}</span>${side}</div>`;
+}
+
+function worktreeLine(worktree, folderId) {
+  const local = worktree.state === "local";
+  const toggle =
+    local || worktree.state === "synced"
+      ? `<button class="btn btn-ghost" data-action="toggle-worktree-local" data-folder-id="${e(folderId)}" data-worktree-path="${e(worktree.path)}" data-worktree-local="${local ? "false" : "true"}" type="button">${local ? "Publish" : "Local only"}</button>`
+      : "";
+  const notes = [worktree.state, worktree.head, worktree.note].filter(Boolean).join(" · ");
+  return repoLine(
+    "plain",
+    `worktree <code>${e(worktree.path)}</code> ${e(notes)}`,
+    toggle,
+  );
+}
+
+function repoRow(repo, folderId) {
+  const lines = [
+    ...(repo.diverged || []).map((row) =>
+      repoLine(
+        "conflict",
+        `<code>${e(row.branch)}</code> diverged from ${e(nameOrShort(row.name, row.device))}`,
+        aheadBehind(row.ahead, row.behind),
+      ),
+    ),
+    ...(repo.peers || []).map((row) =>
+      repoLine("plain", e(nameOrShort(row.name, row.device)), aheadBehind(row.ahead, row.behind)),
+    ),
+    ...(repo.worktrees || []).map((row) => worktreeLine(row, folderId)),
+  ];
+  return `<div class="table-row repo-row">
+    ${icon("branch")}
+    <span class="mono grow">${e(repo.path === "." ? "folder root" : repo.path)}</span>
+    <span class="mono cell-note">${e(repo.head ?? "")}</span>
+    <span class="status">${repo.dirty === true ? "uncommitted changes" : repo.dirty === false ? "clean" : ""}</span>
+    ${lines.length ? `<div class="repo-lines">${lines.join("")}</div>` : ""}
+  </div>`;
+}
+
+export function deviceList({ devices, pending, nearby, info, selected }) {
+  const self = listLink({
+    href: "devices/self",
+    iconName: "laptop",
+    name: info?.device_name ?? "This device",
+    meta: status("sync", "this device"),
+    side: "",
+    selected: selected === "self",
+  });
+  const paired = devices.map((device) =>
+    listLink({
+      href: `devices/${device.id}`,
+      iconName: "laptop",
+      name: device.name,
+      meta: deviceStatus(device),
+      side: device.connected && device.path !== "last-success" ? device.path : "",
+      selected: device.id === selected,
+    }),
+  );
+  const waiting = pending.map((row) =>
+    listOffer({
+      iconName: "laptop",
+      name: row.name,
+      meta: `<span class="mono">${e(shortId(row.id))}</span>`,
+      actions: `<button class="btn btn-sync" data-action="accept-device" data-device-id="${e(row.id)}" type="button">${icon("check")}Accept</button><button class="icon-btn" data-action="reject-device" data-device-id="${e(row.id)}" aria-label="Reject ${e(row.name)}" title="Reject" type="button">${icon("x")}</button>`,
+    }),
+  );
+  const near = nearby.map((row) => {
+    const name = nameOrShort(row.name, row.id);
+    return listOffer({
+      iconName: "laptop",
+      name,
+      meta: `<span class="mono">${e(row.addr ?? shortId(row.id))}</span>`,
+      actions: `<button class="btn btn-sync" data-action="pair-nearby" data-device-id="${e(row.id)}" data-device-name="${e(name)}" type="button">${icon("plus")}Pair</button>`,
+    });
+  });
+  return [
+    waiting.length ? listGroup("Pairing requests", waiting) : "",
+    self,
+    paired.join(""),
+    listGroup("Nearby, not paired", near),
+    near.length ? "" : '<p class="list-hint">No unpaired devices found on the local network.</p>' + warningRows(info.warnings),
+  ].join("");
+}
+
+function factRow(label, value, mono = false) {
+  return `<div class="table-row fact-row"><span class="fact-label">${e(label)}</span><span class="grow${mono ? " mono" : ""}">${e(value)}</span></div>`;
+}
+
+function idBlock(id, note) {
+  return section(
+    "Device id",
+    note,
+    `<div class="table"><div class="table-row"><span class="mono grow id-text">${e(id)}</span><button class="btn btn-ghost" data-action="copy-id" data-copy="${e(id)}" type="button">${icon("copy")}Copy</button></div></div>`,
+  );
+}
+
+export function selfDetail(info, settings) {
+  return `${detailHead({
+    back: "devices",
+    tile: "laptop",
+    title: info.device_name,
+    subtitle: info.addr ?? shortId(info.device),
+    actions: "",
+  })}
+  <div class="detail-body">
+    ${idBlock(info.device, "paste it on another device to pair")}
+    ${section(
+      "This device",
+      "",
+      table([
+        factRow("Home path", settings?.home_path ?? "", true),
+        factRow("Sync port", (info.sync_ports || []).join(", "), true),
+        factRow("Version", info.version, true),
+        factRow("Git", info.git.supported ? info.git.version || "available" : "not available, files only"),
+      ]),
+    )}
+  </div>`;
+}
+
+const PATH_TEXT = {
+  lan: "Local network",
+  tailscale: "Tailscale",
+  static: "Static address",
+  "last-success": "Last known address",
+};
+
+export function deviceDetail({ device, folders, conflicts, devices }) {
+  const online = onlineSet(devices);
+  const shared = folders.filter((folder) => folder.shares.some((share) => share.id === device.id));
+  const rows = shared.map((folder) => {
+    const { tone, text } = folderStatus(folder, conflicts, online);
+    return `<a class="table-row" href="#folders/${e(folder.id)}">${icon("folder")}<strong class="grow">${e(folder.name)}</strong>${status(tone, text)}</a>`;
+  });
+  return `${detailHead({
+    back: "devices",
+    tile: "laptop",
+    title: device.name,
+    subtitle: device.addr ?? shortId(device.id),
+    actions: `<button class="btn btn-danger-soft" data-action="revoke-device" data-device-id="${e(device.id)}" data-device-name="${e(device.name)}" type="button">${icon("x")}Revoke</button>`,
+  })}
+  <div class="detail-body">
+    ${device.error ? notice("danger", "alert", e(device.error)) : ""}
+    ${section(
+      "Connection",
+      "",
+      table([
+        `<div class="table-row fact-row"><span class="fact-label">Status</span><span class="grow">${deviceStatus({ ...device, error: null })}</span></div>`,
+        factRow("Address", device.addr ?? "unknown", true),
+        ...(device.path ? [factRow("Found through", PATH_TEXT[device.path] ?? device.path)] : []),
+      ]),
+    )}
+    ${section(
+      "Shared folders",
+      shared.length ? String(shared.length) : "",
+      rows.length ? table(rows) : emptyState("No folders shared with this device. Share one from its folder page."),
+    )}
+    ${idBlock(device.id, "")}
+  </div>`;
+}
+
+export function conflictView(conflicts) {
+  if (!conflicts.length) {
+    return emptyState(
+      "No conflicts. When two devices change the same file at the same time, both copies are kept here.",
+    );
+  }
+  const groups = new Map();
+  for (const row of conflicts) {
+    const group = groups.get(row.folder_id) ?? { name: row.folder, rows: [] };
+    group.rows.push(row);
+    groups.set(row.folder_id, group);
+  }
+  return [...groups.values()]
+    .map((group) =>
+      section(group.name, plural(group.rows.length, "conflict"), table(group.rows.map(conflictRow))),
+    )
+    .join("");
+}
+
+function conflictRow(conflict) {
+  const button = (kind, action, label) =>
+    `<button class="btn ${kind}" data-action="resolve-conflict" data-resolve="${action}" data-folder-id="${e(conflict.folder_id)}" data-conflict="${e(conflict.copy_path)}" type="button">${label}</button>`;
+  return `<div class="table-row conflict-row">
+    ${icon("alert")}
+    <div class="grow"><strong class="mono">${e(conflict.origin_path)}</strong><span class="mono">copy: ${e(basename(conflict.copy_path))}</span></div>
+    <div class="row-actions">${button("btn-ghost", "keep-mine", "Keep current")}${button("btn-primary", "keep-theirs", "Use this copy")}</div>
+  </div>`;
+}
+
+export function activityView(folders) {
+  const rows = folders
+    .flatMap((folder) => activityRows(folder).map((row) => ({ row, name: folder.name })))
+    .sort((a, b) => Number(b.row.live ?? 0) - Number(a.row.live ?? 0) || b.row.at - a.row.at);
+  return rows.length
+    ? table(rows.map(({ row, name }) => activityRow(row, name)))
+    : emptyState("No files received this session.");
+}
+
+export function warningRows(warnings) {
+  return warnings.map((row) => `<p class="form-note">${e(row)}</p>`).join("");
 }
 
 export function settingsDeviceRows(info) {
-  if (!info) {
-    return "";
-  }
   return `
-    <div><dt>Name</dt><dd>${escapeHtml(info.device_name)}</dd></div>
-    <div><dt>Version</dt><dd>${escapeHtml(info.version)}</dd></div>
-    <div><dt>HTTP port</dt><dd class="mono">${escapeHtml(info.http_port)}</dd></div>
-    <div><dt>Sync port</dt><dd class="mono">${escapeHtml((info.sync_ports || []).join(", "))}</dd></div>`;
+    <div><dt>Name</dt><dd>${e(info.device_name)}</dd></div>
+    <div><dt>Version</dt><dd>${e(info.version)}</dd></div>
+    <div><dt>HTTP port</dt><dd class="mono">${e(info.http_port)}</dd></div>
+    <div><dt>Sync port</dt><dd class="mono">${e((info.sync_ports || []).join(", "))}</dd></div>`;
 }

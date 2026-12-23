@@ -1,3 +1,4 @@
+pub mod activity;
 pub mod actor;
 pub mod apply;
 mod apply_remote;
@@ -183,6 +184,7 @@ pub struct FolderCtx {
     git_status: StdMutex<BTreeMap<String, RepoStatus>>,
     git_notes: StdMutex<BTreeMap<(GitNote, String), String>>,
     git_divergences: StdMutex<BTreeMap<String, BTreeMap<DeviceId, Vec<BranchDivergence>>>>,
+    pub activity: activity::ActivityLog,
     watch_limit: AtomicBool,
     changes: std::sync::OnceLock<tokio_watch::Sender<u64>>,
 }
@@ -288,6 +290,7 @@ impl FolderCtx {
             git_status: StdMutex::new(BTreeMap::new()),
             git_notes: StdMutex::new(BTreeMap::new()),
             git_divergences: StdMutex::new(BTreeMap::new()),
+            activity: activity::ActivityLog::default(),
             watch_limit: AtomicBool::new(false),
             changes: std::sync::OnceLock::new(),
         })

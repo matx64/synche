@@ -41,7 +41,7 @@ Check the [Build Guide](BUILD.md). Optionally, you can use `watchexec + just` to
     ```bash
     just ci
     ```
-    The individual recipes are `just fmt` (format), `just lint` (clippy), `just test-budget` (test-count ratchet), `just test` (test suite), and `just deny` (dependency advisories/licenses).
+    The individual recipes are `just fmt` (format), `just lint` (clippy), `just gui-check` (GUI script syntax, needs Node.js), `just test-budget` (test-count ratchet), `just test` (test suite), and `just deny` (dependency advisories/licenses).
 
 > The `pre-commit` git hook (`just setup-hooks`) runs `just fmt-check lint`
 > locally on every commit for fast feedback. The full `just ci` gate is

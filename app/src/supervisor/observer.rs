@@ -14,6 +14,7 @@ use std::time::Duration;
 
 pub const OBSERVER_TICK_MS: u64 = 1_000;
 pub const CONFLICT_TICKS: u32 = 5;
+const ACTIVITY_PATHS: usize = 5;
 
 fn path_kind(candidates: &[crate::discovery::book::Candidate]) -> String {
     for candidate in candidates {
@@ -39,6 +40,7 @@ pub(super) async fn observe(
     let mut pending: HashSet<DeviceId> = HashSet::new();
     let mut offered: HashSet<u128> = HashSet::new();
     let mut folder_state: HashMap<u128, (String, u64, Option<String>)> = HashMap::new();
+    let mut folder_activity: HashMap<u128, (u64, u64)> = HashMap::new();
     let mut folder_errors: HashMap<u128, Vec<String>> = HashMap::new();
     let mut conflicts: HashMap<u128, Vec<String>> = HashMap::new();
     let mut repo_divergences: HashMap<u128, BTreeMap<String, Vec<RepoDivergence>>> = HashMap::new();
@@ -151,6 +153,25 @@ pub(super) async fn observe(
                     })
                     .ok();
                 folder_state.insert(id, key);
+            }
+            if let Ok(counts) = deps.store.folder_counts(id).await {
+                let activity = ctx.activity.view();
+                let key = (activity.revision, counts.pending);
+                if folder_activity.insert(id, key) != Some(key) {
+                    let _ = events
+                        .send(SseEvent::FolderActivity {
+                            folder: format!("{id:x}"),
+                            pulls: activity.active.len() as u32,
+                            paths: activity
+                                .active
+                                .into_iter()
+                                .take(ACTIVITY_PATHS)
+                                .map(|transfer| transfer.path)
+                                .collect(),
+                            pending: counts.pending,
+                        })
+                        .ok();
+                }
             }
             let errors_now: Vec<String> = deps
                 .store

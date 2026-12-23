@@ -31,6 +31,9 @@ jobs:
       - name: cargo clippy
         run: cargo clippy -p synche --all-targets --locked -- -D warnings
 
+      - name: GUI script syntax
+        run: sh scripts/gui-check.sh
+
       - name: test budget
         run: sh scripts/test-budget.sh
 

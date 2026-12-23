@@ -243,6 +243,12 @@ impl AddressBook {
         Some(stable)
     }
 
+    pub fn last_success(&self, device: &DeviceId) -> Option<(SocketAddr, i64)> {
+        self.success
+            .get(device)
+            .map(|success| (success.addr, success.at_ms))
+    }
+
     pub fn clear_success(&mut self, device: &DeviceId) {
         self.success.remove(device);
     }
