@@ -47,33 +47,31 @@ jobs:
     name: Build for ${{ matrix.os }} (${{ matrix.target }})
     needs: [test, e2e]
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
     strategy:
       matrix:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            archive_name: synche-${{ github.ref_name }}-linux-x86_64.tar.gz
-            asset_name: synche-linux-x86_64.tar.gz
+            archive_name: synche-linux-x86_64.tar.gz
+            container: rust:1-bullseye
 
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-            archive_name: synche-${{ github.ref_name }}-linux-aarch64.tar.gz
-            asset_name: synche-linux-aarch64.tar.gz
+            archive_name: synche-linux-aarch64.tar.gz
+            container: rust:1-bullseye
 
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
-            archive_name: synche-${{ github.ref_name }}-macos-x86_64.zip
-            asset_name: synche-macos-x86_64.zip
+            archive_name: synche-macos-x86_64.tar.gz
 
           - os: macos-latest
             target: aarch64-apple-darwin
-            archive_name: synche-${{ github.ref_name }}-macos-aarch64.zip
-            asset_name: synche-macos-aarch64.zip
+            archive_name: synche-macos-aarch64.tar.gz
 
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            archive_name: synche-${{ github.ref_name }}-windows-x86_64.zip
-            asset_name: synche-windows-x86_64.zip
+            archive_name: synche-windows-x86_64.zip
             binary_name: synche.exe
 
     steps:
@@ -96,7 +94,7 @@ jobs:
       - name: Prepare package for release
         run: |
           set -e
-          RELEASE_DIR="synche-${{ github.ref_name }}-${{ matrix.target }}"
+          RELEASE_DIR="synche-${GITHUB_REF_NAME//\//-}-${{ matrix.target }}"
 
           mkdir -p "$RELEASE_DIR"
 
@@ -105,16 +103,12 @@ jobs:
           [ -f LICENSE ] && cp LICENSE "$RELEASE_DIR/"
           [ -f docs/INSTALL.md ] && cp docs/INSTALL.md "$RELEASE_DIR/"
 
-          if [ "${{ matrix.os }}" != "windows-latest" ]; then
-            cp -r packaging "$RELEASE_DIR/packaging"
-          fi
+          cp -r packaging "$RELEASE_DIR/packaging"
 
           if [ "${{ matrix.os }}" = "windows-latest" ]; then
-            tar -a -c -f "${{ matrix.archive_name }}" "$RELEASE_DIR"
-          elif [ "${{ matrix.os }}" = "ubuntu-latest" ] || [ "${{ matrix.os }}" = "ubuntu-24.04-arm" ]; then
-            tar -czf "${{ matrix.archive_name }}" "$RELEASE_DIR"
+            7z a "${{ matrix.archive_name }}" "$RELEASE_DIR"
           else
-            zip -r "${{ matrix.archive_name }}" "$RELEASE_DIR"
+            tar -czf "${{ matrix.archive_name }}" "$RELEASE_DIR"
           fi
 
           if command -v sha256sum >/dev/null 2>&1; then
@@ -127,14 +121,89 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ matrix.asset_name }}
+          name: ${{ matrix.archive_name }}
           path: |
             ${{ matrix.archive_name }}
             ${{ matrix.archive_name }}.sha256
 
+  install:
+    name: Install on ${{ matrix.os }}
+    needs: build
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-22.04, ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
+    env:
+      SYNCHE_DOWNLOAD_URL: http://127.0.0.1:8099
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: assets/
+          merge-multiple: true
+
+      - name: Install, update and uninstall (Linux, macOS)
+        if: runner.os != 'Windows'
+        run: |
+          cp packaging/install.sh assets/
+          python3 -m http.server 8099 --bind 127.0.0.1 --directory assets >/dev/null 2>&1 &
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo loginctl enable-linger "$USER"
+            export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          fi
+          curl -fsS --retry 10 --retry-connrefused -o /dev/null "$SYNCHE_DOWNLOAD_URL/install.sh"
+          for round in install update; do
+            echo "== $round"
+            curl -fsSL "$SYNCHE_DOWNLOAD_URL/install.sh" | sh
+            curl -fsS --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:42880/api/info
+          done
+          curl -fsSL "$SYNCHE_DOWNLOAD_URL/install.sh" | sh -s -- --uninstall
+          test ! -e "$HOME/.local/bin/synche"
+          sleep 2
+          ! curl -fsS http://127.0.0.1:42880/api/info
+        shell: bash
+
+      - name: Install, update and uninstall (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Copy-Item packaging/install.ps1 assets/
+          Start-Process python -ArgumentList '-m', 'http.server', '8099', '--bind', '127.0.0.1', '--directory', 'assets' -WindowStyle Hidden
+          Start-Sleep 3
+          $bin = "$env:LOCALAPPDATA\Programs\Synche\synche.exe"
+          tar.exe -xf assets/synche-windows-x86_64.zip
+          Set-Location (Get-ChildItem -Directory synche-*-windows-msvc).FullName
+          foreach ($round in 'install', 'update', 'local binary') {
+            Write-Host "== $round"
+            if ($round -eq 'local binary') {
+              powershell -ExecutionPolicy Bypass -File packaging\install.ps1 synche.exe
+            } else {
+              powershell -ExecutionPolicy Restricted -Command "irm $env:SYNCHE_DOWNLOAD_URL/install.ps1 | iex"
+            }
+            if ($LASTEXITCODE -ne 0) { throw "$round failed" }
+            $info = $null
+            for ($try = 0; $try -lt 15; $try++) {
+              Start-Sleep 1
+              try { $info = Invoke-RestMethod http://127.0.0.1:42880/api/info; break } catch { }
+            }
+            if (-not $info) { throw 'Synche does not answer after the install' }
+            $info
+          }
+          $path = [Environment]::GetEnvironmentVariable('Path', 'User')
+          if ($path -notlike '*Programs\Synche*') { throw 'not on the user PATH' }
+          & ([scriptblock]::Create((irm "$env:SYNCHE_DOWNLOAD_URL/install.ps1"))) -Uninstall
+          if (Test-Path $bin) { throw 'the binary is still there' }
+          if (Get-Process synche -ErrorAction SilentlyContinue) { throw 'Synche still runs' }
+        shell: powershell
+
   release:
     name: Create Release
-    needs: build
+    needs: install
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     permissions:
@@ -167,6 +236,9 @@ jobs:
       - name: Create release
         uses: softprops/action-gh-release@v3
         with:
-          files: artifacts/*/*
+          files: |
+            artifacts/*/*
+            packaging/install.sh
+            packaging/install.ps1
           draft: false
           body_path: release-notes.md

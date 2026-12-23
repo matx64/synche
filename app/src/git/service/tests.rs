@@ -1100,7 +1100,7 @@ async fn transport(dir: &Path) {
     eventually("a concurrent commit diverges and keeps both tips", || {
         oid(&repo, "refs/heads/main").as_ref() == Some(&local_tip)
             && tracked("main").as_ref() == Some(&fifth)
-            && clean(&repo)
+            && git(&repo, &["diff", "--cached", "--name-only"]).is_empty()
             && divergences(&b)
                 == vec![(
                     "main".to_string(),

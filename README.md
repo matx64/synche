@@ -25,27 +25,35 @@ Synche keeps the same folders on all your devices. They connect directly to each
 - **Conflicts:** when two devices edit the same file, both versions are kept
 - **Git:** commits, branch switches and linked worktrees follow across devices (Linux and macOS, git 2.48 or newer)
 - **Web GUI:** folders, devices, conflicts and activity, on your computer or phone
-- **Service:** starts at login on Linux and macOS, without sudo
+- **Service:** runs in the background and starts at login, without sudo or administrator rights
 
 ## Setup
 
-1. Download a [release](https://github.com/matx64/synche/releases/latest) and extract it, or [build from source](docs/BUILD.md).
+1. Install Synche.
 
-2. On Linux or macOS, install it as a service from the extracted folder. On Windows, [run it manually](docs/INSTALL.md).
+   Linux and macOS:
 
    ```sh
-   ./packaging/install.sh ./synche
+   curl -fsSL https://github.com/matx64/synche/releases/latest/download/install.sh | sh
    ```
 
-3. Open the web GUI, signed in:
+   Windows, in PowerShell:
+
+   ```powershell
+   irm https://github.com/matx64/synche/releases/latest/download/install.ps1 | iex
+   ```
+
+   These commands work from release 0.1.0 on. Until it is out, [build from source](docs/BUILD.md).
+
+2. The web GUI opens, signed in. To open it again later:
 
    ```sh
    synche open
    ```
 
-4. Do the same on a second device. Under **Devices**, click **Pair** on one and **Accept** on the other.
+3. Do the same on a second device. Under **Devices**, click **Pair** on one and **Accept** on the other.
 
-5. Under **Folders**, click **Add** and share the folder with the other device. Click **Sync** there to start.
+4. Under **Folders**, click **Add** and share the folder with the other device. Click **Sync** there to start.
 
 The [practical example](docs/EXAMPLE.md) covers each step, plus git repositories and Tailscale.
 

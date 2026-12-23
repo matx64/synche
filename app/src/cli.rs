@@ -79,8 +79,13 @@ pub async fn run_open(args: &Cli, paste: bool) -> Result<(), String> {
     }
     let file = write_open_file(&dirs, addr, &ticket).await?;
     println!("Opening {}", file.display());
-    if let Err(e) = open_in_browser(&file) {
-        println!("Could not open a browser ({e}); run `synche open --paste` to sign in by ticket.");
+    match open_in_browser(&file) {
+        Ok(()) => {
+            println!("If the browser cannot show that file, run `synche open --paste` instead.");
+        }
+        Err(e) => println!(
+            "Could not open a browser ({e}); run `synche open --paste` to sign in by ticket."
+        ),
     }
     wait_redeemed(addr, &token_hex, &ticket).await;
     let _ = tokio::fs::remove_file(&file).await;

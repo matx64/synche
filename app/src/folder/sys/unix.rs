@@ -51,11 +51,7 @@ fn apply_mode_unreadable(fd: libc::c_int, mode: u32) -> bool {
     apply_mode_via_proc(fd, mode)
 }
 
-#[cfg(not(target_os = "linux"))]
-fn apply_mode_unreadable(_fd: libc::c_int, _mode: u32) -> bool {
-    false
-}
-
+#[cfg(target_os = "linux")]
 fn apply_mode_via_proc(fd: libc::c_int, mode: u32) -> bool {
     let proc_path = format!("/proc/self/fd/{fd}\0");
     unsafe {
@@ -66,19 +62,34 @@ fn apply_mode_via_proc(fd: libc::c_int, mode: u32) -> bool {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn dev_and_mode(stat: &libc::stat) -> (u64, u32) {
+    (stat.st_dev as u64, u32::from(stat.st_mode))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn dev_and_mode(stat: &libc::stat) -> (u64, u32) {
+    (stat.st_dev, stat.st_mode)
+}
+
+fn info_of_stat(stat: &libc::stat) -> StatInfo {
+    let (dev, mode) = dev_and_mode(stat);
+    StatInfo {
+        dev,
+        ino: stat.st_ino,
+        size: stat.st_size as u64,
+        mtime_ns: time_ns(stat.st_mtime, stat.st_mtime_nsec),
+        ctime_ns: time_ns(stat.st_ctime, stat.st_ctime_nsec),
+        mode,
+    }
+}
+
 fn stat_fd(fd: libc::c_int) -> io::Result<StatInfo> {
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut stat) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(StatInfo {
-        dev: stat.st_dev,
-        ino: stat.st_ino,
-        size: stat.st_size as u64,
-        mtime_ns: time_ns(stat.st_mtime, stat.st_mtime_nsec),
-        ctime_ns: time_ns(stat.st_ctime, stat.st_ctime_nsec),
-        mode: stat.st_mode,
-    })
+    Ok(info_of_stat(&stat))
 }
 
 pub fn set_exec_bit_in_place(path: &Path, exec: bool) -> Result<StatInfo, ExecError> {
@@ -178,6 +189,19 @@ pub fn rename_noreplace(staged: &Path, target: &Path) -> io::Result<()> {
             Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP)
         );
         if !unsupported {
+            return Err(err);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let staged_c = cstr(staged)?;
+        let target_c = cstr(target)?;
+        if unsafe { libc::renamex_np(staged_c.as_ptr(), target_c.as_ptr(), libc::RENAME_EXCL) } == 0
+        {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::ENOTSUP) {
             return Err(err);
         }
     }
@@ -284,14 +308,7 @@ impl DirHandle {
         let rc =
             unsafe { libc::fstatat(self.fd, c.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) };
         if rc == 0 {
-            return Ok(Some(StatInfo {
-                dev: stat.st_dev,
-                ino: stat.st_ino,
-                size: stat.st_size as u64,
-                mtime_ns: time_ns(stat.st_mtime, stat.st_mtime_nsec),
-                ctime_ns: time_ns(stat.st_ctime, stat.st_ctime_nsec),
-                mode: stat.st_mode,
-            }));
+            return Ok(Some(info_of_stat(&stat)));
         }
         let err = io::Error::last_os_error();
         if err.kind() == io::ErrorKind::NotFound {

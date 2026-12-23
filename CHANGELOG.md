@@ -17,8 +17,10 @@ Core v1 reworks the daemon end to end. The notes below cover the merged rework P
 - Live transfers and recent activity per folder, device addresses and last-seen times, in the GUI and the API.
 - Release pipeline: builds for five targets with SHA256 checksums, release notes taken from this file, and end-to-end journeys run by `scripts/e2e.sh` in CI and before a release (#96).
 - Per-user service packaging: `packaging/install.sh` installs the binary to `~/.local/bin/synche` and registers a systemd user unit on Linux or a LaunchAgent on macOS — no sudo, no system paths; `--uninstall` keeps config, data, and synced folders (#97).
+- One-command install, update and uninstall: `install.sh` (Linux, macOS) and `install.ps1` (Windows) download the latest release, verify its checksum, start Synche in the background and open the GUI signed in.
 
 ### Changed
+- Release archives have no version in their name, and the macOS ones are `.tar.gz`. Linux binaries now run on glibc 2.31 or newer.
 - The web GUI has a new layout: a sidebar with the sync status and this device, a list pane, and a detail pane. Repositories moved into the folder they belong to.
 - The whole daemon now lives in one crate, `app`, with the `synche` binary (#76).
 - Configuration is written with `toml_edit`, preserves comments, and upgrades the 0.0.x format in place (#81).
@@ -28,10 +30,16 @@ Core v1 reworks the daemon end to end. The notes below cover the merged rework P
 - Every 0.0.x module (`domain`, `application`) is deleted; the old config format is migrated, not read (#81, #82).
 
 ### Fixed
+- A session no longer runs one database query per version axis before it announces a folder; folders with a long edit history start syncing faster.
 - Git branch updates no longer stall on a device without a git `user.email` and with slow DNS. Reflog entries for moves Synche makes now name `Synche`.
 - The web GUI loads again: a quoting error in one script stopped every GUI script from running. `just ci` now checks GUI script syntax.
 - A silently refused or uncommitted sync batch no longer wedges a folder's exchange: a guard refusal of the current epoch restarts the exchange so the sender re-syncs from the receiver's real progress, a guard failure or a failed index commit publishes a transient paused state until the guard recovers, and a sender that exits on its own announce check is replaced immediately while failed sends are retried on a backoff.
 - The `synche` binary compiles again for `x86_64-pc-windows-msvc`: the folder system layer split into a shared surface (`folder/sys/mod.rs`) with `unix.rs` and `windows.rs` halves; on Windows, symlinks become failed needs, the git transport stays off, the exec bit keeps the last synced value, and directory fsync is a no-op; CI now runs clippy, a build, and `synche --version` on `windows-latest`.
+- The `synche` binary compiles again on macOS; CI now runs clippy, the tests and the end-to-end journeys on `macos-latest`.
+- A device whose hostname is longer than 64 bytes can connect: its name is cut to what peers accept, where every session used to be refused.
+- Linked git worktrees sync when the sync folder is reached through a symlink.
+- On macOS, a displaced directory moves to `.synche/displaced` instead of staying in the staging area.
+- The macOS installer no longer stops on the space in `~/Library/Application Support`.
 - A paired device is dialed as soon as it is trusted, not only once a folder is shared with it, so pairing by device ID reaches the other side and raises its pairing request.
 - Tailscale discovery works on Windows through the `tailscaled` named pipe.
 - A request rejected for a missing sign-in now says to run `synche open`, in the GUI and in the startup log line.

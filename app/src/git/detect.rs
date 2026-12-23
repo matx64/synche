@@ -131,8 +131,17 @@ pub fn tracked_worktree(root: &Path, dir: &Path) -> bool {
     for component in common.components().take(total - 2) {
         common_dir.push(component.as_os_str());
     }
-    let Ok(rest) = common_dir.strip_prefix(root) else {
-        return false;
+    let rest = match common_dir.strip_prefix(root) {
+        Ok(rest) => rest.to_path_buf(),
+        Err(_) => {
+            let Ok(resolved) = std::fs::canonicalize(root) else {
+                return false;
+            };
+            match common_dir.strip_prefix(resolved) {
+                Ok(rest) => rest.to_path_buf(),
+                Err(_) => return false,
+            }
+        }
     };
     let mut current = root.to_path_buf();
     let mut depth = 0usize;

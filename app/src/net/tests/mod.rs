@@ -14,6 +14,7 @@ use crate::model::{DeviceId, FileInfo, FolderId, Kind, Version};
 use crate::store::{FolderRow, Store, StoreLimits};
 use crate::util::hash::ContentHash;
 use crate::util::paths::RelativePath;
+use crate::util::sync::MutexExt;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -140,7 +141,6 @@ impl TestNode {
 
 #[derive(Default)]
 pub(crate) struct StubFoldersState {
-    pub shared: HashSet<(DeviceId, FolderId)>,
     pub advertise: HashMap<DeviceId, Vec<FolderState>>,
     pub batches: Vec<IndexBatch>,
     pub forwarded: Vec<(DeviceId, IndexBatch)>,
@@ -150,6 +150,7 @@ pub(crate) struct StubFoldersState {
 
 pub(crate) struct StubFolders {
     pub state: TokioMutex<StubFoldersState>,
+    shared: std::sync::Mutex<HashSet<(DeviceId, FolderId)>>,
     changes: tokio::sync::watch::Sender<u64>,
     offered: std::sync::Mutex<Vec<(DeviceId, FolderId)>>,
 }
@@ -159,6 +160,7 @@ impl StubFolders {
         let (changes, _) = tokio::sync::watch::channel(0u64);
         Arc::new(Self {
             state: TokioMutex::new(StubFoldersState::default()),
+            shared: std::sync::Mutex::new(HashSet::new()),
             changes,
             offered: std::sync::Mutex::new(Vec::new()),
         })
@@ -173,7 +175,7 @@ impl StubFolders {
     }
 
     pub async fn share_with(&self, peer: DeviceId, folder: FolderId) {
-        self.state.lock().await.shared.insert((peer, folder));
+        self.shared.locked().insert((peer, folder));
     }
 
     pub async fn set_advertise(&self, peer: DeviceId, folders: Vec<FolderState>) {
@@ -208,10 +210,7 @@ impl FolderExchange for StubFolders {
     }
 
     fn shared(&self, peer: &DeviceId, folder: FolderId) -> bool {
-        match self.state.try_lock() {
-            Ok(state) => state.shared.contains(&(*peer, folder)),
-            Err(_) => false,
-        }
+        self.shared.locked().contains(&(*peer, folder))
     }
 
     fn offer(&self, peer: &DeviceId, entry: &FolderState) {

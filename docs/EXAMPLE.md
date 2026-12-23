@@ -4,14 +4,14 @@ This example synchronizes a directory named `my-project` between two devices on 
 
 ## What You'll Need
 
-- **Two devices** with Synche installed ([download a release](https://github.com/matx64/synche/releases/latest) or [build from source](BUILD.md)).
+- **Two devices** with Synche installed ([one command](INSTALL.md), or [build from source](BUILD.md)).
 - Both devices connected to the **same local network** (for example, the same Wi-Fi).
 
 ---
 
 ### Step 1: Run Synche on both devices
 
-Start Synche on the laptop and on the desktop — from a terminal, or as the per-user service installed by `packaging/install.sh` (see [INSTALL.md](INSTALL.md)). Then sign in to the web GUI on each device:
+The installer starts Synche on the laptop and on the desktop and opens the web GUI, signed in. If you built from source, start `synche` in a terminal. To open the GUI again on either device:
 
 ```sh
 synche open

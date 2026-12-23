@@ -2132,6 +2132,7 @@ async fn run_t6_row(name: &str) {
                 );
                 let env = new_env("t6", true, vec![]).await;
                 std::fs::write(env.abs("OTHER.TXT"), b"other").expect("other case");
+                let ignores_case = env.abs("other.txt").exists();
                 let staged_dir = env.actor.ctx.tmp_dir();
                 std::fs::create_dir_all(&staged_dir).expect("tmp");
                 let staged_file = staged_dir.join("staged-case");
@@ -2144,11 +2145,14 @@ async fn run_t6_row(name: &str) {
                     None,
                     &|_| false,
                 );
-                assert!(
-                    outcome.is_ok(),
-                    "on a case-sensitive filesystem no false collision may fire"
+                assert_eq!(
+                    outcome.is_err(),
+                    ignores_case,
+                    "a collision fires exactly when the filesystem ignores case"
                 );
-                assert_eq!(env.disk_bytes("other.txt"), b"incoming".to_vec());
+                if !ignores_case {
+                    assert_eq!(env.disk_bytes("other.txt"), b"incoming".to_vec());
+                }
                 assert_eq!(env.disk_bytes("OTHER.TXT"), b"other".to_vec());
             })
             .await
@@ -4017,7 +4021,7 @@ async fn run_t7_row(name: &str) {
             let result = handle.entries_with(|dir| {
                 calls.set(calls.get() + 1);
                 if calls.get() == 2 {
-                    unsafe { *libc::__errno_location() = libc::EIO };
+                    unsafe { libc::close(-1) };
                     std::ptr::null_mut()
                 } else {
                     unsafe { libc::readdir(dir) }
@@ -4034,12 +4038,16 @@ async fn run_t7_row(name: &str) {
         "non-utf8 and non-normalized names are item errors" => Box::pin(async move {
             use std::os::unix::ffi::OsStrExt;
             let mut env = new_env("t7", true, vec![]).await;
-            std::fs::write(
+            let written = std::fs::write(
                 env.abs("")
                     .join(std::ffi::OsStr::from_bytes(b"bad-\xff.txt")),
                 b"x",
-            )
-            .expect("non-utf8 name");
+            );
+            assert!(
+                written.is_ok() || cfg!(target_os = "macos"),
+                "non-utf8 name: {written:?}"
+            );
+            let unsyncable = 1 + usize::from(written.is_ok());
             std::fs::write(env.abs("nfd-e\u{301}.txt"), b"y").expect("nfd name");
             env.settle().await;
             let errors = env
@@ -4048,8 +4056,8 @@ async fn run_t7_row(name: &str) {
                 .await
                 .expect("errors");
             assert!(
-                errors.len() >= 2,
-                "both unsyncable names must be reported: {errors:?}"
+                errors.len() >= unsyncable,
+                "every unsyncable name must be reported: {errors:?}"
             );
             assert!(
                 env.stored_file("nfd-e\u{301}.txt").await.is_none(),
