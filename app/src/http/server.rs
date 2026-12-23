@@ -48,7 +48,11 @@ pub async fn bind(bind: IpAddr, port: u16) -> std::io::Result<TcpListener> {
 pub async fn serve(listener: TcpListener, state: Arc<HttpState>) -> std::io::Result<()> {
     let bound = listener.local_addr()?;
     let app = served_router(state, bound.ip(), bound.port());
-    axum::serve(listener, app).await
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
 }
 
 async fn enforce_request_guard(guard: Arc<RequestGuard>, request: Request, next: Next) -> Response {

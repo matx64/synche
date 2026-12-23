@@ -3,6 +3,7 @@ use crate::discovery::{SharedBook, shared_book};
 use crate::folder::pull_worker::PullWorker;
 use crate::folder::serve::Offers;
 use crate::folder::{FolderRegistry, WallClock};
+use crate::http::sign_in::SignIn;
 use crate::http::sse;
 use crate::http::sse::SseEvent;
 use crate::http::{HttpState, server};
@@ -13,9 +14,11 @@ use crate::supervisor::{SupCommand, SupDeps};
 use crate::util::paths::RelativePath;
 use axum::{
     body::Body,
+    extract::ConnectInfo,
     http::{Request, StatusCode, header},
 };
 use serde_json::{Value, json};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
@@ -116,6 +119,11 @@ async fn test_http() -> TestHttp {
         clock: clock.clone(),
         crashed: deps.crashed.clone(),
         git: deps.git,
+        sign_in: SignIn::new(
+            SocketAddr::from(([127, 0, 0, 1], 1)),
+            root.join("open"),
+            |page| std::fs::rename(page, page.with_file_name("opened")).map_err(|e| e.to_string()),
+        ),
     });
     let router = server::served_router(state.clone(), std::net::IpAddr::from([127, 0, 0, 1]), 1)
         .layer(TraceLayer::new_for_http());
@@ -543,6 +551,73 @@ async fn test_token_tickets() {
     )
     .await;
     assert_eq!(status_after["live"], json!(false));
+    let sign_in = |peer: [u8; 4], host: &str, origin: &str| {
+        let mut request = request_with(
+            Method2::Post,
+            "/api/sign-in",
+            host,
+            Body::empty(),
+            vec![("origin", origin.to_string())],
+        );
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::from((peer, 9))));
+        request
+    };
+    let opened_page = env.state.sign_in.dir().join("opened");
+    for (peer, host, origin, status, opened) in [
+        (
+            [127, 0, 0, 1],
+            "localhost:1",
+            "http://evil.example:1",
+            StatusCode::FORBIDDEN,
+            Value::Null,
+        ),
+        (
+            [192, 168, 0, 9],
+            "localhost:1",
+            "http://localhost:1",
+            StatusCode::OK,
+            json!(false),
+        ),
+        (
+            [127, 0, 0, 1],
+            "[::1]:1",
+            "http://[::1]:1",
+            StatusCode::OK,
+            json!(true),
+        ),
+    ] {
+        let response = send(router, sign_in(peer, host, origin)).await;
+        assert_eq!(response.status(), status, "{peer:?} {origin}");
+        assert!(response.headers().get(header::SET_COOKIE).is_none());
+        let body = body_json(response).await;
+        assert_eq!(body["opened"], opened, "{peer:?} {origin}");
+        assert_eq!(opened_page.exists(), opened == json!(true));
+        assert!(body.get("ticket").is_none());
+    }
+    let page = std::fs::read_to_string(&opened_page).expect("sign-in page");
+    assert!(page.contains("action=\"http://127.0.0.1:1/auth\""));
+    let ticket = page
+        .split_once("name=\"ticket\" value=\"")
+        .and_then(|(_, rest)| rest.split_once('"'))
+        .expect("ticket in the page")
+        .0;
+    let redeem = request_with(
+        Method2::Post,
+        "/auth",
+        "localhost:1",
+        Body::from(format!("ticket={ticket}")),
+        vec![("origin", "null".to_string())],
+    );
+    assert_eq!(send(router, redeem).await.status(), StatusCode::SEE_OTHER);
+    let again = send(
+        router,
+        sign_in([127, 0, 0, 1], "localhost:1", "http://localhost:1"),
+    )
+    .await;
+    assert_eq!(body_json(again).await["opened"], json!(true));
+    assert_eq!(std::fs::read_to_string(&opened_page).expect("page"), page);
 }
 
 #[tokio::test]

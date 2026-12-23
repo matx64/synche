@@ -5,6 +5,7 @@ use crate::folder::activity::Transfer;
 use crate::folder::{ApiCommand, FolderMsg, ResolveAction};
 use crate::http::HttpState;
 use crate::http::auth;
+use crate::http::sign_in;
 use crate::http::sse::SseEvent;
 use crate::identity::TrustError;
 use crate::model::DeviceId;
@@ -48,7 +49,7 @@ fn unauthorized() -> Response {
     error(
         StatusCode::UNAUTHORIZED,
         "unauthorized",
-        "Sign in with `synche open` to run this action.",
+        "Sign in to run this action.",
     )
 }
 
@@ -88,6 +89,7 @@ pub fn routes(state: Arc<HttpState>) -> Router {
     let ungated = Router::new()
         .route("/api/ticket", post(auth::issue_ticket))
         .route("/auth", get(auth::paste_form).post(auth::redeem))
+        .route("/api/sign-in", post(sign_in::request))
         .route("/api/info", get(info))
         .route("/api/events", get(events))
         .route("/api/devices", get(devices))
@@ -157,7 +159,7 @@ fn activity_rows(state: &HttpState, rows: &[Transfer]) -> Vec<serde_json::Value>
         .collect()
 }
 
-async fn info(State(state): State<Arc<HttpState>>) -> Response {
+async fn info(State(state): State<Arc<HttpState>>, headers: HeaderMap) -> Response {
     let settings = state.trust.settings().await;
     let mut warnings = Vec::new();
     let tailscale = state.tailscale.borrow().clone();
@@ -183,6 +185,7 @@ async fn info(State(state): State<Arc<HttpState>>) -> Response {
         "device_name": state.device_name,
         "addr": local_addr(),
         "http_port": state.http_port,
+        "signed_in": token_allowed(&state, &headers),
         "sync_ports": state.sync_ports,
         "git": {
             "supported": state.git.supported(),

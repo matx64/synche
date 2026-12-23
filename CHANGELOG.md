@@ -44,4 +44,4 @@ Core v1 reworks the daemon end to end. The notes below cover the merged rework P
 - The macOS installer no longer stops on the space in `~/Library/Application Support`.
 - A paired device is dialed as soon as it is trusted, not only once a folder is shared with it, so pairing by device ID reaches the other side and raises its pairing request.
 - Tailscale discovery works on Windows through the `tailscaled` named pipe.
-- A request rejected for a missing sign-in now says to run `synche open`, in the GUI and in the startup log line.
+- An action that needs a sign-in no longer fails with `HTTP 401`: the GUI asks you to sign in and opens your browser signed in, or takes a one-time ticket when the device has no browser. A **Sign in** button shows while you are signed out.
