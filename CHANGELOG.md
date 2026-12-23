@@ -39,6 +39,7 @@ Core v1 reworks the daemon end to end. The notes below cover the merged rework P
 - A device whose hostname is longer than 64 bytes can connect: its name is cut to what peers accept, where every session used to be refused.
 - Linked git worktrees sync when the sync folder is reached through a symlink.
 - On macOS, a displaced directory moves to `.synche/displaced` instead of staying in the staging area.
+- The macOS installer no longer stops on the space in `~/Library/Application Support`.
 - A paired device is dialed as soon as it is trusted, not only once a folder is shared with it, so pairing by device ID reaches the other side and raises its pairing request.
 - Tailscale discovery works on Windows through the `tailscaled` named pipe.
 - A request rejected for a missing sign-in now says to run `synche open`, in the GUI and in the startup log line.

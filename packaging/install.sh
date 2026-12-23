@@ -224,7 +224,7 @@ main() {
         config_dir=${XDG_CONFIG_HOME:-$HOME/.config}
         data_dir=${XDG_DATA_HOME:-$HOME/.local/share}/synche
     else
-        data_dir=$HOME/Library/Application Support/synche
+        data_dir="$HOME/Library/Application Support/synche"
     fi
 
     if [ "$uninstall_flag" -eq 1 ]; then
