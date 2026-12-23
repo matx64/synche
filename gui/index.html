@@ -83,6 +83,16 @@
                     <span id="sync-status-peers"></span>
                 </div>
 
+                <button
+                    class="btn btn-primary sign-in"
+                    data-action="open-sign-in"
+                    hidden
+                    id="sign-in-button"
+                    type="button"
+                >
+                    Sign in
+                </button>
+
                 <nav aria-label="Views" class="app-nav">
                 <a href="#folders">
                     <svg class="icon" aria-hidden="true"><use href="#i-folder" /></svg>
@@ -310,6 +320,55 @@
                 </section>
             </main>
         </div>
+
+        <dialog id="sign-in-dialog" aria-labelledby="sign-in-title">
+            <h2 id="sign-in-title">Sign in to Synche</h2>
+            <p class="muted" id="sign-in-text" role="status"></p>
+            <div class="dialog-actions" id="sign-in-start">
+                <button
+                    class="btn btn-primary"
+                    data-action="sign-in"
+                    type="button"
+                >
+                    Sign in
+                </button>
+                <button
+                    class="btn btn-ghost"
+                    data-action="close-dialog"
+                    type="button"
+                >
+                    Cancel
+                </button>
+            </div>
+            <form id="sign-in-form">
+                <p class="muted">
+                    No browser? Run this where you started Synche, then paste
+                    the ticket it prints:
+                </p>
+                <code class="command" id="sign-in-command"></code>
+                <input
+                    aria-label="Ticket"
+                    autocomplete="off"
+                    name="ticket"
+                    placeholder="Ticket"
+                    required
+                    spellcheck="false"
+                />
+                <p class="form-error" hidden id="sign-in-error" role="alert"></p>
+                <div class="dialog-actions">
+                    <button class="btn btn-primary" type="submit">
+                        Use ticket
+                    </button>
+                    <button
+                        class="btn btn-ghost"
+                        data-action="close-dialog"
+                        type="button"
+                    >
+                        Cancel
+                    </button>
+                </div>
+            </form>
+        </dialog>
 
         <dialog id="pair-dialog" aria-labelledby="pair-title">
             <h2 id="pair-title">Pair a device</h2>

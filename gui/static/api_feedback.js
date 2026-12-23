@@ -2,9 +2,11 @@ const NETWORK_ERROR_MESSAGE = "Could not reach Synche.";
 const DEFAULT_ERROR_MESSAGE = "Request failed.";
 const TOAST_TIMEOUT_MS = 5000;
 
+export const SIGN_IN_NEEDED = "synche-sign-in-needed";
+
 const DEFAULT_STATUS_MESSAGES = {
   400: "The request was not valid.",
-  401: 'Not signed in. Run "synche open" in a terminal, then retry.',
+  401: "Sign in, then try again.",
   404: "The item was not found.",
   409: "The requested change conflicts with the current state.",
   500: "Synche hit an internal error.",
@@ -75,12 +77,15 @@ export function showToast(message) {
   }, TOAST_TIMEOUT_MS);
 }
 
-export function showApiError(message, inlineError) {
+function showInlineError(message, inlineError) {
   if (inlineError) {
     inlineError.textContent = message;
     inlineError.hidden = false;
   }
+}
 
+export function showApiError(message, inlineError) {
+  showInlineError(message, inlineError);
   showToast(message);
 }
 
@@ -107,8 +112,16 @@ export async function requestApi(
   }
 
   if (!isExpectedStatus(response, expectedStatus)) {
-    const message = httpErrorMessage(response, statusMessages);
-    showApiError(message, inlineError);
+    const signInNeeded = response.status === 401 && !statusMessages?.[401];
+    const message = signInNeeded
+      ? DEFAULT_STATUS_MESSAGES[401]
+      : httpErrorMessage(response, statusMessages);
+    if (signInNeeded) {
+      showInlineError(message, inlineError);
+      document.dispatchEvent(new Event(SIGN_IN_NEEDED));
+    } else {
+      showApiError(message, inlineError);
+    }
     return {
       ok: false,
       response,

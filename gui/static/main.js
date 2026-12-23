@@ -1,4 +1,4 @@
-import { clearInlineError, requestApi, showToast } from './api_feedback.js';
+import { SIGN_IN_NEEDED, clearInlineError, requestApi, showToast } from './api_feedback.js';
 import {
   activityView,
   conflictView,
@@ -18,6 +18,7 @@ import {
 const VIEWS = ['folders', 'devices', 'conflicts', 'activity', 'settings'];
 const THEME_KEY = 'synche-theme';
 const CLOCK_TICK_MS = 30_000;
+const SIGN_IN_POLL_MS = 1000;
 
 const cache = {
   info: null,
@@ -261,6 +262,7 @@ function loader(url, failure, store) {
 
 export const refreshInfo = loader('/api/info', 'Could not load device info.', (data) => {
   cache.info = data;
+  showSignedIn(data.signed_in);
   byId('settings-device').innerHTML = settingsDeviceRows(data);
   const warnings = byId('settings-warnings');
   warnings.innerHTML = warningRows(data.warnings || []);
@@ -333,6 +335,68 @@ function showDialog(dialog) {
     { once: true },
   );
   dialog.showModal();
+}
+
+function openSignIn() {
+  const dialog = byId('sign-in-dialog');
+  if (dialog.open) return;
+  openDialog('sign-in-dialog', (form) => {
+    form.hidden = true;
+    byId('sign-in-start').hidden = false;
+    byId('sign-in-text').textContent =
+      'You can look around without signing in. To make changes, sign in: Synche opens your browser signed in.';
+  });
+  const poll = window.setInterval(checkSignedIn, SIGN_IN_POLL_MS);
+  dialog.addEventListener('close', () => window.clearInterval(poll), { once: true });
+}
+
+async function checkSignedIn() {
+  const info = await fetch('/api/info')
+    .then((response) => response.json())
+    .catch(() => null);
+  if (info?.signed_in) await refreshInfo();
+}
+
+async function startSignIn(btn) {
+  btn.disabled = true;
+  const result = await requestApi('/api/sign-in', { method: 'POST' });
+  btn.disabled = false;
+  const data = result.ok && (await jsonOf(result));
+  if (!data) return;
+  byId('sign-in-text').textContent = data.opened
+    ? 'Synche is opening in your browser, signed in. Continue there.'
+    : 'Synche could not open a browser for you.';
+  byId('sign-in-command').textContent = data.command;
+  byId('sign-in-start').hidden = true;
+  byId('sign-in-form').hidden = false;
+}
+
+async function submitTicket(form) {
+  const submitBtn = form.querySelector('button[type="submit"]');
+  submitBtn.disabled = true;
+  const result = await requestApi(
+    '/auth',
+    {
+      method: 'POST',
+      body: new URLSearchParams({ ticket: form.elements['ticket'].value.trim() }),
+    },
+    {
+      inlineError: byId('sign-in-error'),
+      statusMessages: { 401: 'This ticket is wrong, expired or already used.' },
+    },
+  );
+  submitBtn.disabled = false;
+  if (result.ok) await refreshInfo();
+}
+
+function showSignedIn(signedIn) {
+  byId('sign-in-button').hidden = signedIn;
+  const dialog = byId('sign-in-dialog');
+  if (signedIn && dialog.open) {
+    dialog.close();
+    document.querySelectorAll('.form-error').forEach(clearInlineError);
+    showToast('Signed in.');
+  }
 }
 
 let shareFolderId = null;
@@ -653,6 +717,12 @@ async function runAction(btn) {
     case 'open-add-folder':
       openDialog('add-folder-dialog');
       break;
+    case 'open-sign-in':
+      openSignIn();
+      break;
+    case 'sign-in':
+      await startSignIn(btn);
+      break;
     case 'open-pair':
       openDialog('pair-dialog');
       break;
@@ -893,7 +963,10 @@ document.addEventListener('click', (event) => {
 
 document.addEventListener('submit', (event) => {
   const form = event.target;
-  if (form.id === 'pair-form') {
+  if (form.id === 'sign-in-form') {
+    event.preventDefault();
+    submitTicket(form);
+  } else if (form.id === 'pair-form') {
     event.preventDefault();
     submitPair(form);
   } else if (form.id === 'add-folder-form') {
@@ -934,6 +1007,10 @@ byId('theme-toggle').addEventListener('click', (event) => {
 });
 
 window.addEventListener('hashchange', showView);
+window.addEventListener('focus', () => {
+  if (cache.info?.signed_in === false) refreshInfo();
+});
+document.addEventListener(SIGN_IN_NEEDED, openSignIn);
 
 applyTheme(savedTheme());
 showView();

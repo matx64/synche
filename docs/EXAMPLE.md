@@ -153,7 +153,7 @@ the machine's IP addresses — including VPN/Tailscale/DHCP addresses that
 appear after startup; hostnames (`machine.local`, MagicDNS) stay rejected.
 There are no user accounts: endpoints that change trust, sharing, or data —
 devices, sharing, offers, deletes, conflicts, worktrees, settings — require a
-session cookie that only `synche open` can mint from the API token; creating a
+session cookie that only **Sign in** or `synche open` can get; creating a
 folder and rescanning it are open (see [API.md](API.md)). A non-loopback bind
 has no auth and is logged as a warning.
 

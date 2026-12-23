@@ -6,12 +6,14 @@ All bodies are JSON. Errors are `{"error": "<code>", "message": "<user-readable>
 
 ## Authentication
 
-Mutating endpoints (marked **token** below) require an `HttpOnly`, `SameSite=Strict` session cookie named `synche_session_<http port>` and answer `401` without it. The cookie exists only after redeeming a ticket bought with the API token. Sessions live in memory only (at most 8, oldest evicted first; a restart signs every session out), and the port in the name keeps two instances on one machine from signing each other out:
+Mutating endpoints (marked **token** below) require an `HttpOnly`, `SameSite=Strict` session cookie named `synche_session_<http port>` and answer `401` without it. The cookie exists only after redeeming a ticket (below). Sessions live in memory only (at most 8, oldest evicted first; a restart signs every session out), and the port in the name keeps two instances on one machine from signing each other out:
 
 1. `synche open` reads `<data dir>/api.token` (0600) and sends it as `X-Synche-Token` to `POST /api/ticket`.
 2. The response carries a single-use ticket (valid 60 s, at most 4 live).
 3. The browser POSTs the ticket to `/auth` (allowed from a `null`/absent origin — the local file — or a loopback origin; foreign origins get `403` even with a valid ticket).
 4. `/auth` sets the cookie and redirects to `/` with `303`. `synche open --paste` prints a paste form URL and the ticket instead (TTY only).
+
+The GUI's **Sign in** button calls `POST /api/sign-in`. For a request over loopback, Synche issues a ticket itself and opens the sign-in file in the browser of the user it runs as. The response never contains the ticket. The file posts to the address Synche listens on, never to the request's `Host`. Synche opens at most one page a minute this way.
 
 A request with a valid `X-Synche-Token` header may skip the cookie (used by the CLI itself). Two mutating endpoints are deliberately not gated (design §16.1): `POST /api/folders` and `POST /api/folders/{id}/rescan` answer without the cookie or the token.
 
@@ -21,9 +23,10 @@ A request with a valid `X-Synche-Token` header may skip the cookie (used by the 
 |---|---|---|---|
 | POST | `/api/ticket` | header | exchange the token for a single-use ticket |
 | POST | `/api/ticket/status` | cookie or token | `{ticket}` → `{live}` |
+| POST | `/api/sign-in` | | open this device's browser signed in → `{opened, command}`; `opened` is `false` for a request that is not over loopback or when no browser can open, and `command` is what to run for a ticket |
 | GET | `/auth` | | paste form for the `synche open --paste` fallback |
 | POST | `/auth` | ticket | redeem the ticket, set the cookie, redirect to `/` |
-| GET | `/api/info` | | version, device id (full + short), device name, `addr` (the local address this device uses for outgoing traffic, `null` when it has none), ports, `git: {supported, version}` (`supported` means git 2.48 or newer; `version` is `null` when git was not found), warnings |
+| GET | `/api/info` | | version, device id (full + short), device name, `addr` (the local address this device uses for outgoing traffic, `null` when it has none), ports, `signed_in` (whether this request may use the **token** endpoints), `git: {supported, version}` (`supported` means git 2.48 or newer; `version` is `null` when git was not found), warnings |
 | GET | `/api/events` | | SSE stream (below) |
 | GET | `/api/devices` | | trusted devices with connection state/path/errors, `addr` (current or last known IP) and `last_seen` (epoch ms, both `null` when unknown), pending pairing requests, nearby untrusted devices |
 | POST | `/api/devices` | yes | pair a device `{id, name?}` |

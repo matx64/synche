@@ -253,6 +253,15 @@ dialog::backdrop {
     gap: var(--space-2);
 }
 
+.command {
+    padding: var(--space-3) var(--space-4);
+    border-radius: var(--radius-md);
+    background: var(--color-surface-2);
+    font-size: var(--text-sm);
+    overflow-wrap: anywhere;
+    user-select: all;
+}
+
 .form-error {
     padding: var(--space-3) var(--space-4);
     border: 1px solid var(--color-danger);
@@ -1094,6 +1103,10 @@ a.table-row:hover {
     .sidebar-foot {
         grid-column: 3;
         grid-row: 1;
+    }
+
+    .sign-in {
+        grid-column: 1 / -1;
     }
 
     .app-nav {

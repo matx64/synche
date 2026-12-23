@@ -43,10 +43,10 @@ powershell -ExecutionPolicy Bypass -File packaging\install.ps1 synche.exe
 
 To run Synche in a terminal instead of the background, start `synche` and stop it with `Ctrl+C`. In both cases:
 
--   The Web GUI is available at **`http://localhost:42880`** and is reachable from the local machine only. To expose the GUI on your LAN, start Synche with `--http-bind 0.0.0.0` (or set `[http] bind` in `config.toml`) — the GUI is then reachable via the machine's IP addresses (e.g. `http://192.168.1.10:42880`), including addresses that appear after startup (VPN, Tailscale); accessing it by hostname (e.g. `machine.local`) stays blocked. The API has no user accounts: endpoints that change trust, sharing, or data require a session cookie that only `synche open` can mint from the API token (see [API.md](API.md)); still, expose it only on a trusted network.
+-   The Web GUI is available at **`http://127.0.0.1:42880`** and is reachable from the local machine only. To expose the GUI on your LAN, start Synche with `--http-bind 0.0.0.0` (or set `[http] bind` in `config.toml`) — the GUI is then reachable via the machine's IP addresses (e.g. `http://192.168.1.10:42880`), including addresses that appear after startup (VPN, Tailscale); accessing it by hostname (e.g. `machine.local`) stays blocked. The API has no user accounts: endpoints that change trust, sharing, or data require a session cookie that only the device's own user can get, with **Sign in** or `synche open` (see [API.md](API.md)); still, expose it only on a trusted network.
 -   Synche home directory is created by default at: `~/Synche` (Unix) or `C:\Users\<User>\Synche` (Windows).
--   Opening the GUI URL directly shows everything read-only; actions such as pairing a device answer `HTTP 401` until you sign in. Run `synche open` in a second terminal (`cargo run -p synche -- open` from a source checkout) to open the GUI signed in.
--   Without a browser on the device, or if the browser cannot open the sign-in file, run `synche open --paste`: it prints a URL and a one-time ticket to paste there.
+-   Opening the GUI URL directly shows everything read-only; to pair a device or change anything, press **Sign in**. Synche opens your browser signed in. `synche open` in a terminal (`cargo run -p synche -- open` from a source checkout) does the same. You sign in again after Synche restarts.
+-   Without a browser on the device, or when you use the GUI from another machine, the sign-in dialog shows the command to run on the device (`synche open --paste`). It prints a one-time ticket to paste into the dialog.
 
 ### Firewall
 

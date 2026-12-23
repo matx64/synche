@@ -1,10 +1,11 @@
 use clap::{Parser, Subcommand};
-use std::io::{IsTerminal, Write};
+use std::io::IsTerminal;
 use std::net::{IpAddr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 use synche::config;
 use synche::http::DEFAULT_HTTP_PORT;
+use synche::http::sign_in::{browser_addr, open_in_browser, page, page_dir, write_page};
 use synche::identity::{API_TOKEN_FILE, DEVICE_KEY_FILE};
 use synche::util::dirs::SyncheDirs;
 
@@ -61,8 +62,7 @@ impl Cli {
 
 pub async fn run_open(args: &Cli, paste: bool) -> Result<(), String> {
     let dirs = resolve_dirs(args)?;
-    let resolved = resolve_http_addr(args, &dirs).await?;
-    let addr = SocketAddr::new(resolved.ip, resolved.port);
+    let addr = resolve_http_addr(args, &dirs).await?;
     let token_path = dirs.data_dir().join(API_TOKEN_FILE);
     let token = tokio::fs::read(&token_path)
         .await
@@ -77,7 +77,7 @@ pub async fn run_open(args: &Cli, paste: bool) -> Result<(), String> {
         println!("Ticket: {ticket}");
         return Ok(());
     }
-    let file = write_open_file(&dirs, addr, &ticket).await?;
+    let file = write_page(&page_dir(dirs.data_dir()), &page(addr, &ticket))?;
     println!("Opening {}", file.display());
     match open_in_browser(&file) {
         Ok(()) => {
@@ -92,7 +92,7 @@ pub async fn run_open(args: &Cli, paste: bool) -> Result<(), String> {
     Ok(())
 }
 
-async fn resolve_http_addr(args: &Cli, dirs: &SyncheDirs) -> Result<Resolved, String> {
+async fn resolve_http_addr(args: &Cli, dirs: &SyncheDirs) -> Result<SocketAddr, String> {
     let load = config::load(dirs.config_dir())
         .await
         .map_err(|e| e.to_string())?;
@@ -104,17 +104,7 @@ async fn resolve_http_addr(args: &Cli, dirs: &SyncheDirs) -> Result<Resolved, St
         .http_bind
         .or(load.doc.config().http_bind)
         .unwrap_or(std::net::IpAddr::from([127, 0, 0, 1]));
-    let ip = if ip.is_unspecified() {
-        std::net::IpAddr::from([127, 0, 0, 1])
-    } else {
-        ip
-    };
-    Ok(Resolved { ip, port })
-}
-
-struct Resolved {
-    ip: IpAddr,
-    port: u16,
+    Ok(browser_addr(SocketAddr::new(ip, port)))
 }
 
 async fn issue_ticket(addr: SocketAddr, token_hex: &str) -> Result<String, String> {
@@ -205,90 +195,6 @@ async fn http_post(
         .map_err(|e| e.to_string())?
         .to_bytes();
     Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-
-async fn write_open_file(
-    dirs: &SyncheDirs,
-    addr: SocketAddr,
-    ticket: &str,
-) -> Result<PathBuf, String> {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .map(|root| root.join("synche"))
-        .unwrap_or_else(|| dirs.data_dir().join("open"));
-    std::fs::create_dir_all(&runtime).map_err(|e| e.to_string())?;
-    set_dir_private(&runtime)?;
-    let html = format!(
-        r#"<!doctype html>
-<html><head><meta charset="utf-8"><title>Synche</title></head>
-<body><p>Signing in to Synche&hellip;</p>
-<form method="POST" action="http://{addr}/auth" id="f"><input type="hidden" name="ticket" value="{ticket}"></form>
-<script>document.getElementById('f').submit()</script>
-</body></html>
-"#
-    );
-    let path = runtime.join("open.html");
-    write_private(&path, html.as_bytes())?;
-    Ok(path)
-}
-
-fn set_dir_private(path: &Path) -> Result<(), String> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-            .map_err(|e| e.to_string())?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
-}
-
-fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    #[cfg(unix)]
-    let mut file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(|e| e.to_string())?
-    };
-    #[cfg(not(unix))]
-    let mut file = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    file.write_all(bytes).map_err(|e| e.to_string())?;
-    file.sync_all().map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-fn open_in_browser(path: &Path) -> Result<(), String> {
-    let target = path.display().to_string();
-    #[cfg(target_os = "windows")]
-    {
-        let mut command = std::process::Command::new("cmd");
-        command.args(["/C", "start", "", &target]);
-        command.spawn().map(|_| ()).map_err(|e| e.to_string())
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        #[cfg(target_os = "linux")]
-        let program = "xdg-open";
-        #[cfg(target_os = "macos")]
-        let program = "open";
-        #[cfg(all(
-            not(target_os = "linux"),
-            not(target_os = "macos"),
-            not(target_os = "windows")
-        ))]
-        let program = "explorer";
-        std::process::Command::new(program)
-            .arg(&target)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
 }
 
 pub async fn run_reset_identity(args: &Cli) -> Result<(), String> {

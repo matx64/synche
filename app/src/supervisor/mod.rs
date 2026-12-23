@@ -261,6 +261,11 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
         clock: clock.clone(),
         crashed: crashed.clone(),
         git,
+        sign_in: http::sign_in::SignIn::new(
+            bound,
+            http::sign_in::page_dir(dirs.data_dir()),
+            http::sign_in::open_in_browser,
+        ),
     });
     let mut http_task = tokio::spawn(http::server::serve(listener, state));
     if !bound.ip().is_loopback() {
@@ -268,14 +273,10 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
             "HTTP server bound to non-loopback {bound}: reads are open to this network; the token still guards mutations"
         );
     }
-    let url_host = if bound.ip().is_unspecified() {
-        "localhost".to_string()
-    } else {
-        bound.ip().to_string()
-    };
     tracing::info!(
-        "Web GUI: http://{url_host}:{} (run `synche open` to sign in)",
-        bound.port()
+        "Web GUI: http://{} (run `{}` to sign in)",
+        http::sign_in::browser_addr(bound),
+        http::sign_in::command_line("open")
     );
     tracing::info!("device {} ({})", device_name, short_id(key.id().as_bytes()));
 
