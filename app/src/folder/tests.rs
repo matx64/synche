@@ -4017,7 +4017,7 @@ async fn run_t7_row(name: &str) {
             let result = handle.entries_with(|dir| {
                 calls.set(calls.get() + 1);
                 if calls.get() == 2 {
-                    unsafe { *libc::__errno_location() = libc::EIO };
+                    unsafe { libc::close(-1) };
                     std::ptr::null_mut()
                 } else {
                     unsafe { libc::readdir(dir) }
