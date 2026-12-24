@@ -196,13 +196,7 @@ impl NetEndpoint {
                     let tx = self.handshake_tx.clone();
                     tokio::spawn(async move {
                         let _permit = permit;
-                        let handshake = match incoming.await {
-                            Ok(conn) => Ok(IrohLink::new(conn)),
-                            Err(e) => {
-                                tracing::debug!("iroh connection failed during handshake: {e}");
-                                Err(e)
-                            }
-                        };
+                        let handshake = incoming.await.map(IrohLink::new);
                         let _ = tx.send(handshake).await;
                     });
                 }

@@ -41,6 +41,7 @@ pub trait FileServer: Send + Sync {
     async fn lookup(&self, folder: FolderId, hash: &ContentHash) -> Option<u64>;
     async fn stream(
         &self,
+        peer: DeviceId,
         folder: FolderId,
         hash: &ContentHash,
         offset: u64,
@@ -215,7 +216,7 @@ async fn serve_transfer(
         return;
     }
     let streamed = tokio::select! {
-        result = files.stream(request.folder_id, &request.hash, request.offset, &mut tx) => Some(result),
+        result = files.stream(peer, request.folder_id, &request.hash, request.offset, &mut tx) => Some(result),
         _ = close_signal.wait() => None,
     };
     match streamed {

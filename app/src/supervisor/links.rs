@@ -96,7 +96,7 @@ pub(super) async fn accept_loop(
         let link = match handshake {
             Ok(link) => Arc::new(link),
             Err(e) => {
-                tracing::debug!("incoming handshake failed: {e}");
+                tracing::debug!("incoming connection ended before it was ready: {e}");
                 continue;
             }
         };

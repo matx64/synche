@@ -1199,7 +1199,11 @@ async fn run_t6_row(name: &str) {
                 let staged = tmp.join("staged-collide");
                 std::fs::write(&staged, b"CCCCC").expect("stage");
                 env.actor
-                    .handle_pull_done(RelativePath::try_new("collide").expect("path"), staged)
+                    .handle_pull_done(
+                        RelativePath::try_new("collide").expect("path"),
+                        staged,
+                        None,
+                    )
                     .await;
                 assert!(
                     env.abs("collide").is_dir(),
@@ -1597,7 +1601,11 @@ async fn run_t6_row(name: &str) {
                 );
                 std::fs::write(&staged, b"KEPT").expect("stage");
                 env.actor
-                    .handle_pull_done(RelativePath::try_new("gone.txt").expect("path"), staged)
+                    .handle_pull_done(
+                        RelativePath::try_new("gone.txt").expect("path"),
+                        staged,
+                        None,
+                    )
                     .await;
                 assert_eq!(
                     env.disk_bytes("gone.txt"),
@@ -2181,7 +2189,11 @@ async fn run_t6_row(name: &str) {
                 let staged = tmp.join("pulled.part");
                 std::fs::write(&staged, b"B").expect("stage");
                 env.actor
-                    .handle_pull_done(RelativePath::try_new("doc.txt").expect("path"), staged)
+                    .handle_pull_done(
+                        RelativePath::try_new("doc.txt").expect("path"),
+                        staged,
+                        None,
+                    )
                     .await;
                 assert!(
                     survives(&env, b"LOCAL-EDIT"),
@@ -2217,7 +2229,11 @@ async fn run_t6_row(name: &str) {
                 let staged = tmp.join("pulled.part");
                 std::fs::write(&staged, b"B").expect("stage");
                 env.actor
-                    .handle_pull_done(RelativePath::try_new("doc.txt").expect("path"), staged)
+                    .handle_pull_done(
+                        RelativePath::try_new("doc.txt").expect("path"),
+                        staged,
+                        None,
+                    )
                     .await;
                 assert!(
                     survives(&env, b"LOCAL-EDIT"),
@@ -2253,7 +2269,11 @@ async fn run_t6_row(name: &str) {
                 let staged = tmp.join("pulled.part");
                 std::fs::write(&staged, b"B").expect("stage");
                 env.actor
-                    .handle_pull_done(RelativePath::try_new("doc.txt").expect("path"), staged)
+                    .handle_pull_done(
+                        RelativePath::try_new("doc.txt").expect("path"),
+                        staged,
+                        None,
+                    )
                     .await;
                 assert!(
                     survives(&env, b"L"),
@@ -2307,7 +2327,11 @@ async fn run_t6_row(name: &str) {
                 std::fs::write(&staged, b"B").expect("stage");
                 env.actor.pause("root missing").await;
                 env.actor
-                    .handle_pull_done(RelativePath::try_new("doc.txt").expect("path"), staged)
+                    .handle_pull_done(
+                        RelativePath::try_new("doc.txt").expect("path"),
+                        staged,
+                        None,
+                    )
                     .await;
                 assert_eq!(env.disk_bytes("doc.txt"), b"A".to_vec());
                 let stored = env.stored_file("doc.txt").await.expect("row");
@@ -2727,7 +2751,11 @@ async fn run_t6_row(name: &str) {
                 let staged = env.root.parent().expect("parent").join("staged-t6.part");
                 std::fs::write(&staged, b"NEW").expect("stage");
                 env.actor
-                    .handle_pull_done(RelativePath::try_new("sub/a.txt").expect("path"), staged)
+                    .handle_pull_done(
+                        RelativePath::try_new("sub/a.txt").expect("path"),
+                        staged,
+                        None,
+                    )
                     .await;
                 assert_eq!(
                     std::fs::read(env.abs("sub.real/a.txt")).expect("kept"),
@@ -4178,7 +4206,7 @@ async fn run_t7_row(name: &str) {
                 .await
                 .expect("unmount");
             env.actor
-                .handle_pull_done(RelativePath::try_new("doc.txt").expect("path"), staged)
+                .handle_pull_done(RelativePath::try_new("doc.txt").expect("path"), staged, None)
                 .await;
             assert_eq!(env.disk_bytes("doc.txt"), b"A".to_vec());
             assert_eq!(

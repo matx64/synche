@@ -334,7 +334,7 @@ impl Store {
         let rows = sqlx::query(
             "SELECT path, local_sig, size FROM files
              WHERE folder_id = ? AND hash = ? AND deleted = 0 AND ignored = 0
-             ORDER BY seq LIMIT ?",
+             ORDER BY seq DESC LIMIT ?",
         )
         .bind(folder_to_blob(folder_id).as_slice())
         .bind(hash.as_slice())

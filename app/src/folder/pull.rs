@@ -1,3 +1,4 @@
+use crate::folder::activity::{Direction, Transfer};
 use crate::folder::apply::{BatchState, Compared, IndexRow, map_compare};
 use crate::folder::author::Recheck;
 use crate::folder::commit::{self, check_ancestors, materialize_copy, prepare_staged};
@@ -86,7 +87,12 @@ impl FolderActor {
         self.publish_status();
     }
 
-    pub(crate) async fn handle_pull_done(&mut self, path: RelativePath, staged: PathBuf) {
+    pub(crate) async fn handle_pull_done(
+        &mut self,
+        path: RelativePath,
+        staged: PathBuf,
+        from: Option<DeviceId>,
+    ) {
         self.in_flight.remove(&path);
         if self.state.paused() {
             let _ = std::fs::remove_file(&staged);
@@ -129,13 +135,24 @@ impl FolderActor {
             return;
         }
         if need.state == STATE_COPY {
-            self.commit_copy(need, staged).await;
+            self.commit_copy(need, staged, from).await;
         } else {
-            self.commit_pull(need, staged).await;
+            self.commit_pull(need, staged, from).await;
         }
     }
 
-    async fn commit_pull(&mut self, need: NeedRow, staged: PathBuf) {
+    fn record_received(&self, path: &RelativePath, from: Option<DeviceId>) {
+        if let Some(device) = from {
+            self.ctx.activity.record(Transfer {
+                direction: Direction::Received,
+                path: path.as_str().to_string(),
+                device,
+                at_ms: self.wall_now_ms(),
+            });
+        }
+    }
+
+    async fn commit_pull(&mut self, need: NeedRow, staged: PathBuf, from: Option<DeviceId>) {
         let path = need.path.clone();
         if let Err(error) = check_ancestors(&self.ctx.root, &path) {
             self.demote_to_failed(&need, Some(&staged), &error).await;
@@ -182,7 +199,7 @@ impl FolderActor {
         let abs = self.ctx.abs(&path);
         let mut sig = sig;
         if lstat(&abs).is_ok_and(|stat| stat.is_dir()) {
-            match self.clear_directory(&need, &staged, &mut bs).await {
+            match self.clear_directory(&need, &staged, from, &mut bs).await {
                 DirOutcome::Cleared => sig = None,
                 DirOutcome::Handled => return,
             }
@@ -205,6 +222,7 @@ impl FolderActor {
             .await;
         match result {
             Ok(outcome) => {
+                self.record_received(&path, from);
                 self.hold_at("after_commit").await;
                 self.settle_commit(merged, &outcome, &base_version, &mut bs)
                     .await;
@@ -237,6 +255,7 @@ impl FolderActor {
         &mut self,
         need: &NeedRow,
         staged: &Path,
+        from: Option<DeviceId>,
         bs: &mut BatchState,
     ) -> DirOutcome {
         let path = &need.path;
@@ -273,7 +292,8 @@ impl FolderActor {
                     return DirOutcome::Handled;
                 };
                 self.flush(bs).await;
-                self.commit_copy(copy_need, staged.to_path_buf()).await;
+                self.commit_copy(copy_need, staged.to_path_buf(), from)
+                    .await;
                 DirOutcome::Handled
             }
             Err(e) => {
@@ -284,7 +304,7 @@ impl FolderActor {
         }
     }
 
-    async fn commit_copy(&mut self, need: NeedRow, staged: PathBuf) {
+    async fn commit_copy(&mut self, need: NeedRow, staged: PathBuf, from: Option<DeviceId>) {
         let Some(origin) = need.copy_of.clone() else {
             self.demote_to_failed(&need, Some(&staged), "copy need without an origin")
                 .await;
@@ -316,6 +336,7 @@ impl FolderActor {
                 .await;
             return;
         };
+        self.record_received(&copy_path, from);
         let _ = std::fs::remove_file(&staged);
         let mut row = need.target.clone();
         row.path = copy_path.clone();

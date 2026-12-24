@@ -299,6 +299,7 @@ impl FileServer for StubFiles {
 
     async fn stream(
         &self,
+        _peer: DeviceId,
         folder: FolderId,
         hash: &ContentHash,
         offset: u64,
