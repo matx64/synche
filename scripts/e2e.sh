@@ -17,6 +17,17 @@ fail() {
 command -v curl >/dev/null || fail "curl is required"
 command -v jq >/dev/null || fail "jq is required"
 command -v python3 >/dev/null || fail "python3 is required"
+command -v git >/dev/null || fail "git is required"
+
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*)
+    native() { cygpath -m "$1"; }
+    jq() { command jq -b "$@"; }
+    ;;
+  *)
+    native() { printf '%s' "$1"; }
+    ;;
+esac
 
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/synche-e2e.XXXXXX")"
 cfg_a="$tmp/a"
@@ -26,15 +37,37 @@ home_b="$tmp/home-b"
 mkdir -p "$home_a" "$home_b" "$cfg_a/config" "$cfg_b/config"
 pid_a=""
 pid_b=""
+http_a=""
+http_b=""
 
 cleanup() {
   status=$?
   trap - EXIT
+  set +e
+  if [ "$status" -ne 0 ]; then
+    for http in $http_a $http_b; do
+      echo "=== folders on $http ===" >&2
+      curl -fsS "http://127.0.0.1:$http/api/folders" >&2
+      echo >&2
+    done
+  fi
   [ -n "$pid_a" ] && kill "$pid_a" 2>/dev/null
   [ -n "$pid_b" ] && kill "$pid_b" 2>/dev/null
   [ -n "$pid_a" ] && wait "$pid_a" 2>/dev/null
   [ -n "$pid_b" ] && wait "$pid_b" 2>/dev/null
   if [ "$status" -ne 0 ]; then
+    for home in "$home_a" "$home_b"; do
+      echo "=== files in $home ===" >&2
+      find "$home/docs" -type f -not -path '*/.git/*' -exec sh -c 'for f; do echo "$f: $(cksum <"$f")"; done' sh {} + >&2
+    done
+    for repo in "$home_a/docs/code" "$home_b/docs/code"; do
+      if [ -d "$repo/.git" ]; then
+        echo "=== $repo ===" >&2
+        git -C "$repo" status --short --branch >&2
+        git -C "$repo" log --all --oneline --decorate -n 10 >&2
+        git -C "$repo" worktree list >&2
+      fi
+    done
     for f in "$tmp/a.log" "$tmp/b.log"; do
       if [ -f "$f" ]; then
         echo "=== $f ===" >&2
@@ -62,7 +95,7 @@ def grab(kind):
         if p not in used:
             used.add(p)
             return p
-print(grab(socket.SOCK_STREAM), grab(socket.SOCK_DGRAM), grab(socket.SOCK_STREAM), grab(socket.SOCK_DGRAM))
+print(grab(socket.SOCK_STREAM), grab(socket.SOCK_DGRAM), grab(socket.SOCK_STREAM), grab(socket.SOCK_DGRAM), end="")
 EOF
 )"
 read -r http_a sync_a http_b sync_b <<<"$ports"
@@ -87,12 +120,12 @@ wait_until() {
 }
 
 start_a() {
-  "$bin" --config-dir "$cfg_a" --http-port "$http_a" --sync-port "$sync_a" >>"$tmp/a.log" 2>&1 &
+  "$bin" --config-dir "$(native "$cfg_a")" --http-port "$http_a" --sync-port "$sync_a" >>"$tmp/a.log" 2>&1 &
   pid_a=$!
 }
 
 start_b() {
-  "$bin" --config-dir "$cfg_b" --http-port "$http_b" --sync-port "$sync_b" >>"$tmp/b.log" 2>&1 &
+  "$bin" --config-dir "$(native "$cfg_b")" --http-port "$http_b" --sync-port "$sync_b" >>"$tmp/b.log" 2>&1 &
   pid_b=$!
 }
 
@@ -187,7 +220,7 @@ write_config() {
   peer_name="$4"
   peer_sync="$5"
   {
-    printf 'home_path = "%s"\n' "$home"
+    printf 'home_path = "%s"\n' "$(native "$home")"
     if [ -n "$peer_id" ]; then
       printf '\n[[device]]\nid = "%s"\nname = "%s"\naddresses = ["127.0.0.1:%s"]\n' "$peer_id" "$peer_name" "$peer_sync"
     fi
@@ -196,6 +229,9 @@ write_config() {
 
 step "binary: $bin"
 step "temp root: $tmp (http A $http_a, sync A $sync_a, http B $http_b, sync B $sync_b)"
+
+export GIT_CONFIG_GLOBAL="$(native "$tmp/gitconfig")"
+printf '[user]\n\tname = e2e\n\temail = e2e@localhost\n[init]\n\tdefaultBranch = trunk\n' >"$tmp/gitconfig"
 
 write_config "$cfg_a/config/config.toml" "$home_a" "" "" ""
 write_config "$cfg_b/config/config.toml" "$home_b" "" "" ""
@@ -240,10 +276,16 @@ api "$http_b" POST "/api/folders/$offer_id/accept" "$token_b" '{"name":"docs"}' 
 wait_until 60 connected_a || fail "A does not see B connected"
 wait_until 60 connected_b || fail "B does not see A connected"
 
-step "journey 1: a file written on A appears on B"
+step "journey 1: a file written on A appears on B, and edits go both ways"
 mkdir -p "$home_a/docs"
 echo "hello from A" >"$home_a/docs/hello.txt"
 wait_until 30 cmp -s "$home_a/docs/hello.txt" "$home_b/docs/hello.txt" || fail "hello.txt did not reach B with the same content"
+echo "edited on B" >>"$home_b/docs/hello.txt"
+wait_until 30 cmp -s "$home_a/docs/hello.txt" "$home_b/docs/hello.txt" || fail "the edit made on B did not reach A"
+grep -q "edited on B" "$home_a/docs/hello.txt" || fail "the edit made on B was undone"
+echo "edited on A" >>"$home_a/docs/hello.txt"
+wait_until 30 cmp -s "$home_a/docs/hello.txt" "$home_b/docs/hello.txt" || fail "the edit made on A did not reach B"
+grep -q "edited on A" "$home_b/docs/hello.txt" || fail "the edit made on A was undone"
 step "journey 1 ok"
 
 step "journey 2: deleting it on A removes it on B"
@@ -273,5 +315,66 @@ wait_until 30 copies_gone || fail "a conflict copy is still on disk after resolv
 wait_until 30 kept_matches || fail "kept content differs between A and B after resolve"
 step "conflict resolved on $conflict_report side, copies gone, content matches"
 step "journey 3 ok"
+
+repo_on() {
+  curl -fsS "http://127.0.0.1:$1/api/folders" |
+    jq -e --arg head "$2" --argjson dirty "$3" 'any(.folders[].repos[]?; .path == "code" and .head == $head and .dirty == $dirty)' >/dev/null
+}
+
+peer_level_on() {
+  curl -fsS "http://127.0.0.1:$1/api/folders" |
+    jq -e --argjson count "$2" '[.folders[].repos[]? | select(.path == "code") | .peers[] | select(.ahead == 0 and .behind == 0)] | length == $count' >/dev/null
+}
+
+tip_matches() {
+  tip_a="$(git -C "$home_a/docs/code" rev-parse -q --verify "$1")" &&
+    tip_b="$(git -C "$home_b/docs/code" rev-parse -q --verify "$1")" &&
+    [ "$tip_a" = "$tip_b" ]
+}
+
+same_repo() {
+  tip_matches HEAD &&
+    [ "$(git -C "$home_a/docs/code" symbolic-ref HEAD)" = "$(git -C "$home_b/docs/code" symbolic-ref HEAD)" ] &&
+    [ -z "$(git -C "$home_a/docs/code" status --porcelain)" ] &&
+    [ -z "$(git -C "$home_b/docs/code" status --porcelain)" ]
+}
+
+side_clean() {
+  [ -z "$(git -C "$home_b/docs/code/side" status --porcelain)" ]
+}
+
+step "journey 4: a repository created on A follows on B, and back"
+mkdir "$home_a/docs/code"
+printf 'one\n' >"$home_a/docs/code/file.txt"
+git -C "$home_a/docs/code" init -q
+wait_until 60 repo_on "$http_b" "trunk (no commits yet)" true || fail "B does not show the new repository"
+git -C "$home_a/docs/code" switch -q -c main
+git -C "$home_a/docs/code" add .
+git -C "$home_a/docs/code" commit -q -m one
+wait_until 30 same_repo || fail "the first commit did not reach B"
+wait_until 60 repo_on "$http_b" main false || fail "B does not show the repository as clean on main"
+wait_until 30 peer_level_on "$http_b" 1 || fail "B does not show A level with it"
+hook="$home_a/docs/code/.git/hooks/reference-transaction"
+mkdir -p "$(dirname "$hook")"
+printf '#!/bin/sh\necho ran >>"%s"\n' "$(native "$tmp/hook-ran")" >"$hook"
+chmod +x "$hook"
+git -C "$home_b/docs/code" switch -q -c feature
+printf 'two\n' >>"$home_b/docs/code/file.txt"
+git -C "$home_b/docs/code" commit -q -a -m two
+wait_until 30 same_repo || fail "the branch and commit made on B did not reach A"
+[ ! -e "$tmp/hook-ran" ] || fail "a repository hook ran while Synche moved the branch"
+git -C "$home_a/docs/code" update-ref refs/keep/probe HEAD
+[ -e "$tmp/hook-ran" ] || fail "the probe hook never runs, so the check above proves nothing"
+rm "$hook"
+git -C "$home_a/docs/code" worktree add -q --relative-paths "$(native "$home_a/docs/code/side")" main
+wait_until 60 test -f "$home_b/docs/code/side/.git" || fail "the worktree did not reach B"
+wait_until 30 test -f "$home_b/docs/code/side/file.txt" || fail "the worktree files did not reach B"
+printf 'three\n' >"$home_a/docs/code/side/three.txt"
+git -C "$home_a/docs/code/side" add .
+git -C "$home_a/docs/code/side" commit -q -m three
+wait_until 30 tip_matches main || fail "the worktree commit did not reach B"
+wait_until 30 side_clean || fail "the worktree on B is not clean: $(git -C "$home_b/docs/code/side" status --porcelain)"
+wait_until 10 mv "$home_b/docs/code" "$home_b/docs/moved" || fail "the repository directory cannot be renamed while Synche runs"
+step "journey 4 ok"
 
 step "all journeys passed"

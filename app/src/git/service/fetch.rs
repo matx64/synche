@@ -31,7 +31,7 @@ pub(super) enum SyncError {
 #[derive(Debug, Clone)]
 pub(super) struct HelperPaths {
     pub bin_dir: PathBuf,
-    pub socket: PathBuf,
+    pub address: OsString,
 }
 
 fn work_tree(
@@ -148,6 +148,7 @@ async fn init(tree: &WorkTree, format: ObjectFormat) -> Result<(), GitError> {
         .arg("--")
         .arg(".");
     run(command).await?.success()?;
+    tree.write(&["config", "core.autocrlf", "input"]).await?;
     Ok(())
 }
 
@@ -179,11 +180,12 @@ pub(super) async fn pull(
     refspec: &str,
     helper: &HelperPaths,
 ) -> Result<(), SyncError> {
-    let mut search = OsString::from(&helper.bin_dir);
-    if let Some(path) = std::env::var_os("PATH") {
-        search.push(":");
-        search.push(path);
-    }
+    let inherited = std::env::var_os("PATH").filter(|path| !path.is_empty());
+    let search = std::env::join_paths(
+        std::iter::once(helper.bin_dir.clone())
+            .chain(inherited.iter().flat_map(std::env::split_paths)),
+    )
+    .map_err(|error| GitError::Failed(error.to_string()))?;
     tree.write_unbounded(|| {
         let mut command = tree.command();
         command
@@ -203,7 +205,7 @@ pub(super) async fn pull(
             ])
             .args([url, refspec])
             .env("PATH", &search)
-            .env(SOCKET_ENV, &helper.socket);
+            .env(SOCKET_ENV, &helper.address);
         command
     })
     .await?;

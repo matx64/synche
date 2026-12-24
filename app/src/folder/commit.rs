@@ -87,7 +87,15 @@ pub fn prepare_staged(staged: &Path, row: &FileInfo) -> io::Result<StatInfo> {
     Ok(crate::folder::sys::sig_of_meta(&staged_file.metadata()?))
 }
 
+pub fn check_name(rel: &RelativePath) -> Result<(), String> {
+    match rel.unsafe_on_windows() {
+        Some(name) if cfg!(windows) => Err(format!("Windows cannot hold the name {name:?}")),
+        _ => Ok(()),
+    }
+}
+
 pub fn check_ancestors(root: &Path, rel: &RelativePath) -> Result<(), String> {
+    check_name(rel)?;
     let mut current = root.to_path_buf();
     let components: Vec<&str> = rel.as_str().split('/').collect();
     for component in components.iter().take(components.len().saturating_sub(1)) {
@@ -122,8 +130,7 @@ pub fn ensure_parents(root: &Path, rel: &RelativePath) -> Result<Vec<RelativePat
         match std::fs::create_dir(&current) {
             Ok(()) => {
                 let suffix = current.strip_prefix(root).unwrap_or(&current);
-                let rel_path = RelativePath::try_from(suffix.to_string_lossy().to_string())
-                    .map_err(|e| e.to_string())?;
+                let rel_path = RelativePath::from_disk(suffix).map_err(|e| e.to_string())?;
                 created.push(rel_path);
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}

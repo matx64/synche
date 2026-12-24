@@ -1,29 +1,35 @@
 use crate::folder::FolderRegistry;
 use crate::git::GitCapability;
+use crate::git::service::{
+    Backoff, FOLLOW_GRACE, GitDeps, GitService, LOCK_RETRY_DELAYS, NEEDS_POLL, current_binary,
+    socket_path,
+};
 use crate::identity::TrustStore;
+use crate::model::DeviceId;
 use crate::net::git_port::GitPeer;
 use crate::store::Store;
 use crate::util::dirs::SyncheDirs;
 use std::sync::Arc;
 
 pub(super) struct GitTransport {
-    #[cfg(unix)]
-    service: Option<Arc<crate::git::service::GitService>>,
+    service: Option<Arc<GitService>>,
+    capability: GitCapability,
 }
 
-#[cfg(unix)]
 impl GitTransport {
     pub(super) fn start(
         dirs: &SyncheDirs,
-        device: crate::model::DeviceId,
+        device: DeviceId,
         capability: GitCapability,
         registry: &Arc<FolderRegistry>,
         store: &Arc<Store>,
         trust: &Arc<TrustStore>,
     ) -> Self {
-        use crate::git::service::{Backoff, GitDeps, GitService, socket_path};
         if !capability.supported() {
-            return Self { service: None };
+            return Self {
+                service: None,
+                capability,
+            };
         }
         let started = std::path::absolute(dirs.data_dir()).and_then(|data_dir| {
             GitService::start(GitDeps {
@@ -37,19 +43,30 @@ impl GitTransport {
                 helper: current_binary()?,
                 env: Vec::new(),
                 backoff: Backoff::DEFAULT,
-                grace: crate::git::service::FOLLOW_GRACE,
-                needs_poll: crate::git::service::NEEDS_POLL,
-                lock_retries: crate::git::service::LOCK_RETRY_DELAYS.to_vec(),
+                grace: FOLLOW_GRACE,
+                needs_poll: NEEDS_POLL,
+                lock_retries: LOCK_RETRY_DELAYS.to_vec(),
             })
         });
-        let service = match started {
-            Ok(service) => Some(service),
+        match started {
+            Ok(service) => Self {
+                service: Some(service),
+                capability,
+            },
             Err(error) => {
                 tracing::warn!("git transport is off: {error}");
-                None
+                Self {
+                    service: None,
+                    capability: GitCapability::Missing(
+                        "the git transport could not start, see the log",
+                    ),
+                }
             }
-        };
-        Self { service }
+        }
+    }
+
+    pub(super) fn capability(&self) -> GitCapability {
+        self.capability
     }
 
     pub(super) fn peer(&self) -> Option<Arc<dyn GitPeer>> {
@@ -63,36 +80,4 @@ impl GitTransport {
             service.shutdown().await;
         }
     }
-}
-
-#[cfg(unix)]
-fn current_binary() -> std::io::Result<std::path::PathBuf> {
-    use std::os::unix::ffi::{OsStrExt, OsStringExt};
-    let path = std::env::current_exe()?;
-    Ok(
-        match path.as_os_str().as_bytes().strip_suffix(b" (deleted)") {
-            Some(kept) => std::ffi::OsString::from_vec(kept.to_vec()).into(),
-            None => path,
-        },
-    )
-}
-
-#[cfg(not(unix))]
-impl GitTransport {
-    pub(super) fn start(
-        _: &SyncheDirs,
-        _: crate::model::DeviceId,
-        _: GitCapability,
-        _: &Arc<FolderRegistry>,
-        _: &Arc<Store>,
-        _: &Arc<TrustStore>,
-    ) -> Self {
-        Self {}
-    }
-
-    pub(super) fn peer(&self) -> Option<Arc<dyn GitPeer>> {
-        None
-    }
-
-    pub(super) async fn shutdown(&self) {}
 }

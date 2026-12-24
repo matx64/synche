@@ -82,6 +82,13 @@ impl GitCapability {
         }
     }
 
+    pub fn reason(self) -> Option<&'static str> {
+        match self {
+            GitCapability::Missing(reason) => Some(reason),
+            _ => None,
+        }
+    }
+
     pub fn warning(self) -> Option<String> {
         let found = match self {
             GitCapability::Ready(_) => return None,

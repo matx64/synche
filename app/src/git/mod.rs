@@ -1,6 +1,5 @@
 mod detect;
 mod probe;
-#[cfg(unix)]
 pub mod service;
 
 #[cfg(all(test, unix))]
@@ -17,5 +16,9 @@ pub const NO_REPO_PROGRAMS: [&str; 4] = [
     "-c",
     "core.fsmonitor=false",
     "-c",
-    "core.hooksPath=/dev/null",
+    if cfg!(windows) {
+        "core.hooksPath=<none>"
+    } else {
+        "core.hooksPath=/dev/null"
+    },
 ];

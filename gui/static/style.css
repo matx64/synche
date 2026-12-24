@@ -1091,6 +1091,10 @@ a.table-row:hover {
     background: var(--color-surface);
 }
 
+.table + .banner {
+    margin-top: var(--space-4);
+}
+
 .notice-list {
     display: grid;
     gap: var(--space-2);
@@ -1474,6 +1478,14 @@ a.table-row:hover {
 
     .conflict-row .grow {
         flex-basis: calc(100% - 30px);
+    }
+
+    .repo-row > .grow {
+        flex: 1 0 calc(100% - 26px);
+    }
+
+    .repo-row > .cell-note {
+        margin-left: 26px;
     }
 
     .conflict-row .row-actions {

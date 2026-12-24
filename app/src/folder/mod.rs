@@ -424,12 +424,14 @@ impl FolderCtx {
         }
     }
 
-    pub fn clear_git_checkouts(&self, repo: &str) {
+    pub fn clear_repo_notes(&self, repo: &str) {
         let prefix = format!("{repo}\u{1}");
         let mut notes = self.git_notes.locked();
         let drop = notes
             .keys()
-            .filter(|(kind, key)| kind == &GitNote::Checkout && key.starts_with(&prefix))
+            .filter(|(kind, key)| {
+                matches!(kind, GitNote::Checkout | GitNote::Fetch) && key.starts_with(&prefix)
+            })
             .cloned()
             .collect::<Vec<_>>();
         let mut changed = false;
@@ -508,7 +510,9 @@ impl FolderCtx {
             let mut notes = self.git_notes.locked();
             let drop = notes
                 .keys()
-                .filter(|(kind, key)| kind == &GitNote::Head && key.ends_with(&marker))
+                .filter(|(kind, key)| {
+                    matches!(kind, GitNote::Head | GitNote::Fetch) && key.ends_with(&marker)
+                })
                 .cloned()
                 .collect::<Vec<_>>();
             for key in drop {
@@ -595,11 +599,10 @@ impl FolderCtx {
 
     pub fn strip_root(&self, path: &std::path::Path) -> Option<Option<RelativePath>> {
         let stripped = path.strip_prefix(&self.root).ok()?;
-        let text = stripped.to_str()?;
-        if text.is_empty() {
+        if stripped.as_os_str().is_empty() {
             return Some(None);
         }
-        RelativePath::try_from(text.to_string()).ok().map(Some)
+        RelativePath::from_disk(stripped).ok().map(Some)
     }
 }
 

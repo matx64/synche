@@ -472,9 +472,10 @@ fn validate_folder_name(name: &str) -> Result<String, String> {
     if name.starts_with('.') {
         return Err("folder name must not start with a dot".to_string());
     }
-    RelativePath::try_from(name.to_string())
-        .map(|_| name.to_string())
-        .map_err(|_| "folder name is not a valid path component".to_string())
+    let path = RelativePath::try_from(name.to_string())
+        .map_err(|_| "folder name is not a valid path component".to_string())?;
+    crate::folder::commit::check_name(&path)?;
+    Ok(name.to_string())
 }
 
 async fn fresh_folder_id(deps: &SupDeps) -> Result<u128, String> {

@@ -1,7 +1,9 @@
+use super::sys;
+pub use super::sys::HELPER_FILE;
+use std::ffi::OsStr;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::Shutdown;
-use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub const HELPER_NAME: &str = "git-remote-synche";
 pub const SOCKET_ENV: &str = "SYNCHE_GIT_SOCKET";
@@ -10,7 +12,7 @@ pub(super) const REFUSED: u8 = 1;
 const CHUNK: usize = 64 * 1024;
 
 pub fn invoked_as_helper(argv0: &Path) -> bool {
-    argv0.file_name().is_some_and(|name| name == HELPER_NAME)
+    argv0.file_stem().is_some_and(|name| name == HELPER_NAME)
 }
 
 pub fn main() -> i32 {
@@ -20,7 +22,7 @@ pub fn main() -> i32 {
         eprintln!("synche: {HELPER_NAME} is run by git");
         return 128;
     };
-    let Some(socket) = std::env::var_os(SOCKET_ENV).map(PathBuf::from) else {
+    let Some(socket) = std::env::var_os(SOCKET_ENV) else {
         eprintln!("synche: {SOCKET_ENV} is not set");
         return 128;
     };
@@ -35,7 +37,7 @@ pub fn main() -> i32 {
 
 pub fn run(
     url: &str,
-    socket: &Path,
+    socket: &OsStr,
     input: impl Read + Send + 'static,
     mut output: impl Write,
 ) -> io::Result<()> {
@@ -57,7 +59,7 @@ pub fn run(
             }
         }
     }
-    let mut daemon = UnixStream::connect(socket)?;
+    let mut daemon = sys::connect(socket)?;
     let length = u32::try_from(url.len()).map_err(|_| io::Error::other("url is too long"))?;
     daemon.write_all(&length.to_le_bytes())?;
     daemon.write_all(url.as_bytes())?;

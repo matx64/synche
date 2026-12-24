@@ -1,3 +1,4 @@
+use super::sys;
 use crate::git::{NO_REPO_PROGRAMS, gitdir_target};
 use std::ffi::OsString;
 use std::io;
@@ -11,7 +12,6 @@ use tokio::process::{Child, Command};
 use tokio::time::{sleep, timeout};
 
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
-const TERMINATE_GRACE: Duration = Duration::from_secs(5);
 const INDEX_LOCK: &str = "index.lock";
 const MAX_ERROR_CHARS: usize = 400;
 const INHERITED: [&str; 12] = [
@@ -182,7 +182,7 @@ pub(super) async fn run(command: Command) -> Result<Finished, GitError> {
     match timeout(COMMAND_TIMEOUT, finish(&mut child)).await {
         Ok(finished) => finished,
         Err(_) => {
-            terminate(&mut child).await;
+            sys::terminate(&mut child).await;
             Err(GitError::TimedOut)
         }
     }
@@ -222,15 +222,4 @@ async fn read_all(pipe: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
         pipe.read_to_end(&mut out).await?;
     }
     Ok(out)
-}
-
-async fn terminate(child: &mut Child) {
-    if let Some(pid) = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) {
-        unsafe {
-            libc::kill(pid, libc::SIGTERM);
-        }
-    }
-    if timeout(TERMINATE_GRACE, child.wait()).await.is_err() {
-        let _ = child.kill().await;
-    }
 }

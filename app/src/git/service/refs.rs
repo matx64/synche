@@ -5,7 +5,7 @@ use crate::folder::ignore::{ChainCache, IgnoreRules};
 use crate::folder::{BranchDivergence, FolderCtx, GitNote};
 use crate::model::DeviceId;
 use crate::net::messages::{Head, ObjectFormat, RepoState};
-use crate::util::paths::{RelativePath, device_id_text};
+use crate::util::paths::{RelativePath, device_id_text, real_path};
 use crate::util::sync::MutexExt as _;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -399,7 +399,7 @@ async fn refresh_worktrees(
     if moved.is_empty() && due.is_empty() {
         return;
     }
-    let root = std::fs::canonicalize(&ctx.root).unwrap_or_else(|_| ctx.root.clone());
+    let root = real_path(&ctx.root).unwrap_or_else(|_| ctx.root.clone());
     let mut listed = BTreeSet::new();
     for raw in worktrees {
         if raw.bare || raw.prunable || raw.abs == root.join(&key.1) {
@@ -458,7 +458,7 @@ fn checked_out_elsewhere(
     repo: &str,
     worktrees: &[RawWorktree],
 ) -> BTreeMap<String, String> {
-    let root = std::fs::canonicalize(&ctx.root).unwrap_or_else(|_| ctx.root.clone());
+    let root = real_path(&ctx.root).unwrap_or_else(|_| ctx.root.clone());
     let rules = IgnoreRules::new(ctx.spec.ignore_patterns.clone());
     let mut cache = ChainCache::new();
     let mut out = BTreeMap::new();
@@ -572,7 +572,7 @@ pub(super) async fn apply(
             }
             recorded.insert(branch.clone());
         }
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         holds::at(place(repo)).await;
         let worktrees = super::state::worktree_list(tree).await?;
         elsewhere = checked_out_elsewhere(ctx, repo, &worktrees);
@@ -697,7 +697,7 @@ fn set_head_note(ctx: &FolderCtx, repo: &str, device: DeviceId, note: Option<&st
     ctx.set_git_note(GitNote::Head, &key, text);
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod holds {
     use crate::util::sync::MutexExt as _;
     use std::collections::HashMap;

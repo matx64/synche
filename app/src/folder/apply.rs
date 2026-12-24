@@ -2,8 +2,8 @@ use super::actor::FolderActor;
 use super::author::Recheck;
 use super::ignore::ChainCache;
 use crate::folder::commit::{
-    CommitOutcome, DeleteOutcome, Displaced, check_ancestors, commit_delete, commit_file,
-    ensure_parents, symlink_copy_hash,
+    CommitOutcome, DeleteOutcome, Displaced, check_ancestors, check_name, commit_delete,
+    commit_file, ensure_parents, symlink_copy_hash,
 };
 use crate::folder::needs::{self, NeedMap, TrackedNeed};
 use crate::folder::sys::StatInfo;
@@ -404,6 +404,20 @@ impl FolderActor {
                 .is_ignored();
         if ignored {
             self.record_ignored_need(row, bs);
+            return Ok(());
+        }
+        if let Err(problem) = check_name(&row.path) {
+            if !row.deleted || local.as_ref().is_some_and(|local| !local.file.deleted) {
+                return Err(ApplyError::Fail(problem));
+            }
+            let merged = match &local {
+                Some(local) => merge_equal(&local.file, &row)
+                    .map_err(|full| ApplyError::Fail(full.to_string()))?,
+                None => Some(row),
+            };
+            if let Some(merged) = merged {
+                self.write_row_now(merged, None, bs);
+            }
             return Ok(());
         }
         if !row.deleted

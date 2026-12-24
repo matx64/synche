@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::io;
 use std::ops::Deref;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 use unicode_normalization::{UnicodeNormalization, is_nfc};
 
@@ -73,6 +74,24 @@ impl RelativePath {
 
     pub fn validate(input: &str) -> Result<(), PathError> {
         validate(input)
+    }
+
+    pub fn from_disk(relative: &Path) -> Result<Self, PathError> {
+        let mut text = String::new();
+        for component in relative.components() {
+            let Component::Normal(name) = component else {
+                return Err(PathError::Unsafe);
+            };
+            if !text.is_empty() {
+                text.push('/');
+            }
+            text.push_str(name.to_str().ok_or(PathError::Unsafe)?);
+        }
+        Self::try_from(text)
+    }
+
+    pub fn unsafe_on_windows(&self) -> Option<&str> {
+        self.0.split('/').find(|name| is_unsafe_on_windows(name))
     }
 
     pub fn as_str(&self) -> &str {
@@ -207,6 +226,32 @@ fn validate(s: &str) -> Result<(), PathError> {
     Ok(())
 }
 
+fn is_unsafe_on_windows(name: &str) -> bool {
+    let is_reserved = |c: char| c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*');
+    if name.ends_with(['.', ' ']) || name.contains(is_reserved) {
+        return true;
+    }
+    let upper = name.to_ascii_uppercase();
+    let is_index = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+    if ["GIT~", "SYNCHE~"]
+        .iter()
+        .any(|short| upper.strip_prefix(short).is_some_and(is_index))
+    {
+        return true;
+    }
+    let device = upper.split('.').next().unwrap_or_default().trim_end();
+    matches!(device, "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
+        || ["COM", "LPT"].iter().any(|port| {
+            device
+                .strip_prefix(port)
+                .and_then(|index| {
+                    let mut index = index.chars();
+                    index.next().filter(|_| index.next().is_none())
+                })
+                .is_some_and(|c| matches!(c, '1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'))
+        })
+}
+
 fn split_dir_file(path: &str) -> (&str, &str) {
     match path.rfind('/') {
         Some(i) => (&path[..=i], &path[i + 1..]),
@@ -327,6 +372,37 @@ fn base32_encode(bytes: &[u8], cap: Option<usize>) -> String {
         out.push(SHORT_ID_ALPHABET[index] as char);
     }
     out
+}
+
+pub fn real_path(path: &Path) -> io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(without_verbatim_prefix)
+}
+
+#[cfg(not(windows))]
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
+}
+
+#[cfg(windows)]
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let mut components = path.components();
+    let mut plain = match components.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::VerbatimDisk(disk) => PathBuf::from(format!("{}:\\", char::from(disk))),
+            Prefix::VerbatimUNC(server, share) => {
+                let mut unc = std::ffi::OsString::from("\\\\");
+                unc.push(server);
+                unc.push("\\");
+                unc.push(share);
+                PathBuf::from(unc)
+            }
+            _ => return path,
+        },
+        _ => return path,
+    };
+    plain.extend(components);
+    plain
 }
 
 pub fn short_id(bytes: &[u8]) -> String {

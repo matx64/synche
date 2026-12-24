@@ -1,11 +1,13 @@
 use super::command::GitError;
 use super::fetch::{self, SyncError};
 use super::refs;
+use super::state::note_key;
 use super::{GitService, RepoKey, remotes, socket, state, until_stopped};
 use crate::folder::{FolderCtx, FolderStateKind, GitNote};
 use crate::model::{DeviceId, FolderId};
 use crate::net::link::Link;
 use crate::net::messages::RepoState;
+use crate::util::paths::device_id_text;
 use crate::util::sync::MutexExt;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -261,8 +263,9 @@ impl GitService {
                 return;
             };
             let outcome = self.follow(&device, serial, &key, &job).await;
-            self.report(&key, &outcome);
-            match self.settle(&device, serial, &key, job.revision, &outcome) {
+            let next_step = self.settle(&device, serial, &key, job.revision, &outcome);
+            self.report(&device, &key, &job.name, &outcome);
+            match next_step {
                 Next::Again => {}
                 Next::Stop => return,
                 wait @ Next::Wait(..) => next = Some(wait),
@@ -372,13 +375,19 @@ impl GitService {
         }
     }
 
-    fn report(&self, key: &RepoKey, outcome: &Result<(), SyncError>) {
+    fn report(
+        &self,
+        device: &DeviceId,
+        key: &RepoKey,
+        name: &str,
+        outcome: &Result<(), SyncError>,
+    ) {
         let place = if key.1.is_empty() { "." } else { &key.1 };
         let note = match outcome {
             Ok(()) => None,
             Err(SyncError::Skipped(reason)) => {
                 tracing::debug!("not fetching {place:?}: {reason}");
-                return;
+                None
             }
             Err(error @ SyncError::Git(GitError::Locked { .. })) => {
                 Some(format!("{error} in {place}"))
@@ -390,11 +399,28 @@ impl GitService {
             }
             Err(error) => {
                 tracing::warn!("fetch into {place:?} failed: {error}");
-                return;
+                let repeated = self
+                    .grudges
+                    .locked()
+                    .get(&(*device, key.clone()))
+                    .is_some_and(|failed| failed.count > 1);
+                if !repeated {
+                    return;
+                }
+                let name = self
+                    .trust
+                    .device_name(device)
+                    .unwrap_or_else(|| name.to_string());
+                Some(format!(
+                    "git sync with {name} keeps failing in {place}: {error}"
+                ))
             }
         };
+        let peers = self.peers.locked();
         if let Some(ctx) = self.registry.get(key.0) {
-            ctx.set_git_note(GitNote::Fetch, &key.1, note);
+            let note = note.filter(|_| peers.contains_key(device));
+            let id = note_key(&key.1, &device_id_text(*device));
+            ctx.set_git_note(GitNote::Fetch, &id, note);
         }
     }
 }

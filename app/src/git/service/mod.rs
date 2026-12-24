@@ -9,10 +9,11 @@ pub mod remotes;
 mod serve;
 mod socket;
 mod state;
+mod sys;
 mod watch;
 mod worktrees;
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;
 
 use crate::folder::{FolderRegistry, FolderStateKind};
@@ -35,10 +36,11 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::future::Future;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
-use tokio::net::{UnixListener, UnixStream};
+use sys::{Endpoint, Listener, Stream};
+pub use sys::{current_binary, socket_path};
 use tokio::sync::{Mutex as TokioMutex, Semaphore, mpsc, watch as signal};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
@@ -74,19 +76,6 @@ pub struct GitDeps {
     pub lock_retries: Vec<Duration>,
 }
 
-pub fn socket_path(data_dir: &Path) -> PathBuf {
-    let runtime = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute() && path.is_dir());
-    match runtime {
-        Some(runtime) => {
-            let hash = blake3::hash(data_dir.as_os_str().as_encoded_bytes()).to_hex();
-            runtime.join(format!("synche/git-{}.sock", &hash[..16]))
-        }
-        None => data_dir.join("run/git.sock"),
-    }
-}
-
 pub(super) type RepoKey = (FolderId, String);
 
 pub struct GitService {
@@ -97,6 +86,7 @@ pub struct GitService {
     trust: Arc<TrustStore>,
     capability: GitCapability,
     helper: HelperPaths,
+    endpoint: Endpoint,
     env: GitEnv,
     backoff: Backoff,
     grace: Duration,
@@ -140,8 +130,8 @@ impl GitService {
     }
 
     pub fn start(deps: GitDeps) -> io::Result<Arc<Self>> {
-        install_helper(&deps.bin_dir, &deps.helper)?;
-        let listener = socket::bind(&deps.socket)?;
+        sys::install_helper(&deps.bin_dir, &deps.helper)?;
+        let (listener, endpoint) = Listener::bind(&deps.socket)?;
         let (changed_tx, changed_rx) = mpsc::unbounded_channel();
         let watcher = RepoWatcher::new(changed_tx)?;
         let service = Arc::new_cyclic(|me| Self {
@@ -153,8 +143,9 @@ impl GitService {
             capability: deps.capability,
             helper: HelperPaths {
                 bin_dir: deps.bin_dir,
-                socket: deps.socket,
+                address: endpoint.address().to_os_string(),
             },
+            endpoint,
             env: deps.env.into(),
             backoff: deps.backoff,
             grace: deps.grace,
@@ -188,7 +179,7 @@ impl GitService {
             })
             .await;
         }
-        let _ = std::fs::remove_file(&self.helper.socket);
+        self.endpoint.close();
     }
 
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
@@ -206,13 +197,13 @@ impl GitService {
         self.locks.locked().entry(key.clone()).or_default().clone()
     }
 
-    async fn accept(self: Arc<Self>, listener: UnixListener) {
+    async fn accept(self: Arc<Self>, listener: Listener) {
         let mut stop = self.stop.subscribe();
         loop {
             tokio::select! {
                 () = until_stopped(&mut stop) => return,
                 accepted = listener.accept() => match accepted {
-                    Ok((stream, _)) => {
+                    Ok(stream) => {
                         let service = self.clone();
                         self.spawn(async move {
                             if let Err(error) = service.relay(stream).await {
@@ -229,8 +220,12 @@ impl GitService {
         }
     }
 
-    async fn relay(&self, mut stream: UnixStream) -> io::Result<()> {
-        let target = timeout(HELPER_DEADLINE, socket::read_target(&mut stream)).await??;
+    async fn relay(&self, mut stream: Stream) -> io::Result<()> {
+        let target = timeout(HELPER_DEADLINE, async {
+            self.endpoint.admit(&mut stream).await?;
+            socket::read_target(&mut stream).await
+        })
+        .await??;
         let found = self
             .peers
             .locked()
@@ -323,18 +318,4 @@ impl GitPeer for GitService {
             GitService::forget_peer(&me, peer);
         }
     }
-}
-
-fn install_helper(bin_dir: &Path, target: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(bin_dir)?;
-    let link = bin_dir.join(helper::HELPER_NAME);
-    if std::fs::read_link(&link).is_ok_and(|current| current == target) {
-        return Ok(());
-    }
-    match std::fs::remove_file(&link) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    std::os::unix::fs::symlink(target, link)
 }

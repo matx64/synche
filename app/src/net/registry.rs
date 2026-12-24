@@ -24,6 +24,7 @@ struct LiveSession {
     link: Arc<dyn Link>,
     eject: Arc<Notify>,
     eject_reason: Arc<StdMutex<Option<Close>>>,
+    capabilities: Option<u64>,
 }
 
 impl LiveSession {
@@ -69,6 +70,14 @@ pub struct ClaimHandle {
 }
 
 impl ClaimHandle {
+    pub fn note_capabilities(&self, capabilities: u64) {
+        if let Some(session) = self.live.lock().get_mut(&self.key)
+            && Arc::ptr_eq(&session.eject, &self.eject)
+        {
+            session.capabilities = Some(capabilities);
+        }
+    }
+
     pub async fn ejected(&self) -> Close {
         loop {
             let notified = self.eject.notified();
@@ -162,6 +171,13 @@ impl SessionSet {
         self.live.lock().contains_key(key)
     }
 
+    pub fn capabilities(&self, key: &DeviceId) -> Option<u64> {
+        self.live
+            .lock()
+            .get(key)
+            .and_then(|session| session.capabilities)
+    }
+
     pub fn ended_at(&self, key: &DeviceId) -> Option<i64> {
         self.live.ended.locked().get(key).copied()
     }
@@ -223,6 +239,7 @@ impl SessionSet {
                         link: link.clone(),
                         eject: Arc::new(Notify::new()),
                         eject_reason: Arc::new(StdMutex::new(None)),
+                        capabilities: None,
                     };
                     let handle = ClaimHandle {
                         key: *key,
@@ -310,6 +327,7 @@ impl SessionSet {
                     link: link.clone(),
                     eject: Arc::new(Notify::new()),
                     eject_reason: Arc::new(StdMutex::new(None)),
+                    capabilities: None,
                 };
                 let handle = ClaimHandle {
                     key: *key,
