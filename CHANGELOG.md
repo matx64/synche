@@ -26,6 +26,7 @@ Core v1 reworks the daemon end to end. The notes below cover the merged rework P
 
 ### Changed
 - Synche stops in under a second. It could take 15 s or more while a folder was syncing or a device had just disconnected.
+- Folders with many files sync much faster. Downloads were limited to 8 files per second whatever the network speed.
 - Uncommitted changes in a repository show about a second after an edit instead of up to 30 s, and an idle repository runs about a tenth of the git processes it did.
 - Repositories Synche creates set `core.autocrlf=input`, so files a Windows device checked out with CRLF do not show as modified.
 - Activity also lists the files this device sends, and shows a file as received only once it is on disk.

@@ -51,6 +51,7 @@ pub(crate) struct FolderActor {
     pub(crate) next_seq: u64,
     pub(crate) max_seq: u64,
     pub(crate) in_flight: HashSet<RelativePath>,
+    pub(crate) ready: std::collections::VecDeque<RelativePath>,
     pub(crate) new_dirs: HashSet<RelativePath>,
     pub(crate) sources: HashMap<RelativePath, crate::model::DeviceId>,
     pub(crate) reset_watch: super::resets::ResetWatch,
@@ -88,6 +89,7 @@ impl FolderActor {
             next_seq: 1,
             max_seq: 0,
             in_flight: HashSet::new(),
+            ready: Default::default(),
             new_dirs: HashSet::new(),
             sources: HashMap::new(),
             reset_watch: super::resets::ResetWatch::default(),
@@ -242,6 +244,7 @@ impl FolderActor {
                 }
                 Some(FolderMsg::RemoteBatch(peer, batch, done)) => {
                     let outcome = self.apply_batch(peer, batch).await;
+                    self.dispatch_due_pulls();
                     let _ = done.send(outcome);
                 }
                 Some(FolderMsg::RecordsStored(replicas)) => {
