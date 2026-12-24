@@ -210,6 +210,7 @@ async fn info(
         "git": {
             "supported": state.git.supported(),
             "version": state.git.version().map(|version| version.to_string()),
+            "reason": state.git.reason(),
         },
         "warnings": warnings,
     }))

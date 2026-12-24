@@ -43,6 +43,22 @@ fn paths_and_conflict_names() {
     for path in ["sync", "sync/file.txt", "sync/nested/file.txt"] {
         assert!(rel(path).is_safe_sync_path(), "{path}");
     }
+    for (path, unsafe_name) in [
+        ("C:/Users/me/file", Some("C:")),
+        ("repo/file.txt:stream", Some("file.txt:stream")),
+        ("repo/.git./config", Some(".git.")),
+        ("repo/.git /config", Some(".git ")),
+        ("repo/git~1/config", Some("git~1")),
+        ("SYNCHE~1/folder.toml", Some("SYNCHE~1")),
+        ("a/nul.txt", Some("nul.txt")),
+        ("a/COM1", Some("COM1")),
+        ("a/.gitignore", None),
+        ("a/git~notes", None),
+        ("a/com10.txt", None),
+        ("a/console.log", None),
+    ] {
+        assert_eq!(rel(path).unsafe_on_windows(), unsafe_name, "{path}");
+    }
     assert!(
         RelativePath::try_new(&long_stem(256)).is_err(),
         "component above 255 bytes"

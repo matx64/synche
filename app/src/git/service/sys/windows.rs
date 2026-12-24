@@ -31,7 +31,7 @@ impl Listener {
 
     pub(in crate::git::service) async fn accept(&self) -> io::Result<Stream> {
         let (stream, _) = self.0.accept().await?;
-        stream.set_nodelay(true)?;
+        let _ = stream.set_nodelay(true);
         Ok(stream)
     }
 }
@@ -78,6 +78,15 @@ pub fn socket_path(data_dir: &Path) -> PathBuf {
 
 pub fn install_helper(bin_dir: &Path, target: &Path) -> io::Result<()> {
     std::fs::create_dir_all(bin_dir)?;
+    for entry in std::fs::read_dir(bin_dir)?.flatten() {
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|name| {
+            name.strip_prefix(HELPER_FILE)
+                .is_some_and(|rest| rest.starts_with('.'))
+        }) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
     let helper = bin_dir.join(HELPER_FILE);
     let signature = |path: &Path| {
         let meta = std::fs::metadata(path)?;
@@ -89,9 +98,15 @@ pub fn install_helper(bin_dir: &Path, target: &Path) -> io::Result<()> {
     }
     let staged = bin_dir.join(format!("{HELPER_FILE}.{}", std::process::id()));
     std::fs::copy(target, &staged)?;
-    std::fs::rename(&staged, &helper).inspect_err(|_| {
-        let _ = std::fs::remove_file(&staged);
-    })
+    std::fs::rename(&staged, &helper)
+        .or_else(|_| {
+            let running = bin_dir.join(format!("{HELPER_FILE}.{}.old", std::process::id()));
+            std::fs::rename(&helper, running)?;
+            std::fs::rename(&staged, &helper)
+        })
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&staged);
+        })
 }
 
 pub fn current_binary() -> io::Result<PathBuf> {

@@ -1,11 +1,13 @@
 use super::command::GitError;
 use super::fetch::{self, SyncError};
 use super::refs;
+use super::state::note_key;
 use super::{GitService, RepoKey, remotes, socket, state, until_stopped};
 use crate::folder::{FolderCtx, FolderStateKind, GitNote};
 use crate::model::{DeviceId, FolderId};
 use crate::net::link::Link;
 use crate::net::messages::RepoState;
+use crate::util::paths::device_id_text;
 use crate::util::sync::MutexExt;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -385,7 +387,7 @@ impl GitService {
             Ok(()) => None,
             Err(SyncError::Skipped(reason)) => {
                 tracing::debug!("not fetching {place:?}: {reason}");
-                return;
+                None
             }
             Err(error @ SyncError::Git(GitError::Locked { .. })) => {
                 Some(format!("{error} in {place}"))
@@ -402,7 +404,7 @@ impl GitService {
                     .locked()
                     .get(&(*device, key.clone()))
                     .is_some_and(|failed| failed.count > 1);
-                if !repeated || !self.peers.locked().contains_key(device) {
+                if !repeated {
                     return;
                 }
                 let name = self
@@ -414,8 +416,11 @@ impl GitService {
                 ))
             }
         };
+        let peers = self.peers.locked();
         if let Some(ctx) = self.registry.get(key.0) {
-            ctx.set_git_note(GitNote::Fetch, &key.1, note);
+            let note = note.filter(|_| peers.contains_key(device));
+            let id = note_key(&key.1, &device_id_text(*device));
+            ctx.set_git_note(GitNote::Fetch, &id, note);
         }
     }
 }

@@ -374,8 +374,8 @@ function gitOffNotes(folder, devices) {
 
 function gitNote(info) {
   if (info && !info.git.supported) {
-    const found = info.git.version ? `This device has git ${e(info.git.version)}. ` : "";
-    return `<strong>Git sync is off on this device.</strong> ${found}Install git 2.48 or newer and restart Synche to sync commits and branches. Files still sync and .git/ is left alone.`;
+    const found = info.git.version ? `This device has git ${e(info.git.version)}. ` : info.git.reason ? `Reason: ${e(info.git.reason)}. ` : "";
+    return `<strong>Git sync is off on this device.</strong> ${found}Syncing commits and branches needs git 2.48 or newer. Restart Synche after installing it. Files still sync and .git/ is left alone.`;
   }
   return "<strong>Git aware.</strong> .gitignore rules apply. Commits and branches sync through git, and .git/ is never copied.";
 }

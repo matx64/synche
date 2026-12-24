@@ -65,9 +65,18 @@ impl RepoWatcher {
 
     #[cfg(windows)]
     pub(super) fn watch(&mut self, root: &Path, git_dir: &Path) {
-        if !self.roots.contains_key(root)
-            && let Err(error) = self.debouncer.watch(root, notify::RecursiveMode::Recursive)
-        {
+        let known = self.roots.get(root);
+        if known.is_some_and(|git_dirs| !git_dirs.contains(git_dir)) {
+            self.roots
+                .entry(root.to_path_buf())
+                .or_default()
+                .insert(git_dir.to_path_buf());
+            return;
+        }
+        if known.is_some() {
+            let _ = self.debouncer.unwatch(root);
+        }
+        if let Err(error) = self.debouncer.watch(root, notify::RecursiveMode::Recursive) {
             tracing::warn!("could not watch {}: {error}", root.display());
             return;
         }

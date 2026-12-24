@@ -57,7 +57,9 @@ impl GitTransport {
                 tracing::warn!("git transport is off: {error}");
                 Self {
                     service: None,
-                    capability: GitCapability::Missing("the git transport could not start"),
+                    capability: GitCapability::Missing(
+                        "the git transport could not start, see the log",
+                    ),
                 }
             }
         }

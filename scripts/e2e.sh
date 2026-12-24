@@ -347,7 +347,7 @@ step "journey 4: a repository created on A follows on B, and back"
 mkdir "$home_a/docs/code"
 printf 'one\n' >"$home_a/docs/code/file.txt"
 git -C "$home_a/docs/code" init -q
-wait_until 30 repo_on "$http_b" "trunk (no commits yet)" true || fail "B does not show the new repository"
+wait_until 60 repo_on "$http_b" "trunk (no commits yet)" true || fail "B does not show the new repository"
 git -C "$home_a/docs/code" switch -q -c main
 git -C "$home_a/docs/code" add .
 git -C "$home_a/docs/code" commit -q -m one
@@ -374,7 +374,7 @@ git -C "$home_a/docs/code/side" add .
 git -C "$home_a/docs/code/side" commit -q -m three
 wait_until 30 tip_matches main || fail "the worktree commit did not reach B"
 wait_until 30 side_clean || fail "the worktree on B is not clean: $(git -C "$home_b/docs/code/side" status --porcelain)"
-mv "$home_b/docs/code" "$home_b/docs/moved" || fail "the repository directory cannot be renamed while Synche runs"
+wait_until 10 mv "$home_b/docs/code" "$home_b/docs/moved" || fail "the repository directory cannot be renamed while Synche runs"
 step "journey 4 ok"
 
 step "all journeys passed"

@@ -16,7 +16,7 @@ mod worktrees;
 #[cfg(all(test, unix))]
 mod tests;
 
-use crate::folder::{FolderRegistry, FolderStateKind, GitNote};
+use crate::folder::{FolderRegistry, FolderStateKind};
 use crate::git::GitCapability;
 use crate::identity::TrustStore;
 use crate::model::{DeviceId, FolderId};
@@ -262,13 +262,8 @@ impl Drop for Attached {
                 .get(&self.device)
                 .is_some_and(|peer| peer.serial == self.serial)
             {
-                let heard = peers.remove(&self.device).map(|peer| peer.heard);
+                peers.remove(&self.device);
                 drop(peers);
-                for key in heard.into_iter().flat_map(HashMap::into_keys) {
-                    if let Some(ctx) = service.registry.get(key.0) {
-                        ctx.set_git_note(GitNote::Fetch, &key.1, None);
-                    }
-                }
                 service.forget_peer(&self.device);
             }
         }

@@ -180,9 +180,10 @@ pub(super) async fn pull(
     refspec: &str,
     helper: &HelperPaths,
 ) -> Result<(), SyncError> {
-    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let inherited = std::env::var_os("PATH").filter(|path| !path.is_empty());
     let search = std::env::join_paths(
-        std::iter::once(helper.bin_dir.clone()).chain(std::env::split_paths(&inherited)),
+        std::iter::once(helper.bin_dir.clone())
+            .chain(inherited.iter().flat_map(std::env::split_paths)),
     )
     .map_err(|error| GitError::Failed(error.to_string()))?;
     tree.write_unbounded(|| {
