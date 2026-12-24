@@ -1091,7 +1091,7 @@ a.table-row:hover {
     background: var(--color-surface);
 }
 
-.table + .notice {
+.table + .banner {
     margin-top: var(--space-4);
 }
 

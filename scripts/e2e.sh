@@ -37,16 +37,29 @@ home_b="$tmp/home-b"
 mkdir -p "$home_a" "$home_b" "$cfg_a/config" "$cfg_b/config"
 pid_a=""
 pid_b=""
+http_a=""
+http_b=""
 
 cleanup() {
   status=$?
   trap - EXIT
   set +e
+  if [ "$status" -ne 0 ]; then
+    for http in $http_a $http_b; do
+      echo "=== folders on $http ===" >&2
+      curl -fsS "http://127.0.0.1:$http/api/folders" >&2
+      echo >&2
+    done
+  fi
   [ -n "$pid_a" ] && kill "$pid_a" 2>/dev/null
   [ -n "$pid_b" ] && kill "$pid_b" 2>/dev/null
   [ -n "$pid_a" ] && wait "$pid_a" 2>/dev/null
   [ -n "$pid_b" ] && wait "$pid_b" 2>/dev/null
   if [ "$status" -ne 0 ]; then
+    for home in "$home_a" "$home_b"; do
+      echo "=== files in $home ===" >&2
+      find "$home/docs" -type f -not -path '*/.git/*' -exec sh -c 'for f; do echo "$f: $(cksum <"$f")"; done' sh {} + >&2
+    done
     for repo in "$home_a/docs/code" "$home_b/docs/code"; do
       if [ -d "$repo/.git" ]; then
         echo "=== $repo ===" >&2
@@ -263,10 +276,16 @@ api "$http_b" POST "/api/folders/$offer_id/accept" "$token_b" '{"name":"docs"}' 
 wait_until 60 connected_a || fail "A does not see B connected"
 wait_until 60 connected_b || fail "B does not see A connected"
 
-step "journey 1: a file written on A appears on B"
+step "journey 1: a file written on A appears on B, and edits go both ways"
 mkdir -p "$home_a/docs"
 echo "hello from A" >"$home_a/docs/hello.txt"
 wait_until 30 cmp -s "$home_a/docs/hello.txt" "$home_b/docs/hello.txt" || fail "hello.txt did not reach B with the same content"
+echo "edited on B" >>"$home_b/docs/hello.txt"
+wait_until 30 cmp -s "$home_a/docs/hello.txt" "$home_b/docs/hello.txt" || fail "the edit made on B did not reach A"
+grep -q "edited on B" "$home_a/docs/hello.txt" || fail "the edit made on B was undone"
+echo "edited on A" >>"$home_a/docs/hello.txt"
+wait_until 30 cmp -s "$home_a/docs/hello.txt" "$home_b/docs/hello.txt" || fail "the edit made on A did not reach B"
+grep -q "edited on A" "$home_b/docs/hello.txt" || fail "the edit made on A was undone"
 step "journey 1 ok"
 
 step "journey 2: deleting it on A removes it on B"
