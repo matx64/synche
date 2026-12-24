@@ -10,11 +10,13 @@ use crate::model::DeviceId;
 use crate::model::{FileInfo, Kind, Version};
 use crate::util::hash::compute_hash_blocking;
 use crate::util::paths::RelativePath;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use super::actor::FolderActor;
 
 const PULL_CONCURRENCY: usize = 4;
+const READY_CAP: usize = 256;
 
 impl FolderActor {
     pub(crate) fn dispatch_due_pulls(&mut self) {
@@ -24,27 +26,26 @@ impl FolderActor {
         let Some(puller) = self.options.puller.clone() else {
             return;
         };
+        let room = PULL_CONCURRENCY.saturating_sub(self.in_flight.len());
+        if room == 0 {
+            return;
+        }
         let now = tokio::time::Instant::now();
-        let mut due: Vec<(u64, String)> = self
-            .needs
-            .values()
-            .filter(|tracked| {
-                matches!(tracked.row.state.as_str(), STATE_PULL | STATE_COPY)
-                    && tracked.is_due(now)
-                    && !self.in_flight.contains(&tracked.row.path)
-            })
-            .map(|tracked| {
-                (
-                    tracked.row.target.seq,
-                    tracked.row.path.as_str().to_string(),
-                )
-            })
-            .collect();
-        due.sort();
-        due.truncate(PULL_CONCURRENCY.saturating_sub(self.in_flight.len()));
-        for (_, text) in due {
-            let Ok(path) = RelativePath::try_from(text) else {
-                continue;
+        if self.ready.is_empty() {
+            self.ready = self.next_ready(now);
+        }
+        for _ in 0..room {
+            let path = loop {
+                let Some(path) = self.ready.pop_front() else {
+                    return;
+                };
+                if self
+                    .needs
+                    .get(&path)
+                    .is_some_and(|need| self.can_pull(need, now))
+                {
+                    break path;
+                }
             };
             let Some(tracked) = self.needs.get(&path) else {
                 continue;
@@ -54,6 +55,27 @@ impl FolderActor {
             let source = self.sources.get(&path).copied();
             puller.request(self.folder_id(), &row, source);
         }
+    }
+
+    fn can_pull(&self, need: &TrackedNeed, now: tokio::time::Instant) -> bool {
+        matches!(need.row.state.as_str(), STATE_PULL | STATE_COPY)
+            && need.is_due(now)
+            && !self.in_flight.contains(&need.row.path)
+    }
+
+    fn next_ready(&self, now: tokio::time::Instant) -> VecDeque<RelativePath> {
+        let mut due: Vec<(u64, &RelativePath)> = self
+            .needs
+            .values()
+            .filter(|need| self.can_pull(need, now))
+            .map(|need| (need.row.target.seq, &need.row.path))
+            .collect();
+        if due.len() > READY_CAP {
+            due.select_nth_unstable(READY_CAP);
+            due.truncate(READY_CAP);
+        }
+        due.sort_unstable();
+        due.into_iter().map(|(_, path)| path.clone()).collect()
     }
 
     pub(crate) fn handle_peer_ready(&mut self, peer: DeviceId) {
@@ -141,6 +163,9 @@ impl FolderActor {
             self.commit_copy(need, staged, from).await;
         } else {
             self.commit_pull(need, staged, from).await;
+        }
+        if !self.needs.contains_key(&path) {
+            self.dispatch_due_pulls();
         }
     }
 
