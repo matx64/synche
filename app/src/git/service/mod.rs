@@ -4,6 +4,7 @@ mod fetch;
 mod fingerprint;
 mod follow;
 pub mod helper;
+mod marks;
 mod pipe;
 mod refs;
 pub mod remotes;
@@ -111,6 +112,10 @@ pub struct GitService {
     checkouts: Mutex<BTreeMap<RepoKey, BTreeMap<String, String>>>,
     stale_worktrees:
         Mutex<BTreeMap<RepoKey, std::collections::BTreeSet<crate::util::paths::RelativePath>>>,
+    marks: Mutex<HashMap<RepoKey, marks::Marks>>,
+    rechecks: Mutex<std::collections::HashSet<RepoKey>>,
+    kept_worktrees:
+        Mutex<BTreeMap<RepoKey, BTreeMap<crate::util::paths::RelativePath, std::time::Instant>>>,
     sessions: Mutex<u64>,
     tasks: Mutex<Option<JoinSet<()>>>,
 }
@@ -164,6 +169,9 @@ impl GitService {
             refused: Mutex::new(std::collections::BTreeMap::new()),
             checkouts: Mutex::new(BTreeMap::new()),
             stale_worktrees: Mutex::new(BTreeMap::new()),
+            marks: Mutex::new(HashMap::new()),
+            rechecks: Mutex::new(std::collections::HashSet::new()),
+            kept_worktrees: Mutex::new(BTreeMap::new()),
             sessions: Mutex::new(0),
             tasks: Mutex::new(Some(JoinSet::new())),
         });

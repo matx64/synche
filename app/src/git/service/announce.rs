@@ -112,7 +112,7 @@ fn directory(ctx: &FolderCtx, repo: &str) -> PathBuf {
     }
 }
 
-fn has_git_entry(directory: &Path) -> Option<bool> {
+pub(super) fn has_git_entry(directory: &Path) -> Option<bool> {
     match std::fs::symlink_metadata(directory.join(".git")) {
         Ok(_) => Some(true),
         Err(error)
@@ -273,11 +273,17 @@ impl GitService {
             watcher.unwatch(git_dir);
             self.checkouts.locked().remove(key);
             self.stale_worktrees.locked().remove(key);
+            self.marks.locked().remove(key);
+            let kept = self.kept_worktrees.locked().remove(key).unwrap_or_default();
             if let Some(ctx) = self.registry.get(key.0) {
                 ctx.clear_git_divergences(&key.1);
                 ctx.clear_git_worktrees(&key.1);
                 ctx.clear_git_status(&key.1);
                 ctx.clear_repo_notes(&key.1);
+                for path in kept.keys() {
+                    let id = state::note_key(&key.1, path.as_str());
+                    ctx.set_git_note(GitNote::Worktree, &id, None);
+                }
             }
         }
         if !gone.is_empty() {
@@ -350,7 +356,7 @@ impl GitService {
             .unwrap_or_default()
     }
 
-    fn refresh(&self, key: RepoKey) {
+    pub(super) fn refresh(&self, key: RepoKey) {
         let Some(tree) = self
             .repos
             .locked()
@@ -654,6 +660,9 @@ impl GitService {
         let lock = self.repo_lock(&key);
         let (read, due) = {
             let _guard = lock.lock().await;
+            if let Err(error) = self.settle_worktrees(&tree, &ctx, &key).await {
+                tracing::warn!("could not settle the removed worktrees: {error}");
+            }
             let now = self.fingerprint(&key, &ctx, &tree.git_dir()).await;
             let (due, known) = {
                 let mut repos = self.repos.locked();
@@ -699,6 +708,11 @@ impl GitService {
             fresh || read.head_stamp != (0, DeviceId::from_bytes([0; 32])),
             "a non-fresh frame carries the zero stamp"
         );
+        read.marks = self
+            .mark_listed(key, &read.worktrees)
+            .await
+            .inspect_err(|error| tracing::warn!("could not store the worktree marks: {error}"))
+            .ok()?;
         for pending in ctx_pending_under(ctx, &key.1) {
             if views.iter().any(|view| view.path == pending.as_str()) {
                 continue;

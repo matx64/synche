@@ -151,6 +151,7 @@ impl Store {
             "DELETE FROM repos WHERE folder_id = ?",
             "DELETE FROM git_stamps WHERE folder_id = ?",
             "DELETE FROM git_deleted WHERE folder_id = ?",
+            "DELETE FROM git_worktrees WHERE folder_id = ?",
             "DELETE FROM folders WHERE folder_id = ?",
         ] {
             sqlx::query(table)
@@ -397,6 +398,24 @@ impl Store {
             out.push(need_row_from_row(row)?);
         }
         Ok(out)
+    }
+
+    pub async fn has_live_files(
+        &self,
+        folder_id: FolderId,
+        directory: &str,
+    ) -> Result<bool, StoreError> {
+        let row = sqlx::query(
+            "SELECT 1 FROM files WHERE folder_id = ? AND deleted = 0 AND ignored = 0
+             AND (path = ? OR (path > ? AND path < ?)) LIMIT 1",
+        )
+        .bind(folder_to_blob(folder_id).as_slice())
+        .bind(directory)
+        .bind(format!("{directory}/"))
+        .bind(format!("{directory}0"))
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.is_some())
     }
 
     pub async fn pending_need_under(

@@ -15,6 +15,7 @@ pub const REPLICAS_FRAME_BYTES: usize = 1024 * 1024;
 pub const FOLDERS_SPLIT_BYTES: usize = 512 * 1024;
 pub const MAX_REF_NAME_BYTES: usize = 4096;
 pub const MAX_WORKTREES: usize = 256;
+pub const MAX_WORKTREE_MARKS: usize = 2 * MAX_WORKTREES;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
@@ -217,6 +218,13 @@ pub struct WorktreeInfo {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeMark {
+    pub path: String,
+    pub counter: u64,
+    pub removed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoState {
     pub folder_id: crate::model::FolderId,
     pub repo: String,
@@ -225,9 +233,18 @@ pub struct RepoState {
     pub head_stamp: (u64, crate::model::DeviceId),
     pub worktrees: Vec<WorktreeInfo>,
     pub refs: [u8; 32],
+    pub marks: Vec<WorktreeMark>,
 }
 
 impl RepoState {
+    fn decode(payload: &[u8]) -> Result<Self, crate::net::codec::CodecError> {
+        use crate::net::codec::TAG_REPO_STATE;
+        decode_inner(TAG_REPO_STATE, payload).or_else(|_| {
+            let without_marks = [payload, &[0]].concat();
+            decode_inner(TAG_REPO_STATE, &without_marks)
+        })
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         validate_repo_path(&self.repo)?;
         self.head.validate(self.object_format)?;
@@ -240,6 +257,15 @@ impl RepoState {
         for worktree in &self.worktrees {
             validate_repo_path(&worktree.path)?;
             worktree.head.validate(self.object_format)?;
+        }
+        if self.marks.len() > MAX_WORKTREE_MARKS {
+            return Err("worktree marks");
+        }
+        for mark in &self.marks {
+            validate_repo_path(&mark.path)?;
+            if mark.counter >= i64::MAX as u64 {
+                return Err("worktree mark");
+            }
         }
         Ok(())
     }
@@ -324,7 +350,7 @@ impl ControlMsg {
             }
             TAG_INDEX => ControlMsg::Index(decode_inner::<IndexBatch>(tag, payload)?),
             TAG_INDEX_UPDATE => ControlMsg::IndexUpdate(decode_inner::<IndexBatch>(tag, payload)?),
-            TAG_REPO_STATE => ControlMsg::RepoState(decode_inner::<RepoState>(tag, payload)?),
+            TAG_REPO_STATE => ControlMsg::RepoState(RepoState::decode(payload)?),
             TAG_CLOSE => ControlMsg::Close(decode_inner::<Close>(tag, payload)?),
             _ => return Err(CodecError::UnknownTag(tag)),
         };

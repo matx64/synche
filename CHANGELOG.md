@@ -25,6 +25,7 @@ Core v1 reworks the daemon end to end. The notes below cover the merged rework P
 - The Repositories section names a connected device that cannot sync git, and a repository without a commit says so. A fetch that keeps failing shows as a folder warning.
 
 ### Changed
+- Removing a linked worktree on one device removes it on the others. A device that still has files there that do not sync, or unfinished git work, keeps its copy and says why.
 - Synche stops in under a second. It could take 15 s or more while a folder was syncing or a device had just disconnected.
 - Folders with many files sync much faster. Downloads were limited to 8 files per second whatever the network speed.
 - Uncommitted changes in a repository show about a second after an edit instead of up to 30 s, and an idle repository runs about a tenth of the git processes it did.

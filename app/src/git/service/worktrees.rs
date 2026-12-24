@@ -1,5 +1,7 @@
+use super::announce::has_git_entry;
 use super::command::{GitEnv, GitError, WorkTree};
 use super::fetch::SyncError;
+use super::marks::{Mark, wanted};
 use super::state::note_key;
 use super::{GitService, RepoKey};
 use crate::folder::commit::check_ancestors;
@@ -48,7 +50,11 @@ fn inside_repo(repo: &str, rel: &RelativePath) -> bool {
     }
 }
 
-fn target_allowed(ctx: &FolderCtx, repo: &str, rel: &RelativePath) -> Result<(), String> {
+pub(super) fn target_allowed(
+    ctx: &FolderCtx,
+    repo: &str,
+    rel: &RelativePath,
+) -> Result<(), String> {
     if crate::git::is_never_synced(rel) {
         return Err("the path contains .git".to_string());
     }
@@ -81,7 +87,17 @@ async fn add_worktree(
     let text = at.to_string_lossy().into_owned();
     args.push(&text);
     args.push(reference);
-    match tree.write(&args).await {
+    let mut added = tree.write(&args).await;
+    if added
+        .as_ref()
+        .is_err_and(|error| error.to_string().contains("already registered"))
+        && has_git_entry(at) == Some(false)
+    {
+        tree.write(&["worktree", "remove", "--force", &text])
+            .await?;
+        added = tree.write(&args).await;
+    }
+    match added {
         Ok(_) => {
             if let Err(why) = target_allowed(ctx, repo, rel) {
                 return Err(GitError::Failed(why));
@@ -185,6 +201,7 @@ impl GitService {
             return;
         };
         let mut paths = BTreeSet::new();
+        let mut keys = BTreeSet::new();
         {
             let peers = self.peers.locked();
             for peer in peers.values() {
@@ -192,18 +209,27 @@ impl GitService {
                     if key.0 != folder_id {
                         continue;
                     }
-                    for worktree in &heard.state.worktrees {
-                        if let Ok(rel) = RelativePath::try_new(&worktree.path) {
-                            paths.insert(rel);
-                        }
+                    if !heard.state.worktrees.is_empty() {
+                        keys.insert(key.clone());
                     }
                 }
             }
         }
-        paths.retain(|rel| {
-            !ctx.is_local_worktree(rel)
-                && std::fs::symlink_metadata(ctx.abs(rel).join(".git")).is_err()
-        });
+        for key in keys {
+            let marks = self.known_marks(&key).unwrap_or_default();
+            for (path, said) in self.said(&key) {
+                let Ok(rel) = RelativePath::try_new(&path) else {
+                    continue;
+                };
+                let at = ctx.abs(&rel);
+                if !ctx.is_local_worktree(&rel)
+                    && std::fs::symlink_metadata(at.join(".git")).is_err()
+                    && wanted(marks.get(&path).copied(), said, at.exists())
+                {
+                    paths.insert(rel);
+                }
+            }
+        }
         ctx.set_pending_worktrees(paths);
     }
 
@@ -216,12 +242,21 @@ impl GitService {
         env: &GitEnv,
         retries: &Arc<[Duration]>,
     ) -> Result<(), SyncError> {
+        self.settle_worktrees(tree, ctx, key).await?;
+        let marks = self.marks(key).await?;
+        let said = self.said(key);
         let mut failed = false;
         for worktree in &state.worktrees {
             let Ok(rel) = RelativePath::try_new(&worktree.path) else {
                 continue;
             };
             if ctx.is_local_worktree(&rel) {
+                continue;
+            }
+            let abs = ctx.abs(&rel);
+            let own = marks.get(&worktree.path).copied();
+            let said = said.get(&worktree.path).copied().unwrap_or_default();
+            if !wanted(own, said, abs.exists()) {
                 continue;
             }
             let Some((reference, detach)) = target_of(&worktree.head) else {
@@ -233,7 +268,6 @@ impl GitService {
                 continue;
             }
             self.forget_refused(ctx, key, &rel);
-            let abs = ctx.abs(&rel);
             if repo_kind(&abs).is_some() {
                 self.clear_note(ctx, &key.1, rel.as_str());
                 continue;
@@ -242,6 +276,10 @@ impl GitService {
                 Ok(()) => {
                     refresh_index(&abs, env, retries).await;
                     self.forget_refused(ctx, key, &rel);
+                    let counter = said.highest().max(1);
+                    let removed = false;
+                    self.set_mark(key, &worktree.path, Mark { counter, removed })
+                        .await?;
                 }
                 Err(error) => {
                     failed = true;

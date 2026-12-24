@@ -322,6 +322,7 @@ fn announced(repo: &str) -> RepoState {
         head: Head::Unborn("main".to_string()),
         head_stamp: (0, DeviceId::from_bytes([0; 32])),
         worktrees: Vec::new(),
+        marks: Vec::new(),
         refs: [0; 32],
     }
 }
@@ -473,6 +474,10 @@ async fn quiet(x: &Device, y: &Device, repo: &str) -> bool {
             .locked()
             .get(&key)
             .and_then(|local| local.state.clone());
+        now.marks = announced
+            .as_ref()
+            .map(|state| state.marks.clone())
+            .unwrap_or_default();
         if announced.as_ref() != Some(&now) {
             return false;
         }
@@ -505,7 +510,10 @@ async fn heard_catches(x: &Device, y: &Device, repo: &str) -> bool {
     peers
         .get(&y.id)
         .and_then(|peer| peer.heard.get(&key))
-        .is_some_and(|heard| heard.state == now && heard.done && !heard.running)
+        .is_some_and(|heard| {
+            now.marks.clone_from(&heard.state.marks);
+            heard.state == now && heard.done && !heard.running
+        })
 }
 
 async fn until_quiet(x: &Device, y: &Device, repo: &str) {
@@ -1827,30 +1835,53 @@ async fn transport(dir: &Path) {
     .await;
     until_quiet(&a, &b, "").await;
 
-    std::fs::create_dir_all(b.root.join("wt/kept")).expect("ignored directory");
-    std::fs::write(b.root.join("wt/kept/inner.txt"), "keep").expect("ignored file");
+    std::fs::create_dir_all(b.root.join("wt/skipped")).expect("ignored directory");
+    std::fs::write(b.root.join("wt/skipped/inner.txt"), "keep").expect("ignored file");
     git(&a.root, &["worktree", "remove", "wt"]);
+    let registered = |device: &Device| {
+        worktrees_of(&device.root)
+            .iter()
+            .any(|path| path.ends_with("/wt"))
+    };
     eventually(
-        "the dropped worktree's files empty through the file engine",
+        "a removed worktree with an ignored file stays, with a note",
         || {
-            std::fs::symlink_metadata(b.root.join("wt/.git")).is_ok()
-                && std::fs::symlink_metadata(b.root.join("wt/notes.txt")).is_err()
+            b.warning()
+                .contains("kept here: wt: it still has files here (skipped/inner.txt)")
         },
     )
     .await;
     assert!(
-        worktrees_of(&b.root)
-            .iter()
-            .any(|path| path.ends_with("/wt")),
-        "the dropped worktree stays registered"
+        std::fs::symlink_metadata(b.root.join("wt/notes.txt")).is_err() && registered(&b),
+        "the dropped worktree empties and stays registered"
     );
     assert_eq!(
-        std::fs::read_to_string(b.root.join("wt/kept/inner.txt"))
+        std::fs::read_to_string(b.root.join("wt/skipped/inner.txt"))
             .as_deref()
             .ok(),
         Some("keep"),
         "the ignored file survives the drop"
     );
+    assert!(
+        std::fs::symlink_metadata(a.root.join("wt")).is_err(),
+        "the peer that kept it does not bring it back"
+    );
+    std::fs::remove_dir_all(b.root.join("wt/skipped")).expect("ignored directory");
+    eventually("the emptied worktree is removed on the peer", || {
+        std::fs::symlink_metadata(b.root.join("wt")).is_err()
+            && !registered(&b)
+            && !b.warning().contains("kept here")
+    })
+    .await;
+    assert!(
+        oid(&b.root, "refs/heads/linked").is_some(),
+        "the branch stays"
+    );
+    git(&b.root, &["worktree", "add", "--quiet", "wt", "linked"]);
+    eventually("a worktree added again after a removal syncs", || {
+        registered(&a) && registered(&b) && clean(&a.root.join("wt"))
+    })
+    .await;
 
     until_quiet(&a, &b, "").await;
     let evil_tip = git(&a.root, &["rev-parse", "refs/heads/main"]);

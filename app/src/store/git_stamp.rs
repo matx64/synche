@@ -116,6 +116,70 @@ impl Store {
             .bind(repo)
             .execute(&self.pool)
             .await?;
+        sqlx::query("DELETE FROM git_worktrees WHERE folder_id = ? AND repo = ?")
+            .bind(folder.as_slice())
+            .bind(repo)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn git_worktree_marks(
+        &self,
+        folder_id: FolderId,
+        repo: &str,
+    ) -> Result<Vec<(String, i64, bool)>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT path, counter, removed FROM git_worktrees WHERE folder_id = ? AND repo = ?",
+        )
+        .bind(super::queries::folder_to_blob(folder_id).as_slice())
+        .bind(repo)
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|row| {
+                Ok((
+                    row.try_get("path")?,
+                    row.try_get("counter")?,
+                    row.try_get("removed")?,
+                ))
+            })
+            .collect()
+    }
+
+    pub async fn set_git_worktree_mark(
+        &self,
+        folder_id: FolderId,
+        repo: &str,
+        path: &str,
+        counter: i64,
+        removed: bool,
+        keep_removed: usize,
+    ) -> Result<(), StoreError> {
+        let folder = super::queries::folder_to_blob(folder_id);
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "INSERT OR REPLACE INTO git_worktrees (folder_id, repo, path, counter, removed)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind(folder.as_slice())
+        .bind(repo)
+        .bind(path)
+        .bind(counter)
+        .bind(removed)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM git_worktrees WHERE rowid IN (
+               SELECT rowid FROM git_worktrees WHERE folder_id = ? AND repo = ? AND removed = 1
+               ORDER BY rowid DESC LIMIT -1 OFFSET ?)",
+        )
+        .bind(folder.as_slice())
+        .bind(repo)
+        .bind(keep_removed as i64)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         Ok(())
     }
 }

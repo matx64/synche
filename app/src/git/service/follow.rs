@@ -148,6 +148,17 @@ impl GitService {
         }
     }
 
+    pub(super) fn poke(&self, key: &RepoKey) {
+        for heard in self
+            .peers
+            .locked()
+            .values()
+            .filter_map(|peer| peer.heard.get(key))
+        {
+            heard.poke.send_replace(());
+        }
+    }
+
     fn start_fetching(&self, device: DeviceId, serial: u64, key: RepoKey) {
         if let Some(service) = self.me.upgrade() {
             self.spawn(async move { service.fetch_until_current(device, serial, key).await });
