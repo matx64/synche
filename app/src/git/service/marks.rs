@@ -2,14 +2,14 @@ use super::announce::has_git_entry;
 use super::command::WorkTree;
 use super::state::note_key;
 use super::worktrees::target_allowed;
-use super::{GitService, RepoKey, until_stopped};
+use super::{GitService, RepoKey, STATUS_INTERVAL, until_stopped};
 use crate::folder::{FolderCtx, FolderStateKind, GitNote};
 use crate::git::{gitdir_target, tracked_worktree};
 use crate::net::messages::{MAX_WORKTREES, WorktreeInfo, WorktreeMark};
-use crate::store::StoreError;
+use crate::store::{DirectoryRows, StoreError};
 use crate::util::paths::{RelativePath, real_path};
 use crate::util::sync::MutexExt as _;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -60,6 +60,16 @@ pub(super) fn wanted(own: Option<Mark>, said: Said, on_disk: bool) -> bool {
         Some(own) if own.removed => present >= own.counter,
         Some(own) => on_disk || present > own.counter,
     }
+}
+
+pub(super) struct Kept {
+    since: Instant,
+    refused: Option<(Instant, String)>,
+}
+
+pub(super) struct Unlinked {
+    since: Instant,
+    followed: bool,
 }
 
 fn next(counter: u64) -> u64 {
@@ -281,6 +291,8 @@ impl GitService {
         let said = self.said(key);
         let mut kept = BTreeMap::new();
         let mut reaped = false;
+        let mut room =
+            MAX_WORKTREES.saturating_sub(marks.values().filter(|mark| mark.removed).count());
         for (path, said) in &said {
             let Some(counter) = said.removal() else {
                 continue;
@@ -297,7 +309,7 @@ impl GitService {
             }
             let gone = match has_git_entry(&ctx.abs(&rel)) {
                 Some(false) => true,
-                Some(true) if own.is_some() => match self.reap(tree, ctx, &rel).await {
+                Some(true) if own.is_some() => match self.reap(tree, ctx, key, &rel).await {
                     Ok(()) => {
                         tracing::info!("removed the worktree {path:?}, as another device did");
                         reaped = true;
@@ -310,32 +322,68 @@ impl GitService {
                 },
                 _ => false,
             };
+            if gone && own.is_none() {
+                if room == 0 {
+                    continue;
+                }
+                room -= 1;
+            }
             if gone {
                 let removed = true;
                 self.set_mark(key, path, Mark { counter, removed }).await?;
             }
         }
         let mut unsettled = self.note_kept(ctx, key, kept);
+        let mut unlinked = BTreeSet::new();
+        let mut follow = false;
         for (path, own) in self.marks(key).await? {
             let Ok(rel) = RelativePath::try_new(&path) else {
                 continue;
             };
-            if own.removed
-                || ctx.is_local_worktree(&rel)
+            let said = said.get(&path).copied().unwrap_or_default();
+            if ctx.is_local_worktree(&rel)
                 || has_git_entry(&ctx.abs(&rel)) != Some(false)
+                || (own.removed && said.present.is_none())
             {
                 continue;
             }
-            if self.store.has_live_files(key.0, &path).await? {
-                unsettled = true;
-                continue;
-            }
-            let highest = said.get(&path).map_or(0, |said| said.highest());
-            let mark = Mark {
-                counter: next(own.counter.max(highest)),
-                removed: true,
+            let rows = self.store.directory_rows(key.0, &path).await?;
+            let turned = match rows {
+                DirectoryRows::Deleted => !own.removed,
+                DirectoryRows::Live => own.removed,
+                DirectoryRows::Unknown => false,
             };
-            self.set_mark(key, &path, mark).await?;
+            if turned {
+                let mark = Mark {
+                    counter: next(own.counter.max(said.highest())),
+                    removed: !own.removed,
+                };
+                self.set_mark(key, &path, mark).await?;
+                follow |= own.removed;
+            } else if rows == DirectoryRows::Live {
+                let mut all = self.unlinked_worktrees.locked();
+                let state = all
+                    .entry(key.clone())
+                    .or_default()
+                    .entry(path.clone())
+                    .or_insert_with(|| Unlinked {
+                        since: Instant::now(),
+                        followed: false,
+                    });
+                if state.since.elapsed() < self.grace * NOTE_GRACES {
+                    unsettled = true;
+                } else if !state.followed {
+                    state.followed = true;
+                    follow = true;
+                }
+                unlinked.insert(path);
+            }
+        }
+        if let Some(all) = self.unlinked_worktrees.locked().get_mut(key) {
+            all.retain(|path, _| unlinked.contains(path));
+        }
+        if follow {
+            self.follow_again(key);
         }
         if reaped {
             self.poke(key);
@@ -369,6 +417,7 @@ impl GitService {
         &self,
         tree: &WorkTree,
         ctx: &FolderCtx,
+        key: &RepoKey,
         rel: &RelativePath,
     ) -> Result<(), String> {
         let at = ctx.abs(rel);
@@ -386,13 +435,36 @@ impl GitService {
         if OPERATIONS.iter().any(|name| admin.join(name).exists()) {
             return Err("a git operation is in progress".to_string());
         }
-        unfinished(tree, &self.work_tree(at.clone())).await?;
+        if let Some(why) = self.refused_lately(key, rel) {
+            return Err(why);
+        }
+        if let Err(why) = unfinished(tree, &self.work_tree(at.clone())).await {
+            self.kept_worktrees
+                .locked()
+                .entry(key.clone())
+                .or_default()
+                .entry(rel.clone())
+                .or_insert_with(|| Kept {
+                    since: Instant::now(),
+                    refused: None,
+                })
+                .refused = Some((Instant::now(), why.clone()));
+            return Err(why);
+        }
         remove_directory(&at).map_err(|error| error.to_string())?;
         let path = at.to_string_lossy();
         if let Err(error) = tree.write(&["worktree", "remove", "--force", &path]).await {
             tracing::warn!("could not unregister a removed worktree: {error}");
         }
         Ok(())
+    }
+
+    fn refused_lately(&self, key: &RepoKey, rel: &RelativePath) -> Option<String> {
+        let all = self.kept_worktrees.locked();
+        let kept = all.get(key)?.get(rel)?;
+        let (at, why) = kept.refused.as_ref()?;
+        let settled = kept.since.elapsed() >= self.grace * NOTE_GRACES;
+        (settled && at.elapsed() < STATUS_INTERVAL).then(|| why.clone())
     }
 
     fn note_kept(
@@ -412,7 +484,13 @@ impl GitService {
             still
         });
         for (rel, why) in kept {
-            let started = *since.entry(rel.clone()).or_insert_with(Instant::now);
+            let started = since
+                .entry(rel.clone())
+                .or_insert_with(|| Kept {
+                    since: Instant::now(),
+                    refused: None,
+                })
+                .since;
             if started.elapsed() < self.grace * NOTE_GRACES {
                 waiting = true;
             } else {

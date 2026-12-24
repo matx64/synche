@@ -69,6 +69,13 @@ fn decode_target(bytes: &[u8]) -> Result<FileInfo, StoreError> {
     postcard::from_bytes(bytes).map_err(StoreError::Encoding)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectoryRows {
+    Unknown,
+    Live,
+    Deleted,
+}
+
 impl Store {
     pub async fn folder_row(&self, folder_id: FolderId) -> Result<Option<FolderRow>, StoreError> {
         let row = sqlx::query(
@@ -400,22 +407,26 @@ impl Store {
         Ok(out)
     }
 
-    pub async fn has_live_files(
+    pub async fn directory_rows(
         &self,
         folder_id: FolderId,
         directory: &str,
-    ) -> Result<bool, StoreError> {
+    ) -> Result<DirectoryRows, StoreError> {
         let row = sqlx::query(
-            "SELECT 1 FROM files WHERE folder_id = ? AND deleted = 0 AND ignored = 0
-             AND (path = ? OR (path > ? AND path < ?)) LIMIT 1",
+            "SELECT MIN(deleted) AS deleted FROM files WHERE folder_id = ? AND ignored = 0
+             AND (path = ? OR (path > ? AND path < ?))",
         )
         .bind(folder_to_blob(folder_id).as_slice())
         .bind(directory)
         .bind(format!("{directory}/"))
         .bind(format!("{directory}0"))
-        .fetch_optional(&self.pool)
+        .fetch_one(&self.pool)
         .await?;
-        Ok(row.is_some())
+        Ok(match row.try_get::<Option<bool>, _>("deleted")? {
+            None => DirectoryRows::Unknown,
+            Some(true) => DirectoryRows::Deleted,
+            Some(false) => DirectoryRows::Live,
+        })
     }
 
     pub async fn pending_need_under(

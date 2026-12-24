@@ -258,7 +258,8 @@ impl RepoState {
             validate_repo_path(&worktree.path)?;
             worktree.head.validate(self.object_format)?;
         }
-        if self.marks.len() > MAX_WORKTREE_MARKS {
+        let removed = self.marks.iter().filter(|mark| mark.removed).count();
+        if self.marks.len() > MAX_WORKTREE_MARKS || removed > MAX_WORKTREES {
             return Err("worktree marks");
         }
         for mark in &self.marks {

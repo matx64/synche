@@ -8,11 +8,12 @@ use crate::folder::commit::check_ancestors;
 use crate::folder::{FolderCtx, GitNote, is_permanently_excluded};
 use crate::git::{RepoKind, repo_kind};
 use crate::net::messages::{Head, RepoState};
-use crate::util::paths::RelativePath;
+use crate::util::paths::{RelativePath, real_path};
 use crate::util::sync::MutexExt as _;
 use getrandom::fill as random_bytes;
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -71,6 +72,45 @@ pub(super) fn target_allowed(
     Ok(())
 }
 
+fn registered(tree: &WorkTree, at: &Path) -> Option<PathBuf> {
+    let at = real_path(at).ok()?;
+    std::fs::read_dir(tree.git_dir().join("worktrees"))
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|admin| {
+            std::fs::read_to_string(admin.join("gitdir"))
+                .ok()
+                .and_then(|target| {
+                    let pointer = admin.join(target.trim_end());
+                    real_path(pointer.parent()?).ok()
+                })
+                .is_some_and(|directory| directory == at)
+        })
+}
+
+async fn relink(tree: &WorkTree, at: &Path, admin: &Path) -> Result<(), GitError> {
+    let pointer = at.join(".git");
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&pointer)?;
+    let written = writeln!(file, "gitdir: {}", admin.display());
+    drop(file);
+    let path = at.to_string_lossy();
+    let repaired = match written {
+        Ok(()) => tree
+            .write(&["worktree", "repair", "--relative-paths", &path])
+            .await
+            .map(|_| ()),
+        Err(error) => Err(error.into()),
+    };
+    if repaired.is_err() {
+        let _ = std::fs::remove_file(&pointer);
+    }
+    repaired
+}
+
 async fn add_worktree(
     tree: &WorkTree,
     ctx: &FolderCtx,
@@ -87,6 +127,13 @@ async fn add_worktree(
     let text = at.to_string_lossy().into_owned();
     args.push(&text);
     args.push(reference);
+    if has_git_entry(at) == Some(false)
+        && let Some(admin) = registered(tree, at)
+        && std::fs::remove_dir(at).is_err()
+        && at.is_dir()
+    {
+        return relink(tree, at, &admin).await;
+    }
     let mut added = tree.write(&args).await;
     if added
         .as_ref()

@@ -159,6 +159,15 @@ impl GitService {
         }
     }
 
+    pub(super) fn follow_again(&self, key: &RepoKey) {
+        for peer in self.peers.locked().values_mut() {
+            if let Some(heard) = peer.heard.get_mut(key) {
+                heard.done = false;
+            }
+        }
+        self.retry_waiting();
+    }
+
     fn start_fetching(&self, device: DeviceId, serial: u64, key: RepoKey) {
         if let Some(service) = self.me.upgrade() {
             self.spawn(async move { service.fetch_until_current(device, serial, key).await });

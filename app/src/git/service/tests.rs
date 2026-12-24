@@ -1835,6 +1835,17 @@ async fn transport(dir: &Path) {
     .await;
     until_quiet(&a, &b, "").await;
 
+    b.git
+        .set_mark(
+            &repo_key,
+            "restored",
+            super::marks::Mark {
+                counter: 1,
+                removed: false,
+            },
+        )
+        .await
+        .expect("a mark without file rows");
     std::fs::create_dir_all(b.root.join("wt/skipped")).expect("ignored directory");
     std::fs::write(b.root.join("wt/skipped/inner.txt"), "keep").expect("ignored file");
     git(&a.root, &["worktree", "remove", "wt"]);
@@ -1876,6 +1887,10 @@ async fn transport(dir: &Path) {
     assert!(
         oid(&b.root, "refs/heads/linked").is_some(),
         "the branch stays"
+    );
+    assert!(
+        !b.git.marks(&repo_key).await.expect("marks")["restored"].removed,
+        "a worktree the folder lost without deleting it is not a removal"
     );
     git(&b.root, &["worktree", "add", "--quiet", "wt", "linked"]);
     eventually("a worktree added again after a removal syncs", || {

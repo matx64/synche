@@ -115,7 +115,8 @@ pub struct GitService {
     marks: Mutex<HashMap<RepoKey, marks::Marks>>,
     rechecks: Mutex<std::collections::HashSet<RepoKey>>,
     kept_worktrees:
-        Mutex<BTreeMap<RepoKey, BTreeMap<crate::util::paths::RelativePath, std::time::Instant>>>,
+        Mutex<BTreeMap<RepoKey, BTreeMap<crate::util::paths::RelativePath, marks::Kept>>>,
+    unlinked_worktrees: Mutex<HashMap<RepoKey, BTreeMap<String, marks::Unlinked>>>,
     sessions: Mutex<u64>,
     tasks: Mutex<Option<JoinSet<()>>>,
 }
@@ -172,6 +173,7 @@ impl GitService {
             marks: Mutex::new(HashMap::new()),
             rechecks: Mutex::new(std::collections::HashSet::new()),
             kept_worktrees: Mutex::new(BTreeMap::new()),
+            unlinked_worktrees: Mutex::new(HashMap::new()),
             sessions: Mutex::new(0),
             tasks: Mutex::new(Some(JoinSet::new())),
         });

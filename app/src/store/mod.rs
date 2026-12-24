@@ -9,7 +9,7 @@ mod queries;
 mod records;
 mod schema;
 
-pub use folder_ops::{FileWrite, NeedRow, NeedWrite};
+pub use folder_ops::{DirectoryRows, FileWrite, NeedRow, NeedWrite};
 pub use folder_tx::FolderTx;
 pub use records::resync_backoff_ms;
 

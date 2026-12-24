@@ -274,6 +274,7 @@ impl GitService {
             self.checkouts.locked().remove(key);
             self.stale_worktrees.locked().remove(key);
             self.marks.locked().remove(key);
+            self.unlinked_worktrees.locked().remove(key);
             let kept = self.kept_worktrees.locked().remove(key).unwrap_or_default();
             if let Some(ctx) = self.registry.get(key.0) {
                 ctx.clear_git_divergences(&key.1);

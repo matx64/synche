@@ -367,7 +367,7 @@ fn git_messages() {
         (
             "too many worktree marks",
             RepoState {
-                marks: vec![mark("w", 1); 513],
+                marks: vec![mark("w", 1); 257],
                 ..state.clone()
             },
             Some("worktree marks"),
