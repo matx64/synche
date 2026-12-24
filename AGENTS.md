@@ -141,6 +141,8 @@ Folder shares live in the store (`shares` table) and in each folder ctx (`set_sh
 - `unwrap` / `expect` on runtime paths: only for cases that cannot fail, as `expect("<why>")`; input, I/O and peer data return errors. A failing OS random source is an error too: fatal at startup (`KeyError::Entropy`), a 500 over HTTP.
 - Conflict copy names: `util::paths::conflict_file_name` / `is_conflict_file` / `conflict_origin`.
 - Content hash + signature retry: `util::hash`.
+- Disk paths (watch events, directories just created) become a `RelativePath` through `RelativePath::from_disk`, which joins components with `/`; never `try_from` on a path string, which refuses every Windows `\`.
+- Names Windows resolves to something else: `RelativePath::unsafe_on_windows`, enforced only on Windows by `commit::check_name` (in `check_ancestors` and at the start of `folder::apply`), as a failed need and never a violation.
 - Canonical paths compared with git output: `util::paths::real_path` (drops the Windows `\\?\` prefix), never bare `std::fs::canonicalize`.
 - `.git` rules, `gitdir:` parsing, bare-repo detection and the git version: `git`. The worktree porcelain parser: `git::service::state::worktree_list`.
 - Running git and its lock retries: `git::service::command`. Remote names: `git::service::remotes`.

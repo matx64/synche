@@ -391,13 +391,6 @@ impl FolderActor {
             )));
         }
         let local = self.read_row(&row.path, bs).await;
-        if let Err(problem) = check_name(&row.path) {
-            if row.deleted && local.is_none() {
-                self.write_row_now(row, None, bs);
-                return Ok(());
-            }
-            return Err(ApplyError::Fail(problem));
-        }
         let ignored = local.as_ref().is_some_and(|local| local.ignored)
             || self.ctx.is_local_worktree(&row.path)
             || self
@@ -411,6 +404,20 @@ impl FolderActor {
                 .is_ignored();
         if ignored {
             self.record_ignored_need(row, bs);
+            return Ok(());
+        }
+        if let Err(problem) = check_name(&row.path) {
+            if !row.deleted || local.as_ref().is_some_and(|local| !local.file.deleted) {
+                return Err(ApplyError::Fail(problem));
+            }
+            let merged = match &local {
+                Some(local) => merge_equal(&local.file, &row)
+                    .map_err(|full| ApplyError::Fail(full.to_string()))?,
+                None => Some(row),
+            };
+            if let Some(merged) = merged {
+                self.write_row_now(merged, None, bs);
+            }
             return Ok(());
         }
         if !row.deleted

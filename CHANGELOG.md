@@ -38,6 +38,8 @@ Core v1 reworks the daemon end to end. The notes below cover the merged rework P
 - Every 0.0.x module (`domain`, `application`) is deleted; the old config format is migrated, not read (#81, #82).
 
 ### Fixed
+- On Windows, a change to a file inside a subfolder syncs within seconds. Before, only files at the top of the folder were noticed and the rest waited for the hourly scan.
+- A Windows device refuses names Windows would resolve to another place (a drive letter, a stream, a trailing dot, `git~1`, a device name) and lists the file as failed instead of writing it.
 - LAN discovery announces on every network interface. On a computer where a VPN or virtual adapter is the default for multicast, the announcements never reached the LAN and neither device listed the other under Nearby.
 - LAN discovery on Windows no longer stops until the next restart after one oversized packet on the network.
 - A session no longer runs one database query per version axis before it announces a folder; folders with a long edit history start syncing faster.
