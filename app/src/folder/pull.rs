@@ -18,7 +18,7 @@ const PULL_CONCURRENCY: usize = 4;
 
 impl FolderActor {
     pub(crate) fn dispatch_due_pulls(&mut self) {
-        if self.state.paused() {
+        if self.state.paused() || self.ctx.stopping() {
             return;
         }
         let Some(puller) = self.options.puller.clone() else {
@@ -113,11 +113,14 @@ impl FolderActor {
         let Some(want_hash) = need.target.hash else {
             return;
         };
-        let hashed = tokio::task::spawn_blocking({
+        let hashing = tokio::task::spawn_blocking({
             let staged = staged.clone();
             move || compute_hash_blocking(&staged)
-        })
-        .await;
+        });
+        let hashed = tokio::select! {
+            hashed = hashing => hashed,
+            () = self.ctx.stopped() => return,
+        };
         match hashed {
             Ok(Ok(hashed)) if hashed.hash == want_hash => {}
             Ok(Ok(_)) => {
@@ -505,6 +508,9 @@ impl FolderActor {
             .map(|tracked| tracked.row.target.clone())
             .collect();
         for target in blocked {
+            if self.ctx.stopping() {
+                return;
+            }
             let bs = BatchState::new();
             if self.c3_blocked(&target.path, &target.version, &bs).await {
                 continue;
@@ -529,6 +535,9 @@ impl FolderActor {
             .map(|tracked| tracked.row.target.clone())
             .collect();
         for target in due {
+            if self.ctx.stopping() {
+                return;
+            }
             self.reapply(target).await;
         }
     }
@@ -570,6 +579,9 @@ impl FolderActor {
             .map(|tracked| tracked.row.target.clone())
             .collect();
         for target in due {
+            if self.ctx.stopping() {
+                return;
+            }
             self.reapply(target).await;
         }
     }

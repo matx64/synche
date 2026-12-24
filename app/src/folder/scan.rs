@@ -317,6 +317,7 @@ impl FolderActor {
         let root_path = self.ctx.root.clone();
         let ignore_rules = self.ignore_rules.clone();
         let local_worktrees = self.ctx.local_worktrees();
+        let stop = self.ctx.stop_signal();
         let walking = tokio::task::spawn_blocking(move || {
             run_walk(WalkInput {
                 root: root_path,
@@ -325,6 +326,7 @@ impl FolderActor {
                 scopes,
                 root_dev,
                 local_worktrees,
+                stop,
             })
         });
         let walk = tokio::select! {
@@ -509,6 +511,9 @@ impl FolderActor {
             rows.push(IndexRow::from_parts(file, change.sig, false));
         }
         for (path, kind) in &walk.missing {
+            if self.ctx.stopping() {
+                return;
+            }
             if self.restore_mode {
                 continue;
             }

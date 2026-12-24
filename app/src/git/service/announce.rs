@@ -149,7 +149,7 @@ impl GitService {
             tokio::select! {
                 () = until_stopped(&mut stop) => return,
                 result = folders.changed() => {
-                    if result.is_err() {
+                    if result.is_err() || self.stopped() {
                         return;
                     }
                     folders.borrow_and_update();

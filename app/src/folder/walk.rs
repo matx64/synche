@@ -194,6 +194,7 @@ pub(crate) struct WalkInput {
     pub(crate) scopes: Vec<Scope>,
     pub(crate) root_dev: u64,
     pub(crate) local_worktrees: Arc<[RelativePath]>,
+    pub(crate) stop: tokio::sync::watch::Receiver<bool>,
 }
 
 impl WalkInput {
@@ -431,6 +432,9 @@ fn walk_dir(
     let mut cache = ChainCache::new();
     let mut has_dot_git = false;
     for (name, stat) in entries {
+        if *input.stop.borrow() {
+            return;
+        }
         has_dot_git |= crate::git::is_dot_git(&name);
         let child_rel = match key.join(&name) {
             Ok(child_rel) => child_rel,

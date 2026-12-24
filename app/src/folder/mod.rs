@@ -327,8 +327,12 @@ impl FolderCtx {
         *self.stop.borrow()
     }
 
+    pub(crate) fn stop_signal(&self) -> tokio_watch::Receiver<bool> {
+        self.stop.subscribe()
+    }
+
     pub(crate) async fn stopped(&self) {
-        let _ = self.stop.subscribe().wait_for(|stop| *stop).await;
+        let _ = self.stop_signal().wait_for(|stop| *stop).await;
     }
 
     pub fn push_hints(&self, rescan: bool, paths: impl IntoIterator<Item = RelativePath>) {
