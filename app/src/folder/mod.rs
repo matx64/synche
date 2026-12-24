@@ -134,6 +134,7 @@ pub enum FolderMsg {
     PullDone {
         path: RelativePath,
         staged: PathBuf,
+        from: Option<DeviceId>,
     },
     PullFailed {
         path: RelativePath,

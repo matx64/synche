@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::config::RelayChoice;
 use crate::discovery::SharedBook;
-use crate::folder::activity::Transfer;
+use crate::folder::activity::{Direction, Transfer};
 use crate::folder::{ApiCommand, FolderMsg, ResolveAction};
 use crate::http::HttpState;
 use crate::http::auth;
@@ -160,6 +160,10 @@ fn activity_rows(state: &HttpState, rows: &[Transfer]) -> Vec<serde_json::Value>
     rows.iter()
         .map(|row| {
             json!({
+                "direction": match row.direction {
+                    Direction::Received => "received",
+                    Direction::Sent => "sent",
+                },
                 "path": row.path,
                 "device": device_id_text(row.device),
                 "name": state.trust.device_name(&row.device),

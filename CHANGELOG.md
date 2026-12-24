@@ -23,6 +23,7 @@ Core v1 reworks the daemon end to end. The notes below cover the merged rework P
 - Notifications in the web GUI for nearby devices, pairing requests, devices going online or offline, offered folders, conflicts and failed files.
 
 ### Changed
+- Activity also lists the files this device sends, and shows a file as received only once it is on disk.
 - The Devices page updates by itself, and a paired device that has not accepted yet says so.
 - Release archives have no version in their name, and the macOS ones are `.tar.gz`. Linux binaries now run on glibc 2.31 or newer.
 - The web GUI has a new layout: a sidebar with the sync status and this device, a list pane, and a detail pane. Repositories moved into the folder they belong to.

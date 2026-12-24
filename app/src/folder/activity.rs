@@ -5,8 +5,15 @@ use std::sync::Mutex as StdMutex;
 
 pub const RECENT_CAP: usize = 50;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction {
+    Received,
+    Sent,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Transfer {
+    pub direction: Direction,
     pub path: String,
     pub device: DeviceId,
     pub at_ms: i64,
@@ -47,21 +54,21 @@ impl ActivityLog {
         }
     }
 
-    fn end(&self, id: u64, received_at_ms: Option<i64>) {
+    pub fn record(&self, transfer: Transfer) {
         let mut inner = self.0.locked();
-        let Some(index) = inner.active.iter().position(|(active, _)| *active == id) else {
-            return;
-        };
-        let (_, mut transfer) = inner.active.remove(index);
         inner.revision += 1;
-        if let Some(at_ms) = received_at_ms {
-            transfer.at_ms = at_ms;
-            inner
-                .recent
-                .retain(|row| row.path != transfer.path || row.device != transfer.device);
-            inner.recent.push_front(transfer);
-            inner.recent.truncate(RECENT_CAP);
-        }
+        inner.recent.retain(|row| {
+            row.path != transfer.path
+                || row.device != transfer.device
+                || row.direction != transfer.direction
+        });
+        let direction = transfer.direction;
+        inner.recent.push_front(transfer);
+        let mut kept = 0;
+        inner.recent.retain(|row| {
+            kept += usize::from(row.direction == direction);
+            row.direction != direction || kept <= RECENT_CAP
+        });
     }
 }
 
@@ -70,14 +77,10 @@ pub struct ActiveTransfer<'a> {
     id: u64,
 }
 
-impl ActiveTransfer<'_> {
-    pub fn received(self, at_ms: i64) {
-        self.log.end(self.id, Some(at_ms));
-    }
-}
-
 impl Drop for ActiveTransfer<'_> {
     fn drop(&mut self) {
-        self.log.end(self.id, None);
+        let mut inner = self.log.0.locked();
+        inner.revision += 1;
+        inner.active.retain(|(id, _)| *id != self.id);
     }
 }

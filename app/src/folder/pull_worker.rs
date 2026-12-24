@@ -1,4 +1,4 @@
-use crate::folder::activity::Transfer;
+use crate::folder::activity::{Direction, Transfer};
 use crate::folder::commit;
 use crate::folder::needs::NeedRow;
 use crate::folder::{
@@ -120,7 +120,7 @@ async fn run_job(state: &WorkerState, job: Job) {
     };
     let path = job.need.path.clone();
     let message = match fetch(state, &ctx, &job).await {
-        Ok(staged) => FolderMsg::PullDone { path, staged },
+        Ok((staged, from)) => FolderMsg::PullDone { path, staged, from },
         Err(error) => FolderMsg::PullFailed { path, error },
     };
     let _ = sender.send(message).await;
@@ -177,7 +177,11 @@ fn choose<'a>(
     Choice::Peer(PeerSlot { state, peer })
 }
 
-async fn fetch(state: &WorkerState, ctx: &Arc<FolderCtx>, job: &Job) -> Result<PathBuf, String> {
+async fn fetch(
+    state: &WorkerState,
+    ctx: &Arc<FolderCtx>,
+    job: &Job,
+) -> Result<(PathBuf, Option<DeviceId>), String> {
     let Some(hash) = job.need.target.hash else {
         return Err("need without a hash".to_string());
     };
@@ -187,7 +191,7 @@ async fn fetch(state: &WorkerState, ctx: &Arc<FolderCtx>, job: &Job) -> Result<P
         return Err("pull worker stopped".to_string());
     };
     if reuse_local(state, ctx, &hash, &part).await {
-        return Ok(part);
+        return Ok((part, None));
     }
     let mut tried = HashSet::new();
     let mut last_error = "no peer could serve the content".to_string();
@@ -213,16 +217,14 @@ async fn fetch(state: &WorkerState, ctx: &Arc<FolderCtx>, job: &Job) -> Result<P
         let Some(link) = state.sessions.link(&peer) else {
             continue;
         };
-        let transfer = ctx.activity.start(Transfer {
+        let _active = ctx.activity.start(Transfer {
+            direction: Direction::Received,
             path: job.need.path.as_str().to_string(),
             device: peer,
             at_ms: now_unix_ms(),
         });
         match pull_once(link.as_ref(), job, &hash, &tmp, &part).await {
-            Ok(()) => {
-                transfer.received(now_unix_ms());
-                return Ok(part);
-            }
+            Ok(()) => return Ok((part, Some(peer))),
             Err(PullError::NotAvailable) => {
                 state.skips.locked().insert((job.folder, hash, peer));
             }

@@ -1,8 +1,9 @@
+use crate::folder::activity::{Direction, Transfer};
 use crate::folder::commit::check_ancestors;
 use crate::folder::commit::parked_path;
 use crate::folder::sys::sig_of_meta;
 use crate::folder::{FolderCtx, FolderMsg, FolderRegistry};
-use crate::identity::TrustStore;
+use crate::identity::{TrustStore, now_unix_ms};
 use crate::model::{DeviceId, FileInfo, FolderId};
 use crate::net::messages::{FolderState, IndexBatch};
 use crate::net::session::{FolderExchange, Published};
@@ -69,6 +70,7 @@ impl FolderFileServer {
 pub(crate) struct Servable {
     file: std::fs::File,
     size: u64,
+    path: Option<RelativePath>,
 }
 
 impl Servable {
@@ -111,6 +113,7 @@ pub(crate) fn open_servable(
             return Some(Servable {
                 file,
                 size: stat.size,
+                path: Some(rel.clone()),
             });
         }
     }
@@ -120,6 +123,7 @@ pub(crate) fn open_servable(
     stat.is_regular().then_some(Servable {
         file,
         size: stat.size,
+        path: None,
     })
 }
 
@@ -149,6 +153,7 @@ impl FileServer for FolderFileServer {
 
     async fn stream(
         &self,
+        peer: DeviceId,
         folder: FolderId,
         hash: &ContentHash,
         offset: u64,
@@ -164,6 +169,17 @@ impl FileServer for FolderFileServer {
                 "offset past end",
             ));
         }
+        let ctx = self.registry.get(folder);
+        let transfer = servable.path.map(|path| Transfer {
+            direction: Direction::Sent,
+            path: path.as_str().to_string(),
+            device: peer,
+            at_ms: now_unix_ms(),
+        });
+        let activity = ctx.as_ref().map(|ctx| &ctx.activity).zip(transfer);
+        let _active = activity
+            .as_ref()
+            .map(|(log, transfer)| log.start(transfer.clone()));
         let mut file = tokio::fs::File::from_std(servable.file);
         AsyncSeekExt::seek(&mut file, std::io::SeekFrom::Start(offset)).await?;
         let mut buffer = vec![0u8; STREAM_CHUNK_BYTES];
@@ -180,6 +196,14 @@ impl FileServer for FolderFileServer {
             if sent >= size {
                 break;
             }
+        }
+        if sent >= size
+            && let Some((log, transfer)) = &activity
+        {
+            log.record(Transfer {
+                at_ms: now_unix_ms(),
+                ..transfer.clone()
+            });
         }
         Ok(())
     }

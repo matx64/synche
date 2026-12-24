@@ -98,7 +98,10 @@ function detailHead({ back, tile, title, subtitle, actions }) {
 export function folderStatus(folder, conflicts, online) {
   const state = String(folder.state ?? "");
   const own = conflicts.filter((row) => row.folder_id === folder.id).length;
-  const active = folder.activity.active.length;
+  const active = folder.activity.active.filter((row) => row.direction === "received").length;
+  const sending = new Set(
+    folder.activity.active.filter((row) => row.direction === "sent").map((row) => row.path),
+  ).size;
   const receiving = Math.max(active, folder.pending);
   if (state.startsWith("error")) return { tone: "danger", text: "Stopped by an error" };
   if (state.startsWith("paused")) return { tone: "danger", text: "Paused" };
@@ -112,6 +115,7 @@ export function folderStatus(folder, conflicts, online) {
   if (folder.pending > 0) {
     return { tone: "muted", text: `Waiting for ${plural(folder.pending, "file")}` };
   }
+  if (sending > 0) return { tone: "sync", text: `Sending ${plural(sending, "file")}`, sending };
   if (state === "scanning") return { tone: "muted", text: "Scanning" };
   return { tone: "plain", text: "Up to date" };
 }
@@ -225,12 +229,15 @@ export function onlineSet(devices) {
 }
 
 export function activityRow(row, folderName = "") {
-  const from = nameOrShort(row.name, row.device);
+  const sent = row.direction === "sent";
+  const label = row.live
+    ? sent ? "Sending to" : "Receiving from"
+    : sent ? "Sent to" : "Received from";
   const path = folderName ? `${folderName}/${row.path}` : row.path;
   return `<div class="table-row activity-row">
-    ${icon(row.live ? "download" : "check")}
+    ${icon(sent ? "arrow-up" : "arrow-down")}
     <span class="mono grow" title="${e(path)}">${e(path)}</span>
-    <span class="cell-note">${row.live ? "Receiving from" : "From"} ${e(from)}</span>
+    <span class="cell-note">${label} ${e(nameOrShort(row.name, row.device))}</span>
     <span class="mono cell-time">${row.live ? "now" : e(age(row.at))}</span>
   </div>`;
 }
@@ -270,14 +277,19 @@ function errorRows(errors) {
   );
 }
 
-function receivingBanner(folder) {
-  const [first, ...rest] = folder.activity.active;
+function transferBanner(folder) {
+  const { active } = folder.activity;
+  const first = active.find((row) => row.direction === "received") ?? active[0];
   if (!first) return "";
+  const sent = first.direction === "sent";
+  const rest = [
+    ...new Set(active.filter((row) => row.direction === first.direction).map((row) => row.path)),
+  ].slice(1);
   const more = rest.length ? ` and ${plural(rest.length, "more file")}` : "";
   return notice(
     "sync",
-    "download",
-    `<strong>Receiving</strong> <code>${e(first.path)}</code> <span>from ${e(nameOrShort(first.name, first.device))}${more}</span>`,
+    sent ? "arrow-up" : "arrow-down",
+    `<strong>${sent ? "Sending" : "Receiving"}</strong> <code>${e(first.path)}</code> <span>${sent ? "to" : "from"} ${e(nameOrShort(first.name, first.device))}${more}</span>`,
   );
 }
 
@@ -324,7 +336,7 @@ export function folderDetail({ folder, devices, conflicts, info, settings, error
   <div class="detail-body">
     ${stateBanner(folder)}
     ${folder.warning ? notice("muted", "alert", e(folder.warning)) : ""}
-    ${receivingBanner(folder)}
+    ${transferBanner(folder)}
     ${own.length ? notice("conflict", "alert", `<strong>${plural(own.length, "conflict")}</strong> <span>Both versions are kept until you pick one.</span>`, '<a class="btn btn-ghost" href="#conflicts">Resolve</a>') : ""}
     ${folder.errors > 0 && errors ? section("Failed files", plural(folder.errors, "file"), table(errorRows(errors))) : ""}
     ${section(
@@ -339,7 +351,7 @@ export function folderDetail({ folder, devices, conflicts, info, settings, error
       "this session",
       rows.length
         ? table(rows.slice(0, 10).map((row) => activityRow(row)))
-        : emptyState("No files received this session."),
+        : emptyState("No files sent or received this session."),
     )}
     <div class="note">${icon("branch")}<p>${gitNote(info)}</p></div>
     <div class="maintenance"><p>Folder records from other devices look wrong?</p><button class="btn btn-ghost" data-action="clear-vouches" data-folder-id="${e(folder.id)}" data-folder-name="${e(folder.name)}" type="button">Clear vouches</button></div>
@@ -540,7 +552,7 @@ export function activityView(folders) {
     .sort((a, b) => Number(b.row.live ?? 0) - Number(a.row.live ?? 0) || b.row.at - a.row.at);
   return rows.length
     ? table(rows.map(({ row, name }) => activityRow(row, name)))
-    : emptyState("No files received this session.");
+    : emptyState("No files sent or received this session.");
 }
 
 export function warningRows(warnings) {

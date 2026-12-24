@@ -257,8 +257,8 @@ impl FolderActor {
                     self.record_reset_revision().await;
                     let _ = done.send(());
                 }
-                Some(FolderMsg::PullDone { path, staged }) => {
-                    self.handle_pull_done(path, staged).await;
+                Some(FolderMsg::PullDone { path, staged, from }) => {
+                    self.handle_pull_done(path, staged, from).await;
                 }
                 Some(FolderMsg::PullFailed { path, error }) => {
                     self.handle_pull_failed(path, error);

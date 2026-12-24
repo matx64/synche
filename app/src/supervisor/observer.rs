@@ -1,5 +1,6 @@
 use super::SupDeps;
 use crate::folder::WorktreeView;
+use crate::folder::activity::Direction;
 use crate::folder::serve::Offers;
 use crate::http::api::{devices_view, path_kind};
 use crate::http::{RepoDivergence, RepoPeer, RepoWorktree, SseEvent};
@@ -169,16 +170,17 @@ pub(super) async fn observe(
                 let activity = ctx.activity.view();
                 let key = (activity.revision, counts.pending);
                 if folder_activity.insert(id, key) != Some(key) {
+                    let pulls: Vec<String> = activity
+                        .active
+                        .into_iter()
+                        .filter(|transfer| transfer.direction == Direction::Received)
+                        .map(|transfer| transfer.path)
+                        .collect();
                     let _ = events
                         .send(SseEvent::FolderActivity {
                             folder: format!("{id:x}"),
-                            pulls: activity.active.len() as u32,
-                            paths: activity
-                                .active
-                                .into_iter()
-                                .take(ACTIVITY_PATHS)
-                                .map(|transfer| transfer.path)
-                                .collect(),
+                            pulls: pulls.len() as u32,
+                            paths: pulls.into_iter().take(ACTIVITY_PATHS).collect(),
                             pending: counts.pending,
                         })
                         .ok();

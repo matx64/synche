@@ -134,6 +134,11 @@ function overallStatus(onlineIds) {
   if (online === 0) return ['muted', 'Offline'];
   const waiting = folders.reduce((sum, folder) => sum + folder.pending, 0);
   if (waiting > 0) return ['muted', `Waiting for ${plural(waiting, 'file')}`];
+  const sending = folders.reduce(
+    (sum, folder) => sum + (folderStatus(folder, cache.conflicts, onlineIds).sending ?? 0),
+    0,
+  );
+  if (sending > 0) return ['sync', `Sending ${plural(sending, 'file')}`];
   return ['sync', 'Up to date'];
 }
 
