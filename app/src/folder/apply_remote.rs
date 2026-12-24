@@ -113,6 +113,7 @@ impl FolderActor {
                 self.folder_id(),
                 path.as_str(),
                 &String::from_utf8_lossy(&rules),
+                self.wall_now_ms(),
             )
             .await
     }

@@ -1,10 +1,9 @@
-use super::ignore::{ChainCache, IgnoreRules, ignored_by_kept};
+use super::ignore::{ChainCache, IgnoreRules, KeptIgnores};
 use crate::folder::sys::{DirHandle, StatInfo, lstat, stat_executable};
 use crate::git::Repo;
 use crate::model::{FileInfo, Kind};
 use crate::util::hash::{FileSignature, compute_hash_blocking};
 use crate::util::paths::RelativePath;
-use ignore::gitignore::Gitignore;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -195,7 +194,7 @@ pub(crate) struct WalkInput {
     pub(crate) scopes: Vec<Scope>,
     pub(crate) root_dev: u64,
     pub(crate) local_worktrees: Arc<[RelativePath]>,
-    pub(crate) kept_ignores: Vec<Gitignore>,
+    pub(crate) kept_ignores: KeptIgnores,
     pub(crate) stop: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -204,10 +203,18 @@ impl WalkInput {
         self.scopes.iter().any(|scope| scope.covers(path))
     }
 
-    fn is_leftover(&self, path: &RelativePath, is_dir: bool) -> bool {
-        !self.kept_ignores.is_empty()
-            && self.live.get(path).is_none_or(|(file, _)| file.deleted)
-            && ignored_by_kept(&self.kept_ignores, &self.root.join(path.as_str()), is_dir)
+    fn is_leftover(
+        &self,
+        path: &RelativePath,
+        is_dir: bool,
+        cache: &mut Option<ChainCache>,
+    ) -> bool {
+        cache.as_mut().is_some_and(|cache| {
+            self.live.get(path).is_none_or(|(file, _)| file.deleted)
+                && self
+                    .ignore_rules
+                    .is_ignored(&self.root, path, is_dir, cache)
+        })
     }
 }
 
@@ -242,7 +249,7 @@ fn walk_scope(input: &WalkInput, scope: &Scope, output: &mut WalkOutput) {
             .decide(&input.root, path, is_dir, &mut ChainCache::new())
             .is_ignored()
             || crate::folder::covers_local_worktree(&input.local_worktrees, path)
-            || input.is_leftover(path, is_dir)
+            || input.is_leftover(path, is_dir, &mut input.kept_ignores.cache())
         {
             note_boundary(input, path, output);
             return;
@@ -439,6 +446,7 @@ fn walk_dir(
     };
     output.listed_ok.insert(key.clone());
     let mut cache = ChainCache::new();
+    let mut kept_cache = input.kept_ignores.cache();
     let mut has_dot_git = false;
     for (name, stat) in entries {
         if *input.stop.borrow() {
@@ -463,7 +471,7 @@ fn walk_dir(
                 .ignore_rules
                 .decide_listed(&input.root, &child_rel, is_dir, &mut cache)
                 .is_ignored()
-            || input.is_leftover(&child_rel, is_dir)
+            || input.is_leftover(&child_rel, is_dir, &mut kept_cache)
         {
             output.ignored_skipped += 1;
             if is_dir {

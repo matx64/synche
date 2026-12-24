@@ -2,6 +2,13 @@ use super::{Store, StoreError};
 use crate::model::FolderId;
 use sqlx::Row;
 
+pub struct KeptRules {
+    pub path: String,
+    pub rules: String,
+    pub stored_at: i64,
+    pub stale: bool,
+}
+
 impl Store {
     pub async fn git_stamp(
         &self,
@@ -160,16 +167,20 @@ impl Store {
         folder_id: FolderId,
         path: &str,
         rules: &str,
+        now_ms: i64,
     ) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT OR REPLACE INTO git_ignores (folder_id, path, rules)
-             SELECT ?1, ?2, ?3 WHERE EXISTS (
-               SELECT 1 FROM git_worktrees WHERE folder_id = ?1 AND removed = 0
-               AND ?2 > path || '/' AND ?2 < path || '0')",
+            "INSERT OR REPLACE INTO git_ignores (folder_id, path, rules, worktree, seq, stored_at)
+             SELECT ?1, ?2, ?3, w.path, f.seq, ?4 FROM git_worktrees w
+             JOIN files f ON f.folder_id = w.folder_id AND f.path = w.path
+             WHERE w.folder_id = ?1 AND w.removed = 0
+               AND ?2 > w.path || '/' AND ?2 < w.path || '0'
+             ORDER BY length(w.path) DESC LIMIT 1",
         )
         .bind(super::queries::folder_to_blob(folder_id).as_slice())
         .bind(path)
         .bind(rules)
+        .bind(now_ms)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -178,15 +189,27 @@ impl Store {
     pub async fn kept_ignore_rules(
         &self,
         folder_id: FolderId,
-    ) -> Result<Vec<(String, String)>, StoreError> {
+        cutoff_ms: i64,
+    ) -> Result<Vec<KeptRules>, StoreError> {
         let rows = sqlx::query(
-            "SELECT path, rules FROM git_ignores WHERE folder_id = ? ORDER BY length(path)",
+            "SELECT g.path, g.rules, g.stored_at, g.stored_at < ? AND EXISTS (
+               SELECT 1 FROM files f WHERE f.folder_id = g.folder_id AND f.path = g.worktree
+               AND f.deleted = 0 AND f.seq = g.seq) AS stale
+             FROM git_ignores g WHERE g.folder_id = ?",
         )
+        .bind(cutoff_ms)
         .bind(super::queries::folder_to_blob(folder_id).as_slice())
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
-            .map(|row| Ok((row.try_get("path")?, row.try_get("rules")?)))
+            .map(|row| {
+                Ok(KeptRules {
+                    path: row.try_get("path")?,
+                    rules: row.try_get("rules")?,
+                    stored_at: row.try_get("stored_at")?,
+                    stale: row.try_get("stale")?,
+                })
+            })
             .collect()
     }
 

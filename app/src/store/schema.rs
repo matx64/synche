@@ -189,6 +189,9 @@ CREATE TABLE IF NOT EXISTS git_ignores (
   folder_id BLOB NOT NULL,
   path      TEXT NOT NULL,
   rules     TEXT NOT NULL,
+  worktree  TEXT NOT NULL,
+  seq       INTEGER NOT NULL,
+  stored_at INTEGER NOT NULL,
   PRIMARY KEY (folder_id, path)
 );
 

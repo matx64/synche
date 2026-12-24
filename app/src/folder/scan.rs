@@ -1,7 +1,7 @@
 use super::actor::FolderActor;
 use super::apply::IndexRow;
 use super::author::DrawFail;
-use super::ignore::{ChainCache, rules_from_patterns};
+use super::ignore::{ChainCache, KeptIgnores};
 use super::marker::{self, MarkerState, StartDecision};
 use super::resets::RESET_IGNORE;
 use super::walk::{
@@ -12,13 +12,14 @@ use crate::folder::GitNote;
 use crate::folder::sys::{DirHandle, lstat};
 use crate::git::RepoKind;
 use crate::model::{FileInfo, Kind, Version, VersionFull};
-use crate::store::StoreError;
+use crate::store::{KeptRules, StoreError};
 use crate::util::hash::FileSignature;
 use crate::util::paths::RelativePath;
-use ignore::gitignore::Gitignore;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::str::FromStr;
+
+const KEPT_RULES_GRACE_MS: i64 = 60_000;
 
 #[derive(Debug)]
 pub(crate) enum GuardResult {
@@ -289,7 +290,8 @@ impl FolderActor {
                 return;
             }
         };
-        let mut cache = ChainCache::new();
+        let kept_ignores = self.kept_ignores().await;
+        let mut cache = kept_ignores.cache().unwrap_or_default();
         let mut live: HashMap<RelativePath, (FileInfo, Option<FileSignature>)> = HashMap::new();
         let mut flagged_unignore: Vec<(RelativePath, FileInfo, Option<FileSignature>)> = Vec::new();
         for stored in rows {
@@ -318,7 +320,6 @@ impl FolderActor {
         let root_path = self.ctx.root.clone();
         let ignore_rules = self.ignore_rules.clone();
         let local_worktrees = self.ctx.local_worktrees();
-        let kept_ignores = self.kept_ignores().await;
         let stop = self.ctx.stop_signal();
         let walking = tokio::task::spawn_blocking(move || {
             run_walk(WalkInput {
@@ -694,33 +695,42 @@ impl FolderActor {
         }
     }
 
-    async fn kept_ignores(&self) -> Vec<Gitignore> {
+    async fn kept_ignores(&mut self) -> KeptIgnores {
+        let cutoff = self.wall_now_ms() - KEPT_RULES_GRACE_MS;
         let stored = self
             .store
-            .kept_ignore_rules(self.folder_id())
+            .kept_ignore_rules(self.folder_id(), cutoff)
             .await
             .unwrap_or_else(|error| {
                 tracing::warn!("could not read the kept ignore rules: {error}");
                 Vec::new()
             });
-        let mut kept = Vec::new();
-        for (path, rules) in stored {
+        let mut kept = KeptIgnores::default();
+        for KeptRules {
+            path,
+            rules,
+            stored_at,
+            stale,
+        } in stored
+        {
             let file = self.ctx.root.join(&path);
-            if lstat(&file).is_ok() {
-                if let Err(error) = self
-                    .store
-                    .forget_ignore_rules(self.folder_id(), &path)
-                    .await
-                {
-                    tracing::warn!("could not drop kept ignore rules: {error}");
+            let replaced = lstat(&file).is_ok();
+            if !stale && !replaced {
+                kept.add(file, &rules);
+                if stored_at >= cutoff {
+                    self.kept_rules_end = Some(stored_at + KEPT_RULES_GRACE_MS);
                 }
                 continue;
             }
-            let lines: Vec<String> = rules.lines().map(str::to_string).collect();
-            kept.extend(
-                file.parent()
-                    .and_then(|base| rules_from_patterns(&lines, base)),
-            );
+            if let Err(error) = self
+                .store
+                .forget_ignore_rules(self.folder_id(), &path)
+                .await
+            {
+                tracing::warn!("could not drop kept ignore rules: {error}");
+            } else if !replaced {
+                self.ctx.push_hints(true, []);
+            }
         }
         kept
     }

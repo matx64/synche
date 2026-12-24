@@ -11,6 +11,7 @@ mod schema;
 
 pub use folder_ops::{FileWrite, NeedRow, NeedWrite};
 pub use folder_tx::FolderTx;
+pub use git_stamp::KeptRules;
 pub use records::resync_backoff_ms;
 
 use crate::model::{
