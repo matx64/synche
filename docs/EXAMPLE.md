@@ -69,7 +69,7 @@ Nothing else changes: create and share the folder as in [Step 3](#step-3-create-
 
 ## Syncing a Git Repository
 
-If the synced folder contains a git repository, Synche syncs the repository itself — objects, branches, worktrees — alongside the working-tree files. The files still travel through the ordinary file engine (uncommitted edits included); nothing under `.git` is ever copied as a file. Both devices need **git 2.48 or newer**; Synche probes for it at startup and warns when it is missing. The git transport runs on Linux and macOS.
+If the synced folder contains a git repository, Synche syncs the repository itself — objects, branches, worktrees — alongside the working-tree files. The files still travel through the ordinary file engine (uncommitted edits included); nothing under `.git` is ever copied as a file. Both devices need **git 2.48 or newer**; Synche probes for it at startup and warns when it is missing. It works on Linux, macOS and Windows.
 
 Continuing the example, clone a project into the shared folder on the laptop:
 

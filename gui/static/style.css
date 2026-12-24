@@ -1091,6 +1091,10 @@ a.table-row:hover {
     background: var(--color-surface);
 }
 
+.table + .notice {
+    margin-top: var(--space-4);
+}
+
 .notice-list {
     display: grid;
     gap: var(--space-2);

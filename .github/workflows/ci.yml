@@ -72,16 +72,6 @@ jobs:
         run: scripts/e2e.sh target/debug/synche.exe
         shell: bash
 
-      - name: TEMP git spawn cost
-        if: always()
-        shell: bash
-        run: |
-          which -a git
-          git --version
-          git config --show-origin --get-all core.autocrlf || true
-          powershell -c "Measure-Command { 1..20 | % { & 'C:\\Program Files\\Git\\cmd\\git.exe' rev-parse HEAD } } | % TotalMilliseconds"
-          powershell -c "Measure-Command { 1..20 | % { & 'C:\\Program Files\\Git\\mingw64\\bin\\git.exe' rev-parse HEAD } } | % TotalMilliseconds"
-
   macos:
     name: macos build + test + e2e (macos-latest)
     runs-on: macos-latest

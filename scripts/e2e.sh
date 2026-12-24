@@ -41,11 +41,20 @@ pid_b=""
 cleanup() {
   status=$?
   trap - EXIT
+  set +e
   [ -n "$pid_a" ] && kill "$pid_a" 2>/dev/null
   [ -n "$pid_b" ] && kill "$pid_b" 2>/dev/null
   [ -n "$pid_a" ] && wait "$pid_a" 2>/dev/null
   [ -n "$pid_b" ] && wait "$pid_b" 2>/dev/null
   if [ "$status" -ne 0 ]; then
+    for repo in "$home_a/docs/code" "$home_b/docs/code"; do
+      if [ -d "$repo/.git" ]; then
+        echo "=== $repo ===" >&2
+        git -C "$repo" status --short --branch >&2
+        git -C "$repo" log --all --oneline --decorate -n 10 >&2
+        git -C "$repo" worktree list >&2
+      fi
+    done
     for f in "$tmp/a.log" "$tmp/b.log"; do
       if [ -f "$f" ]; then
         echo "=== $f ===" >&2

@@ -23,7 +23,7 @@ Synche keeps the same folders on all your devices. They connect directly to each
 - **Discovery:** finds devices on the local network and over Tailscale, or at a fixed address
 - **Fast:** changes arrive within seconds, and interrupted transfers resume
 - **Conflicts:** when two devices edit the same file, both versions are kept
-- **Git:** commits, branch switches and linked worktrees follow across devices (Linux and macOS, git 2.48 or newer)
+- **Git:** commits, branch switches and linked worktrees follow across devices (git 2.48 or newer on each device)
 - **Web GUI:** folders, devices, conflicts and activity, on your computer or phone
 - **Service:** runs in the background and starts at login, without sudo or administrator rights
 
