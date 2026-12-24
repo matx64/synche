@@ -650,6 +650,7 @@ pub(super) async fn apply(
             }
         }
         if adopted {
+            service.force(&(folder, repo.to_string()));
             let (kind, name) = head_position(&state.head);
             if let Err(error) = service
                 .store

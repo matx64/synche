@@ -273,6 +273,18 @@ impl FolderActor {
         self.publish_status();
     }
 
+    fn mark_edited_repos(&self, hints: &super::HintBuffer) {
+        let paths: Option<Vec<RelativePath>> =
+            (!hints.rescan).then(|| hints.paths.iter().cloned().collect());
+        let mut cache = super::ignore::ChainCache::new();
+        self.ctx.mark_edited(paths.as_deref(), |path| {
+            let is_dir = super::sys::lstat(&self.ctx.abs(path)).is_ok_and(|stat| stat.is_dir());
+            self.ignore_rules
+                .decide(&self.ctx.root, path, is_dir, &mut cache)
+                .is_ignored()
+        });
+    }
+
     async fn drain_hints(&mut self) {
         if self.ctx.take_watch_limit() {
             tracing::warn!(
@@ -284,7 +296,11 @@ impl FolderActor {
             self.watcher_limit_60s = true;
         }
         let hints = self.ctx.take_hints();
-        if hints.is_empty() || self.state.paused() {
+        if hints.is_empty() {
+            return;
+        }
+        self.mark_edited_repos(&hints);
+        if self.state.paused() {
             return;
         }
         if hints.rescan {

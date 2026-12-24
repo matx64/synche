@@ -1,6 +1,7 @@
 mod announce;
 mod command;
 mod fetch;
+mod fingerprint;
 mod follow;
 pub mod helper;
 mod pipe;
@@ -49,6 +50,7 @@ use watch::RepoWatcher;
 pub const FOLLOW_GRACE: Duration = Duration::from_secs(2);
 pub const NEEDS_POLL: Duration = Duration::from_millis(200);
 pub const STATUS_INTERVAL: Duration = Duration::from_secs(30);
+const STATUS_REST: u32 = 10;
 pub const LOCK_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_millis(250),
     Duration::from_millis(500),
