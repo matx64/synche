@@ -300,7 +300,10 @@ impl Store {
         cutoff_ms: i64,
     ) -> Result<u64, StoreError> {
         let result = sqlx::query(
-            "DELETE FROM files WHERE folder_id = ? AND deleted = 1 AND tombstoned_at IS NOT NULL AND tombstoned_at < ?",
+            "DELETE FROM files WHERE folder_id = ? AND deleted = 1
+             AND tombstoned_at IS NOT NULL AND tombstoned_at < ?
+             AND NOT EXISTS (SELECT 1 FROM git_worktrees w WHERE w.folder_id = files.folder_id
+                             AND w.path = files.path AND w.removed = 0)",
         )
         .bind(folder_to_blob(folder_id).as_slice())
         .bind(cutoff_ms)

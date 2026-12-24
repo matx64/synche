@@ -182,6 +182,7 @@ CREATE TABLE IF NOT EXISTS git_worktrees (
   path      TEXT NOT NULL,
   counter   INTEGER NOT NULL,
   removed   INTEGER NOT NULL,
+  seq       INTEGER NOT NULL,
   PRIMARY KEY (folder_id, repo, path)
 );
 

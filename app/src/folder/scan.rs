@@ -18,6 +18,7 @@ use crate::util::paths::RelativePath;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::Arc;
 
 #[derive(Debug)]
 pub(crate) enum GuardResult {
@@ -316,7 +317,7 @@ impl FolderActor {
         }
         let root_path = self.ctx.root.clone();
         let ignore_rules = self.ignore_rules.clone();
-        let local_worktrees = self.ctx.local_worktrees();
+        let local_worktrees = self.unsynced_worktrees().await;
         let stop = self.ctx.stop_signal();
         let walking = tokio::task::spawn_blocking(move || {
             run_walk(WalkInput {
@@ -689,6 +690,27 @@ impl FolderActor {
         for target in targets {
             self.reapply(target).await;
         }
+    }
+
+    async fn unsynced_worktrees(&self) -> Arc<[RelativePath]> {
+        let local = self.ctx.local_worktrees();
+        let removed = self
+            .store
+            .worktrees_removed_by_peers(self.folder_id(), &self.device)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!("could not list the removed worktrees: {error}");
+                Vec::new()
+            });
+        let mut kept = removed
+            .iter()
+            .filter_map(|path| RelativePath::try_new(path).ok())
+            .filter(|path| lstat(&self.ctx.abs(path).join(".git")).is_ok())
+            .peekable();
+        if kept.peek().is_none() {
+            return local;
+        }
+        local.iter().cloned().chain(kept).collect()
     }
 
     async fn release_unignored(&mut self, unflagged: bool, scopes: &[Scope]) {

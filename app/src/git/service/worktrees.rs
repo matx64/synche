@@ -111,6 +111,11 @@ async fn relink(tree: &WorkTree, at: &Path, admin: &Path) -> Result<(), GitError
     repaired
 }
 
+enum Linked {
+    New,
+    Again,
+}
+
 async fn add_worktree(
     tree: &WorkTree,
     ctx: &FolderCtx,
@@ -118,7 +123,7 @@ async fn add_worktree(
     rel: &RelativePath,
     target: &(String, bool),
     at: &Path,
-) -> Result<(), GitError> {
+) -> Result<Linked, GitError> {
     let (reference, detach) = target;
     let mut args: Vec<&str> = vec!["worktree", "add", "--relative-paths", "--no-checkout"];
     if *detach {
@@ -132,7 +137,8 @@ async fn add_worktree(
         && std::fs::remove_dir(at).is_err()
         && at.is_dir()
     {
-        return relink(tree, at, &admin).await;
+        relink(tree, at, &admin).await?;
+        return Ok(Linked::Again);
     }
     let mut added = tree.write(&args).await;
     if added
@@ -149,7 +155,7 @@ async fn add_worktree(
             if let Err(why) = target_allowed(ctx, repo, rel) {
                 return Err(GitError::Failed(why));
             }
-            return Ok(());
+            return Ok(Linked::New);
         }
         Err(error) => {
             let occupied = std::fs::symlink_metadata(at).is_ok()
@@ -220,7 +226,7 @@ async fn add_worktree(
     if repo_kind(at) != Some(RepoKind::LinkedWorktree) {
         return Err(GitError::Failed("the worktree did not link".to_string()));
     }
-    Ok(())
+    Ok(Linked::New)
 }
 
 async fn refresh_index(at: &Path, env: &GitEnv, retries: &Arc<[Duration]>) {
@@ -320,10 +326,12 @@ impl GitService {
                 continue;
             }
             match add_worktree(tree, ctx, &key.1, &rel, &(reference, detach), &abs).await {
-                Ok(()) => {
-                    refresh_index(&abs, env, retries).await;
+                Ok(linked) => {
+                    if matches!(linked, Linked::New) {
+                        refresh_index(&abs, env, retries).await;
+                    }
                     self.forget_refused(ctx, key, &rel);
-                    let counter = said.highest().max(1);
+                    let counter = own.map_or(1, |own| own.counter).max(said.highest());
                     let removed = false;
                     self.set_mark(key, &worktree.path, Mark { counter, removed })
                         .await?;

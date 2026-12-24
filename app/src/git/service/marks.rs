@@ -6,7 +6,7 @@ use super::{GitService, RepoKey, STATUS_INTERVAL, until_stopped};
 use crate::folder::{FolderCtx, FolderStateKind, GitNote};
 use crate::git::{gitdir_target, tracked_worktree};
 use crate::net::messages::{MAX_WORKTREES, WorktreeInfo, WorktreeMark};
-use crate::store::{DirectoryRows, StoreError};
+use crate::store::StoreError;
 use crate::util::paths::{RelativePath, real_path};
 use crate::util::sync::MutexExt as _;
 use std::collections::{BTreeMap, BTreeSet};
@@ -347,11 +347,14 @@ impl GitService {
             {
                 continue;
             }
-            let rows = self.store.directory_rows(key.0, &path).await?;
-            let turned = match rows {
-                DirectoryRows::Deleted => !own.removed,
-                DirectoryRows::Live => own.removed,
-                DirectoryRows::Unknown => false,
+            let rows = self
+                .store
+                .directory_rows(key.0, &path, &self.device)
+                .await?;
+            let turned = if own.removed {
+                rows.live_files_from_peers
+            } else {
+                rows.deleted && !rows.live_files
             };
             if turned {
                 let mark = Mark {
@@ -360,7 +363,7 @@ impl GitService {
                 };
                 self.set_mark(key, &path, mark).await?;
                 follow |= own.removed;
-            } else if rows == DirectoryRows::Live {
+            } else if rows.live_files && !own.removed {
                 let mut all = self.unlinked_worktrees.locked();
                 let state = all
                     .entry(key.clone())

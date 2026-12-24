@@ -1846,8 +1846,8 @@ async fn transport(dir: &Path) {
         )
         .await
         .expect("a mark without file rows");
-    std::fs::create_dir_all(b.root.join("wt/skipped")).expect("ignored directory");
-    std::fs::write(b.root.join("wt/skipped/inner.txt"), "keep").expect("ignored file");
+    std::fs::create_dir_all(b.root.join("wt/pkg/web/skipped")).expect("ignored directory");
+    std::fs::write(b.root.join("wt/pkg/web/skipped/inner.txt"), "keep").expect("ignored file");
     git(&a.root, &["worktree", "remove", "wt"]);
     let registered = |device: &Device| {
         worktrees_of(&device.root)
@@ -1858,7 +1858,7 @@ async fn transport(dir: &Path) {
         "a removed worktree with an ignored file stays, with a note",
         || {
             b.warning()
-                .contains("kept here: wt: it still has files here (skipped/inner.txt)")
+                .contains("kept here: wt: it still has files here (pkg/web/skipped/inner.txt)")
         },
     )
     .await;
@@ -1867,17 +1867,24 @@ async fn transport(dir: &Path) {
         "the dropped worktree empties and stays registered"
     );
     assert_eq!(
-        std::fs::read_to_string(b.root.join("wt/skipped/inner.txt"))
+        std::fs::read_to_string(b.root.join("wt/pkg/web/skipped/inner.txt"))
             .as_deref()
             .ok(),
         Some("keep"),
         "the ignored file survives the drop"
     );
+    std::fs::write(b.root.join("wt/late.txt"), "late").expect("late file");
+    std::fs::write(b.root.join("barrier.txt"), "seen").expect("barrier file");
+    eventually("a later file outside the kept worktree syncs", || {
+        a.root.join("barrier.txt").exists()
+    })
+    .await;
+    std::fs::remove_file(b.root.join("wt/late.txt")).expect("late file");
     assert!(
         std::fs::symlink_metadata(a.root.join("wt")).is_err(),
         "the peer that kept it does not bring it back"
     );
-    std::fs::remove_dir_all(b.root.join("wt/skipped")).expect("ignored directory");
+    std::fs::remove_dir_all(b.root.join("wt/pkg/web/skipped")).expect("ignored directory");
     eventually("the emptied worktree is removed on the peer", || {
         std::fs::symlink_metadata(b.root.join("wt")).is_err()
             && !registered(&b)

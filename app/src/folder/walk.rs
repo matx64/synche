@@ -558,12 +558,16 @@ fn diff_dir(
     has_ignored_child: bool,
     output: &mut WalkOutput,
 ) {
-    output.seen.insert(rel.clone());
     let base = input.live.get(&rel).map(|(file, _)| file.clone());
-    match &base {
-        Some(file) if !file.deleted && file.kind == Kind::Dir => return,
-        Some(file) if file.deleted && !has_child && has_ignored_child => return,
-        _ => {}
+    if base.as_ref().is_some_and(|file| file.deleted) && !has_child && has_ignored_child {
+        return;
+    }
+    output.seen.insert(rel.clone());
+    if base
+        .as_ref()
+        .is_some_and(|file| !file.deleted && file.kind == Kind::Dir)
+    {
+        return;
     }
     let stat = lstat(&input.root.join(rel.as_str())).ok();
     output.pending.push(PendingChange {
