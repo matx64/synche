@@ -6,6 +6,7 @@ use crate::util::hash::{FileSignature, compute_hash_blocking};
 use crate::util::paths::RelativePath;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::Arc;
 
 const MAX_WALK_DEPTH: usize = 200;
@@ -63,7 +64,7 @@ impl DirKey {
 
 fn parent_key(path: &RelativePath) -> DirKey {
     match path.as_str().rfind('/') {
-        Some(i) => RelativePath::try_from(&path.as_str()[..i])
+        Some(i) => RelativePath::from_str(&path.as_str()[..i])
             .map(DirKey::Dir)
             .unwrap_or(DirKey::Root),
         None => DirKey::Root,
@@ -363,7 +364,7 @@ pub(super) fn has_missing_ancestor(
     let mut current = path.as_str();
     while let Some(i) = current.rfind('/') {
         current = &current[..i];
-        if RelativePath::try_from(current).is_ok_and(|ancestor| missing_dirs.contains(&ancestor)) {
+        if RelativePath::from_str(current).is_ok_and(|ancestor| missing_dirs.contains(&ancestor)) {
             return true;
         }
     }
@@ -373,7 +374,7 @@ pub(super) fn has_missing_ancestor(
 fn parent_dir_path(path: &RelativePath) -> Option<RelativePath> {
     path.as_str()
         .rfind('/')
-        .and_then(|i| RelativePath::try_from(&path.as_str()[..i]).ok())
+        .and_then(|i| RelativePath::from_str(&path.as_str()[..i]).ok())
 }
 
 fn open_dir_at(root: &std::path::Path, rel: &RelativePath) -> Result<DirHandle, std::io::Error> {

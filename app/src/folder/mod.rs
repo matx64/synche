@@ -30,8 +30,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use thiserror::Error;
-use tokio::sync::mpsc;
 use tokio::sync::watch as tokio_watch;
+use tokio::sync::{Notify, mpsc};
 
 pub const DEFAULT_RESCAN_INTERVAL_MS: i64 = 3_600_000;
 pub const GUARD_RETRY_BACKOFF_MS: i64 = 1_000;
@@ -187,7 +187,15 @@ pub struct FolderCtx {
     git_divergences: StdMutex<BTreeMap<String, BTreeMap<DeviceId, Vec<BranchDivergence>>>>,
     pub activity: activity::ActivityLog,
     watch_limit: AtomicBool,
-    changes: std::sync::OnceLock<tokio_watch::Sender<u64>>,
+    edited_repos: StdMutex<BTreeSet<String>>,
+    signals: std::sync::OnceLock<Signals>,
+}
+
+#[derive(Clone)]
+struct Signals {
+    changes: tokio_watch::Sender<u64>,
+    edits: Arc<Notify>,
+    git_status: Arc<Notify>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,6 +226,17 @@ pub struct WorktreeView {
 }
 
 const HINT_PATH_CAP: usize = 4096;
+
+fn deepest_repo<'a>(repos: &'a [Repo], path: &RelativePath) -> Option<&'a Repo> {
+    repos
+        .iter()
+        .filter(|repo| {
+            repo.path
+                .as_ref()
+                .is_none_or(|root| path == root || path.starts_with_dir(root))
+        })
+        .max_by_key(|repo| repo.path.as_ref().map_or(0, |root| root.as_str().len()))
+}
 
 pub(crate) fn covers_local_worktree(list: &[RelativePath], path: &RelativePath) -> bool {
     list.iter()
@@ -293,7 +312,8 @@ impl FolderCtx {
             git_divergences: StdMutex::new(BTreeMap::new()),
             activity: activity::ActivityLog::default(),
             watch_limit: AtomicBool::new(false),
-            changes: std::sync::OnceLock::new(),
+            edited_repos: StdMutex::new(BTreeSet::new()),
+            signals: std::sync::OnceLock::new(),
         })
     }
 
@@ -360,6 +380,15 @@ impl FolderCtx {
             .locked()
             .get(&(kind, key.to_string()))
             .cloned()
+    }
+
+    pub(crate) fn git_notes_of(&self, kind: GitNote) -> Vec<(String, String)> {
+        self.git_notes
+            .locked()
+            .iter()
+            .filter(|((found, _), _)| *found == kind)
+            .map(|((_, key), note)| (key.clone(), note.clone()))
+            .collect()
     }
 
     pub fn set_local_worktrees(&self, paths: Vec<RelativePath>) {
@@ -452,13 +481,58 @@ impl FolderCtx {
     }
 
     pub fn set_git_status(&self, repo: &str, status: RepoStatus) {
-        let mut all = self.git_status.locked();
-        match all.get(repo) {
-            Some(current) if *current == status => {}
-            _ => {
+        let changed = {
+            let mut all = self.git_status.locked();
+            let changed = all.get(repo) != Some(&status);
+            if changed {
                 all.insert(repo.to_string(), status);
             }
+            changed
+        };
+        if changed && let Some(signals) = self.signals.get() {
+            signals.git_status.notify_one();
         }
+    }
+
+    pub(crate) fn mark_edited(
+        &self,
+        paths: Option<&[RelativePath]>,
+        mut is_ignored: impl FnMut(&RelativePath) -> bool,
+    ) {
+        let edited: BTreeSet<String> = {
+            let repos = self.repos.reading();
+            let name = |repo: &Repo| {
+                repo.path
+                    .as_ref()
+                    .map_or_else(String::new, |path| path.as_str().to_string())
+            };
+            match paths {
+                None => repos.iter().map(name).collect(),
+                Some(paths) => {
+                    let mut edited = BTreeSet::new();
+                    for path in paths {
+                        let Some(repo) = deepest_repo(&repos, path).map(name) else {
+                            continue;
+                        };
+                        if !edited.contains(&repo) && !is_ignored(path) {
+                            edited.insert(repo);
+                        }
+                    }
+                    edited
+                }
+            }
+        };
+        if edited.is_empty() {
+            return;
+        }
+        self.edited_repos.locked().extend(edited);
+        if let Some(signals) = self.signals.get() {
+            signals.edits.notify_one();
+        }
+    }
+
+    pub(crate) fn take_edited_repos(&self) -> BTreeSet<String> {
+        std::mem::take(&mut *self.edited_repos.locked())
     }
 
     pub fn clear_git_status(&self, repo: &str) {
@@ -576,8 +650,8 @@ impl FolderCtx {
     }
 
     fn notify_changed(&self) {
-        if let Some(changes) = self.changes.get() {
-            changes.send_modify(|revision| *revision += 1);
+        if let Some(signals) = self.signals.get() {
+            signals.changes.send_modify(|revision| *revision += 1);
         }
     }
 
@@ -654,7 +728,7 @@ pub trait Puller: Send + Sync {
 pub struct FolderRegistry {
     folders: StdRwLock<HashMap<FolderId, Arc<FolderCtx>>>,
     senders: StdRwLock<HashMap<FolderId, mpsc::Sender<FolderMsg>>>,
-    changes: tokio::sync::watch::Sender<u64>,
+    signals: Signals,
     resyncs: tokio::sync::broadcast::Sender<DeviceId>,
     resynced: StdMutex<HashMap<DeviceId, u64>>,
 }
@@ -665,14 +739,26 @@ impl FolderRegistry {
         Arc::new(FolderRegistry {
             folders: StdRwLock::new(HashMap::new()),
             senders: StdRwLock::new(HashMap::new()),
-            changes,
+            signals: Signals {
+                changes,
+                edits: Arc::new(Notify::new()),
+                git_status: Arc::new(Notify::new()),
+            },
             resyncs: tokio::sync::broadcast::channel(64).0,
             resynced: StdMutex::new(HashMap::new()),
         })
     }
 
     pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {
-        self.changes.subscribe()
+        self.signals.changes.subscribe()
+    }
+
+    pub fn edits(&self) -> Arc<Notify> {
+        self.signals.edits.clone()
+    }
+
+    pub fn git_status_changes(&self) -> Arc<Notify> {
+        self.signals.git_status.clone()
     }
 
     pub fn resync_requests(&self) -> tokio::sync::broadcast::Receiver<DeviceId> {
@@ -693,9 +779,9 @@ impl FolderRegistry {
     }
 
     pub fn register(&self, ctx: Arc<FolderCtx>) {
-        let _ = ctx.changes.set(self.changes.clone());
+        let _ = ctx.signals.set(self.signals.clone());
         self.folders.writing().insert(ctx.spec.folder_id, ctx);
-        self.changes.send_modify(|revision| *revision += 1);
+        self.signals.changes.send_modify(|revision| *revision += 1);
     }
 
     pub fn register_sender(&self, folder_id: FolderId, sender: mpsc::Sender<FolderMsg>) {
@@ -713,7 +799,7 @@ impl FolderRegistry {
     pub fn remove(&self, folder_id: FolderId) {
         self.folders.writing().remove(&folder_id);
         self.senders.writing().remove(&folder_id);
-        self.changes.send_modify(|revision| *revision += 1);
+        self.signals.changes.send_modify(|revision| *revision += 1);
     }
 
     pub fn get(&self, folder_id: FolderId) -> Option<Arc<FolderCtx>> {

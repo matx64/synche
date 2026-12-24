@@ -11,6 +11,7 @@ use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteRow, SqliteSynchronous},
 };
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use tokio::io::AsyncWriteExt;
 
 pub(super) const UNCLEAN_THRESHOLD: i64 = 3;
@@ -611,7 +612,7 @@ pub(super) fn file_row_from_row(row: &SqliteRow) -> Result<FileRow, StoreError> 
 
     Ok(FileRow {
         file: FileInfo {
-            path: RelativePath::try_from(path.as_str()).map_err(|_| shape_error())?,
+            path: RelativePath::from_str(path.as_str()).map_err(|_| shape_error())?,
             kind,
             size: size as u64,
             mtime_ns,

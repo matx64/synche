@@ -25,6 +25,7 @@ Core v1 reworks the daemon end to end. The notes below cover the merged rework P
 - The Repositories section names a connected device that cannot sync git, and a repository without a commit says so. A fetch that keeps failing shows as a folder warning.
 
 ### Changed
+- Uncommitted changes in a repository show about a second after an edit instead of up to 30 s, and an idle repository runs about a tenth of the git processes it did.
 - Repositories Synche creates set `core.autocrlf=input`, so files a Windows device checked out with CRLF do not show as modified.
 - Activity also lists the files this device sends, and shows a file as received only once it is on disk.
 - The Devices page updates by itself, and a paired device that has not accepted yet says so.

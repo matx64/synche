@@ -38,9 +38,27 @@ pub(super) async fn observe(
     let mut repo_worktrees: HashMap<u128, BTreeMap<String, Vec<RepoWorktree>>> = HashMap::new();
     let mut repo_status: HashMap<u128, BTreeMap<String, RepoSnapshot>> = HashMap::new();
     let mut tick: u32 = 0;
+    let git_status = deps.registry.git_status_changes();
+    let mut ticks = tokio::time::interval(Duration::from_millis(OBSERVER_TICK_MS));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticks.reset();
     loop {
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(OBSERVER_TICK_MS)) => {}
+            _ = ticks.tick() => {}
+            () = git_status.notified() => {
+                for ctx in deps.registry.all() {
+                    update_repo_events(
+                        &deps,
+                        ctx.spec.folder_id,
+                        ctx.clone(),
+                        &mut repo_divergences,
+                        &mut repo_worktrees,
+                        &mut repo_status,
+                        &events,
+                    );
+                }
+                continue;
+            }
             _ = shutdown.wait() => return,
         }
         tick = tick.wrapping_add(1);
@@ -217,8 +235,7 @@ pub(super) async fn observe(
                 &mut repo_worktrees,
                 &mut repo_status,
                 &events,
-            )
-            .await;
+            );
             if tick.is_multiple_of(CONFLICT_TICKS) {
                 update_conflict_events(&deps, id, &mut conflicts, &events).await;
             }
@@ -287,7 +304,7 @@ fn place(repo: &str) -> String {
     }
 }
 
-async fn update_repo_events(
+fn update_repo_events(
     deps: &SupDeps,
     folder: u128,
     ctx: Arc<crate::folder::FolderCtx>,

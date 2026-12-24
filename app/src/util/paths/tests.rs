@@ -1,4 +1,5 @@
 use super::*;
+use std::str::FromStr;
 
 fn rel(path: &str) -> RelativePath {
     RelativePath::try_new(path).unwrap()
@@ -100,12 +101,12 @@ fn paths_and_conflict_names() {
         "TryFrom<String> validates"
     );
     assert_eq!(
-        RelativePath::try_from("cafe\u{0301}.txt"),
+        RelativePath::from_str("cafe\u{0301}.txt"),
         Err(PathError::NotNfc),
         "TryFrom<&str> is strict about NFC"
     );
     assert_eq!(
-        RelativePath::try_from("a//b"),
+        RelativePath::from_str("a//b"),
         Err(PathError::Unsafe),
         "TryFrom<&str> validates"
     );
