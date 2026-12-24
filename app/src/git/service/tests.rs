@@ -1935,6 +1935,7 @@ async fn transport(dir: &Path) {
         std::fs::symlink_metadata(b.root.join("pvt/.git")).is_ok()
             && std::fs::read_to_string(b.root.join("pvt/notes.txt"))
                 .is_ok_and(|content| content == private_file)
+            && clean(&b.root.join("pvt"))
     })
     .await;
     b.trust
