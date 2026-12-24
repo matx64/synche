@@ -501,6 +501,7 @@ fn run_t5_row(name: &str) {
                 scopes: vec![Scope::All],
                 root_dev: super::sys::lstat(&root).expect("stat").dev,
                 local_worktrees: Vec::new().into(),
+                kept_ignores: super::ignore::KeptIgnores::default(),
                 stop: tokio::sync::watch::channel(false).1,
             });
             assert!(
@@ -762,6 +763,7 @@ fn run_t5_row(name: &str) {
                 scopes: vec![Scope::All],
                 root_dev: super::sys::lstat(&root).expect("stat").dev,
                 local_worktrees: Vec::new().into(),
+                kept_ignores: super::ignore::KeptIgnores::default(),
                 stop: tokio::sync::watch::channel(false).1,
             });
             assert!(
@@ -837,6 +839,7 @@ fn run_t5_row(name: &str) {
                 scopes: vec![Scope::All],
                 root_dev: super::sys::lstat(&root).expect("stat").dev,
                 local_worktrees: vec![RelativePath::try_new("wt").expect("path")].into(),
+                kept_ignores: super::ignore::KeptIgnores::default(),
                 stop: tokio::sync::watch::channel(false).1,
             });
             let mut flagged: Vec<&str> = output.to_flag.iter().map(RelativePath::as_str).collect();
@@ -3799,6 +3802,7 @@ async fn run_t7_row(name: &str) {
                 scopes: vec![Scope::All],
                 root_dev: real_dev.wrapping_add(1),
                 local_worktrees: Vec::new().into(),
+                kept_ignores: super::ignore::KeptIgnores::default(),
                 stop: tokio::sync::watch::channel(false).1,
             });
             assert!(

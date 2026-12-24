@@ -169,6 +169,7 @@ pub(super) async fn read_state(
             head,
             head_stamp: ZERO_STAMP,
             worktrees,
+            marks: Vec::new(),
             refs: refs_digest(tree, HEADS).await?,
         },
         branches,

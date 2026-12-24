@@ -343,6 +343,10 @@ side_clean() {
   [ -z "$(git -C "$home_b/docs/code/side" status --porcelain)" ]
 }
 
+side_gone() {
+  [ ! -e "$home_b/docs/code/side" ] && ! git -C "$home_b/docs/code" worktree list | grep -q side
+}
+
 step "journey 4: a repository created on A follows on B, and back"
 mkdir "$home_a/docs/code"
 printf 'one\n' >"$home_a/docs/code/file.txt"
@@ -381,6 +385,16 @@ git -C "$home_a/docs/code/side" add .
 git -C "$home_a/docs/code/side" commit -q -m three
 wait_until 30 tip_matches main || fail "the worktree commit did not reach B"
 wait_until 30 side_clean || fail "the worktree on B is not clean: $(git -C "$home_b/docs/code/side" status --porcelain)"
+printf 'four\n' >"$home_a/docs/code/side/four.txt"
+wait_until 30 test -f "$home_b/docs/code/side/four.txt" || fail "the uncommitted worktree file did not reach B"
+git -C "$home_a/docs/code" worktree remove --force side
+wait_until 30 side_gone || fail "the removed worktree is still on B: $(ls -A "$home_b/docs/code/side")"
+[ ! -e "$home_a/docs/code/side" ] || fail "the removed worktree came back on A"
+git -C "$home_b/docs/code" worktree add -q --relative-paths "$(native "$home_b/docs/code/side")" main
+wait_until 60 test -f "$home_a/docs/code/side/.git" || fail "the worktree added again did not reach A"
+wait_until 30 test -f "$home_a/docs/code/side/three.txt" || fail "the files of the worktree added again did not reach A"
+echo later >"$home_a/docs/code/side/later.txt"
+wait_until 30 test -f "$home_b/docs/code/side/later.txt" || fail "a file made in the worktree added again did not reach B"
 wait_until 10 mv "$home_b/docs/code" "$home_b/docs/moved" || fail "the repository directory cannot be renamed while Synche runs"
 step "journey 4 ok"
 

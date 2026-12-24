@@ -37,6 +37,39 @@ impl ChainCache {
     }
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct KeptIgnores(Vec<(PathBuf, Gitignore)>);
+
+impl KeptIgnores {
+    pub(super) fn add(&mut self, file: PathBuf, text: &str) {
+        let Some(base) = file.parent() else {
+            return;
+        };
+        let mut builder = GitignoreBuilder::new(base);
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        if text
+            .lines()
+            .any(|line| builder.add_line(None, line).is_err())
+        {
+            return;
+        }
+        if let Ok(rules) = builder.build() {
+            self.0.push((file, rules));
+        }
+    }
+
+    pub(super) fn cache(&self) -> Option<ChainCache> {
+        (!self.0.is_empty()).then(|| ChainCache {
+            entries: self
+                .0
+                .iter()
+                .map(|(file, rules)| (file.clone(), Some(rules.clone())))
+                .collect(),
+            ..ChainCache::default()
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct IgnoreRules {
     config_patterns: Vec<String>,

@@ -1,7 +1,7 @@
 use super::actor::FolderActor;
 use super::apply::IndexRow;
 use super::author::DrawFail;
-use super::ignore::ChainCache;
+use super::ignore::{ChainCache, KeptIgnores};
 use super::marker::{self, MarkerState, StartDecision};
 use super::resets::RESET_IGNORE;
 use super::walk::{
@@ -12,12 +12,14 @@ use crate::folder::GitNote;
 use crate::folder::sys::{DirHandle, lstat};
 use crate::git::RepoKind;
 use crate::model::{FileInfo, Kind, Version, VersionFull};
-use crate::store::StoreError;
+use crate::store::{KeptRules, StoreError};
 use crate::util::hash::FileSignature;
 use crate::util::paths::RelativePath;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::str::FromStr;
+
+const KEPT_RULES_GRACE_MS: i64 = 60_000;
 
 #[derive(Debug)]
 pub(crate) enum GuardResult {
@@ -288,7 +290,9 @@ impl FolderActor {
                 return;
             }
         };
-        let mut cache = ChainCache::new();
+        let kept_ignores = self.kept_ignores().await;
+        let mut cache = kept_ignores.cache().unwrap_or_default();
+        let kept = kept_ignores.clone();
         let mut live: HashMap<RelativePath, (FileInfo, Option<FileSignature>)> = HashMap::new();
         let mut flagged_unignore: Vec<(RelativePath, FileInfo, Option<FileSignature>)> = Vec::new();
         for stored in rows {
@@ -326,6 +330,7 @@ impl FolderActor {
                 scopes,
                 root_dev,
                 local_worktrees,
+                kept_ignores,
                 stop,
             })
         });
@@ -343,7 +348,7 @@ impl FolderActor {
         for warning in &walk.warnings {
             tracing::warn!("folder {}: {warning}", self.ctx.spec.name);
         }
-        self.finish_scan(&root, &snapshot, walk, &scope_list, flagged_unignore)
+        self.finish_scan(&root, &snapshot, walk, &scope_list, flagged_unignore, &kept)
             .await;
     }
 
@@ -418,6 +423,7 @@ impl FolderActor {
         walk: WalkOutput,
         scopes: &[Scope],
         flagged_unignore: Vec<(RelativePath, FileInfo, Option<FileSignature>)>,
+        kept: &KeptIgnores,
     ) {
         let full = matches!(scopes, [Scope::All]);
         let mut item_errors = walk.item_errors.clone();
@@ -611,7 +617,7 @@ impl FolderActor {
             return;
         }
         self.reapply_needs_for(&authored_paths).await;
-        self.release_unignored(unflagged, scopes).await;
+        self.release_unignored(unflagged, scopes, kept).await;
         if completed && full {
             super::commit::sweep_parked_after_rescan(&self.ctx.parked_dir(), &self.needs).ok();
             self.sync_watcher(&walk.found_dirs, true).await;
@@ -691,8 +697,50 @@ impl FolderActor {
         }
     }
 
-    async fn release_unignored(&mut self, unflagged: bool, scopes: &[Scope]) {
+    async fn kept_ignores(&mut self) -> KeptIgnores {
+        let now = self.wall_now_ms();
+        let cutoff = now - KEPT_RULES_GRACE_MS;
+        let stored = self
+            .store
+            .kept_ignore_rules(self.folder_id(), &self.device, now, cutoff)
+            .await
+            .unwrap_or_else(|error| {
+                tracing::warn!("could not read the kept ignore rules: {error}");
+                Vec::new()
+            });
+        let mut kept = KeptIgnores::default();
+        for KeptRules {
+            path,
+            rules,
+            stored_at,
+            stale,
+        } in stored
+        {
+            let file = self.ctx.root.join(&path);
+            let replaced = lstat(&file).is_ok();
+            if !stale && !replaced {
+                kept.add(file, &rules);
+                if stored_at >= cutoff {
+                    self.kept_rules_end = Some(stored_at + KEPT_RULES_GRACE_MS);
+                }
+                continue;
+            }
+            if let Err(error) = self
+                .store
+                .forget_ignore_rules(self.folder_id(), &path)
+                .await
+            {
+                tracing::warn!("could not drop kept ignore rules: {error}");
+            } else if !replaced {
+                self.ctx.push_hints(true, []);
+            }
+        }
+        kept
+    }
+
+    async fn release_unignored(&mut self, unflagged: bool, scopes: &[Scope], kept: &KeptIgnores) {
         let mut cache = ChainCache::new();
+        let mut kept_cache = kept.cache().unwrap_or_default();
         let released: Vec<FileInfo> = self
             .needs
             .values()
@@ -706,7 +754,11 @@ impl FolderActor {
                             &self.ctx.root,
                             &tracked.row.path,
                             tracked.row.target.kind == Kind::Dir,
-                            &mut cache,
+                            if tracked.row.target.deleted {
+                                &mut kept_cache
+                            } else {
+                                &mut cache
+                            },
                         )
                         .is_ignored()
             })

@@ -10,7 +10,7 @@ use crate::net::codec::{
 };
 use crate::net::messages::{
     Close, ControlMsg, GitOpen, GitReply, GitService, Head, IndexBatch, ObjectFormat, RepoState,
-    WorktreeInfo,
+    WorktreeInfo, WorktreeMark,
 };
 use crate::net::sim::{SimLink, pair};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -229,11 +229,17 @@ fn git_messages() {
         head: Head::Branch("main".to_string(), "a1".repeat(32)),
         head_stamp: (9, DeviceId::from_bytes([9; 32])),
         worktrees: Vec::new(),
+        marks: Vec::new(),
         refs: [7; 32],
     };
     let worktree = |path: &str| WorktreeInfo {
         path: path.to_string(),
         head: Head::Unborn("main".to_string()),
+    };
+    let mark = |path: &str, counter: u64| WorktreeMark {
+        path: path.to_string(),
+        counter,
+        removed: true,
     };
     let rows = [
         ("a state decodes", state.clone(), None),
@@ -358,7 +364,37 @@ fn git_messages() {
             },
             Some("repo path"),
         ),
+        (
+            "too many worktree marks",
+            RepoState {
+                marks: vec![mark("w", 1); 257],
+                ..state.clone()
+            },
+            Some("worktree marks"),
+        ),
+        (
+            "worktree mark counter that cannot grow",
+            RepoState {
+                marks: vec![mark("w", i64::MAX as u64)],
+                ..state.clone()
+            },
+            Some("worktree mark"),
+        ),
+        (
+            "worktree mark path above the cap",
+            RepoState {
+                marks: vec![mark(&long_component, 1)],
+                ..state.clone()
+            },
+            Some("repo path"),
+        ),
     ];
+    let mut before_marks = encode(TAG_REPO_STATE, &state).expect("a frame");
+    assert_eq!(before_marks.pop(), Some(0));
+    assert_eq!(
+        ControlMsg::decode(TAG_REPO_STATE, &before_marks).expect("a frame without marks"),
+        ControlMsg::RepoState(state.clone())
+    );
     for (row, sent, refused) in rows {
         let payload = encode(TAG_REPO_STATE, &sent).expect(row);
         match (ControlMsg::decode(TAG_REPO_STATE, &payload), refused) {

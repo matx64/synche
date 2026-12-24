@@ -35,15 +35,10 @@ impl WatchHandle {
         }
         wanted.sort();
         wanted.dedup();
-        let to_add: Vec<PathBuf> = wanted
-            .iter()
-            .filter(|path| !watched.contains(*path))
-            .cloned()
-            .collect();
-        for path in to_add {
-            match debouncer.watch(&path, notify::RecursiveMode::NonRecursive) {
+        for path in &wanted {
+            match debouncer.watch(path, notify::RecursiveMode::NonRecursive) {
                 Ok(()) => {
-                    watched.insert(path);
+                    watched.insert(path.clone());
                 }
                 Err(error) => {
                     if note_watch_limit(&self.ctx, &error) {

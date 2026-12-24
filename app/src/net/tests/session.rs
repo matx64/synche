@@ -163,6 +163,7 @@ async fn git_capability(remote: DeviceId) {
                         head: Head::Unborn("main".to_string()),
                         head_stamp: (0, DeviceId::from_bytes([0; 32])),
                         worktrees: Vec::new(),
+                        marks: Vec::new(),
                         refs: [0; 32],
                     };
                     let payload = postcard::to_allocvec(&state).expect("state");

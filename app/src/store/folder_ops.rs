@@ -1,6 +1,6 @@
-use super::queries::{file_row_from_row, folder_to_blob, shape_error};
+use super::queries::{file_row_from_row, folder_to_blob, kind_to_int, shape_error};
 use super::{FileRow, FolderCounts, FolderRow, Store, StoreError};
-use crate::model::{DeviceId, FileInfo, FolderId, ReplicaId};
+use crate::model::{DeviceId, FileInfo, FolderId, Kind, ReplicaId};
 use crate::util::hash::FileSignature;
 use crate::util::paths::RelativePath;
 use sqlx::Row;
@@ -67,6 +67,13 @@ fn need_row_from_row(row: &SqliteRow) -> Result<NeedRow, StoreError> {
 
 fn decode_target(bytes: &[u8]) -> Result<FileInfo, StoreError> {
     postcard::from_bytes(bytes).map_err(StoreError::Encoding)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirectoryRows {
+    pub deleted: bool,
+    pub live_files: bool,
+    pub live_files_from_peers: bool,
 }
 
 impl Store {
@@ -151,6 +158,8 @@ impl Store {
             "DELETE FROM repos WHERE folder_id = ?",
             "DELETE FROM git_stamps WHERE folder_id = ?",
             "DELETE FROM git_deleted WHERE folder_id = ?",
+            "DELETE FROM git_worktrees WHERE folder_id = ?",
+            "DELETE FROM git_ignores WHERE folder_id = ?",
             "DELETE FROM folders WHERE folder_id = ?",
         ] {
             sqlx::query(table)
@@ -397,6 +406,35 @@ impl Store {
             out.push(need_row_from_row(row)?);
         }
         Ok(out)
+    }
+
+    pub async fn directory_rows(
+        &self,
+        folder_id: FolderId,
+        directory: &str,
+        me: &DeviceId,
+    ) -> Result<DirectoryRows, StoreError> {
+        let row = sqlx::query(
+            "SELECT
+               COALESCE(MAX(path = ?2 AND deleted = 1), 0) AS deleted,
+               COALESCE(MAX(deleted = 0 AND kind <> ?5), 0) AS live,
+               COALESCE(MAX(deleted = 0 AND kind <> ?5 AND modified_by <> ?6), 0) AS peers
+             FROM files WHERE folder_id = ?1 AND ignored = 0
+             AND (path = ?2 OR (path > ?3 AND path < ?4))",
+        )
+        .bind(folder_to_blob(folder_id).as_slice())
+        .bind(directory)
+        .bind(format!("{directory}/"))
+        .bind(format!("{directory}0"))
+        .bind(kind_to_int(Kind::Dir))
+        .bind(me.as_bytes().as_slice())
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(DirectoryRows {
+            deleted: row.try_get("deleted")?,
+            live_files: row.try_get("live")?,
+            live_files_from_peers: row.try_get("peers")?,
+        })
     }
 
     pub async fn pending_need_under(

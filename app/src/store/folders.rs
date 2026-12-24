@@ -3,7 +3,7 @@ use super::queries::{
     random_u64, set_meta_u64, set_meta_u64_in_tx, u128_to_blob,
 };
 use super::{FileRow, FolderRow, Store, StoreError};
-use crate::model::{DeviceId, FileInfo, FolderId, ReplicaId};
+use crate::model::{DeviceId, FileInfo, FolderId, Kind, ReplicaId};
 use crate::util::hash::FileSignature;
 use crate::util::paths::RelativePath;
 use sqlx::Row;
@@ -300,10 +300,16 @@ impl Store {
         cutoff_ms: i64,
     ) -> Result<u64, StoreError> {
         let result = sqlx::query(
-            "DELETE FROM files WHERE folder_id = ? AND deleted = 1 AND tombstoned_at IS NOT NULL AND tombstoned_at < ?",
+            "DELETE FROM files WHERE folder_id = ? AND deleted = 1
+             AND tombstoned_at IS NOT NULL AND tombstoned_at < ?
+             AND NOT EXISTS (SELECT 1 FROM git_worktrees w WHERE w.folder_id = files.folder_id
+                             AND w.removed = 0 AND files.kind = ?
+                             AND (w.path = files.path
+                               OR (files.path > w.path || '/' AND files.path < w.path || '0')))",
         )
         .bind(folder_to_blob(folder_id).as_slice())
         .bind(cutoff_ms)
+        .bind(kind_to_int(Kind::Dir))
         .execute(&self.pool)
         .await?;
         Ok(result.rows_affected())

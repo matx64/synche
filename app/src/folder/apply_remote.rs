@@ -1,5 +1,6 @@
 use super::actor::FolderActor;
 use super::apply::{BatchState, IndexRow, copy_hash_of};
+use super::ignore::GITNAME;
 use super::needs::{
     STATE_BLOCKED, STATE_COPY, STATE_FAILED, STATE_HELD, STATE_IGNORED, STATE_PULL,
 };
@@ -11,7 +12,11 @@ use crate::folder::commit::{
 use crate::folder::needs::{self, TrackedNeed};
 use crate::folder::sys::lstat;
 use crate::model::{FileInfo, Kind};
+use crate::store::StoreError;
 use crate::util::hash::FileSignature;
+use crate::util::paths::RelativePath;
+
+const MAX_KEPT_RULES: u64 = 1024 * 1024;
 
 impl FolderActor {
     pub(super) async fn apply_dominates(
@@ -70,6 +75,10 @@ impl FolderActor {
         {
             return self.apply_remote_dir_tombstone(merged, bs).await;
         }
+        if let Err(error) = self.keep_ignore_rules(&merged.path).await {
+            self.record_failed_need(merged, &format!("delete failed: {error}"), bs);
+            return Ok(());
+        }
         match self
             .commit_delete_blocking(&merged.path, sig, park_hash, bs)
             .await
@@ -86,6 +95,22 @@ impl FolderActor {
                 Ok(())
             }
         }
+    }
+
+    async fn keep_ignore_rules(&self, path: &RelativePath) -> Result<(), StoreError> {
+        if path.as_str().rsplit('/').next() != Some(GITNAME) {
+            return Ok(());
+        }
+        let abs = self.ctx.abs(path);
+        if !lstat(&abs).is_ok_and(|stat| stat.is_regular() && stat.size <= MAX_KEPT_RULES) {
+            return Ok(());
+        }
+        let Ok(rules) = std::fs::read_to_string(&abs) else {
+            return Ok(());
+        };
+        self.store
+            .keep_ignore_rules(self.folder_id(), path.as_str(), &rules, self.wall_now_ms())
+            .await
     }
 
     async fn apply_remote_dir_tombstone(
