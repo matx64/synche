@@ -6,6 +6,7 @@ use crate::store::Store;
 use crate::util::hash::compute_hash_blocking;
 use crate::util::paths::RelativePath;
 use std::collections::{HashMap, HashSet};
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -476,7 +477,7 @@ impl FolderActor {
         let dir = origin
             .as_str()
             .rfind('/')
-            .and_then(|i| RelativePath::try_from(&origin.as_str()[..i]).ok());
+            .and_then(|i| RelativePath::from_str(&origin.as_str()[..i]).ok());
         let rows = self
             .store
             .live_files_in_dir(self.folder_id(), dir.as_ref())

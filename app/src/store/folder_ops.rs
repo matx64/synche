@@ -5,6 +5,7 @@ use crate::util::hash::FileSignature;
 use crate::util::paths::RelativePath;
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
+use std::str::FromStr;
 
 #[derive(Debug, Clone)]
 pub struct FileWrite {
@@ -51,11 +52,11 @@ fn need_row_from_row(row: &SqliteRow) -> Result<NeedRow, StoreError> {
     let next_retry_at: i64 = row.try_get("next_retry_at")?;
     let last_error: Option<String> = row.try_get("last_error")?;
     Ok(NeedRow {
-        path: RelativePath::try_from(path.as_str()).map_err(|_| StoreError::Io(shape_error()))?,
+        path: RelativePath::from_str(path.as_str()).map_err(|_| StoreError::Io(shape_error()))?,
         state,
         target: decode_target(&target)?,
         copy_of: copy_of
-            .map(|c| RelativePath::try_from(c.as_str()))
+            .map(|c| RelativePath::from_str(c.as_str()))
             .transpose()
             .map_err(|_| StoreError::Io(shape_error()))?,
         attempts: attempts as u32,
@@ -347,7 +348,7 @@ impl Store {
             let size: i64 = row.try_get("size")?;
             let local_sig: Option<Vec<u8>> = row.try_get("local_sig")?;
             out.push((
-                RelativePath::try_from(path.as_str()).map_err(|_| StoreError::Io(shape_error()))?,
+                RelativePath::from_str(path.as_str()).map_err(|_| StoreError::Io(shape_error()))?,
                 local_sig
                     .map(|bytes| postcard::from_bytes::<FileSignature>(&bytes))
                     .transpose()?,
@@ -440,7 +441,7 @@ impl Store {
         for row in &rows {
             let path: String = row.try_get("path")?;
             out.push(ItemErrorRow {
-                path: RelativePath::try_from(path.as_str())
+                path: RelativePath::from_str(path.as_str())
                     .map_err(|_| StoreError::Io(shape_error()))?,
                 error: row.try_get("error")?,
                 since: row.try_get("since")?,

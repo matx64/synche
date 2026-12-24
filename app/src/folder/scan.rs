@@ -17,6 +17,7 @@ use crate::util::hash::FileSignature;
 use crate::util::paths::RelativePath;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::str::FromStr;
 
 #[derive(Debug)]
 pub(crate) enum GuardResult {
@@ -383,7 +384,7 @@ impl FolderActor {
             let mut current = path.as_str();
             while let Some(i) = current.rfind('/') {
                 current = &current[..i];
-                if let Ok(ancestor) = RelativePath::try_from(current) {
+                if let Ok(ancestor) = RelativePath::from_str(current) {
                     wanted.push(ancestor);
                 }
             }
