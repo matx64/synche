@@ -151,7 +151,7 @@ impl FolderActor {
         let mut gc_tick =
             tokio::time::interval_at(tokio::time::Instant::now() + Duration::from_millis(1), gc);
         gc_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
+        while !self.ctx.stopping() {
             if self.scan_due && !matches!(self.state, FolderStateKind::Paused(_)) {
                 self.run_scan(None).await;
                 self.retry_failed(None, true).await;

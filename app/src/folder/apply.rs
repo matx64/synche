@@ -178,14 +178,20 @@ impl FolderActor {
             .filter(|row| !row.deleted && row.kind == Kind::File)
             .filter_map(|row| row.hash)
             .collect();
+        let mut interrupted = false;
         for row in rows {
+            if self.ctx.stopping() {
+                interrupted = true;
+                break;
+            }
             if let Err(error) = self.apply_one(row, &mut bs).await {
                 tracing::warn!("apply dropped a row from {peer}: {error}");
             }
         }
         let violations = bs.violations;
         let resync = bs.resync;
-        if let Err(error) = self.commit_batch(Some((peer, &batch)), &mut bs).await {
+        let progress = (!interrupted).then_some((peer, &batch));
+        if let Err(error) = self.commit_batch(progress, &mut bs).await {
             tracing::warn!("batch transaction failed; disk state wins on the next scan: {error}");
             self.flag_guard_pause(&format!("index commit failed: {error}"))
                 .await;

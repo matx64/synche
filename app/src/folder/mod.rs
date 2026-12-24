@@ -189,6 +189,7 @@ pub struct FolderCtx {
     watch_limit: AtomicBool,
     edited_repos: StdMutex<BTreeSet<String>>,
     signals: std::sync::OnceLock<Signals>,
+    stop: tokio_watch::Sender<bool>,
 }
 
 #[derive(Clone)]
@@ -314,7 +315,20 @@ impl FolderCtx {
             watch_limit: AtomicBool::new(false),
             edited_repos: StdMutex::new(BTreeSet::new()),
             signals: std::sync::OnceLock::new(),
+            stop: tokio_watch::Sender::new(false),
         })
+    }
+
+    pub(crate) fn request_stop(&self) {
+        self.stop.send_replace(true);
+    }
+
+    pub(crate) fn stopping(&self) -> bool {
+        *self.stop.borrow()
+    }
+
+    pub(crate) async fn stopped(&self) {
+        let _ = self.stop.subscribe().wait_for(|stop| *stop).await;
     }
 
     pub fn push_hints(&self, rescan: bool, paths: impl IntoIterator<Item = RelativePath>) {
@@ -824,6 +838,7 @@ impl FolderHandle {
     }
 
     pub async fn shutdown(self) {
+        self.ctx.request_stop();
         let _ = self.msgs.send(FolderMsg::Shutdown).await;
         let _ = self.join.await;
     }

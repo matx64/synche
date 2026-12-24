@@ -223,11 +223,15 @@ impl Fleet {
     }
 
     pub(super) async fn shutdown(&mut self, registry: &Arc<FolderRegistry>) {
-        let handles = std::mem::take(&mut self.handles);
-        for (id, handle) in handles {
-            handle.shutdown().await;
-            registry.remove(id);
+        let mut stops = tokio::task::JoinSet::new();
+        for (id, handle) in std::mem::take(&mut self.handles) {
+            let registry = registry.clone();
+            stops.spawn(async move {
+                handle.shutdown().await;
+                registry.remove(id);
+            });
         }
+        stops.join_all().await;
         self.names.clear();
         self.backoff.clear();
         self.restart_at.clear();
