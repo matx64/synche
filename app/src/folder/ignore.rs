@@ -37,7 +37,7 @@ impl ChainCache {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct KeptIgnores(Vec<(PathBuf, Gitignore)>);
 
 impl KeptIgnores {

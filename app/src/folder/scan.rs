@@ -292,6 +292,7 @@ impl FolderActor {
         };
         let kept_ignores = self.kept_ignores().await;
         let mut cache = kept_ignores.cache().unwrap_or_default();
+        let kept = kept_ignores.clone();
         let mut live: HashMap<RelativePath, (FileInfo, Option<FileSignature>)> = HashMap::new();
         let mut flagged_unignore: Vec<(RelativePath, FileInfo, Option<FileSignature>)> = Vec::new();
         for stored in rows {
@@ -347,7 +348,7 @@ impl FolderActor {
         for warning in &walk.warnings {
             tracing::warn!("folder {}: {warning}", self.ctx.spec.name);
         }
-        self.finish_scan(&root, &snapshot, walk, &scope_list, flagged_unignore)
+        self.finish_scan(&root, &snapshot, walk, &scope_list, flagged_unignore, &kept)
             .await;
     }
 
@@ -422,6 +423,7 @@ impl FolderActor {
         walk: WalkOutput,
         scopes: &[Scope],
         flagged_unignore: Vec<(RelativePath, FileInfo, Option<FileSignature>)>,
+        kept: &KeptIgnores,
     ) {
         let full = matches!(scopes, [Scope::All]);
         let mut item_errors = walk.item_errors.clone();
@@ -615,7 +617,7 @@ impl FolderActor {
             return;
         }
         self.reapply_needs_for(&authored_paths).await;
-        self.release_unignored(unflagged, scopes).await;
+        self.release_unignored(unflagged, scopes, kept).await;
         if completed && full {
             super::commit::sweep_parked_after_rescan(&self.ctx.parked_dir(), &self.needs).ok();
             self.sync_watcher(&walk.found_dirs, true).await;
@@ -696,10 +698,11 @@ impl FolderActor {
     }
 
     async fn kept_ignores(&mut self) -> KeptIgnores {
-        let cutoff = self.wall_now_ms() - KEPT_RULES_GRACE_MS;
+        let now = self.wall_now_ms();
+        let cutoff = now - KEPT_RULES_GRACE_MS;
         let stored = self
             .store
-            .kept_ignore_rules(self.folder_id(), cutoff)
+            .kept_ignore_rules(self.folder_id(), &self.device, now, cutoff)
             .await
             .unwrap_or_else(|error| {
                 tracing::warn!("could not read the kept ignore rules: {error}");
@@ -735,8 +738,9 @@ impl FolderActor {
         kept
     }
 
-    async fn release_unignored(&mut self, unflagged: bool, scopes: &[Scope]) {
+    async fn release_unignored(&mut self, unflagged: bool, scopes: &[Scope], kept: &KeptIgnores) {
         let mut cache = ChainCache::new();
+        let mut kept_cache = kept.cache().unwrap_or_default();
         let released: Vec<FileInfo> = self
             .needs
             .values()
@@ -750,7 +754,11 @@ impl FolderActor {
                             &self.ctx.root,
                             &tracked.row.path,
                             tracked.row.target.kind == Kind::Dir,
-                            &mut cache,
+                            if tracked.row.target.deleted {
+                                &mut kept_cache
+                            } else {
+                                &mut cache
+                            },
                         )
                         .is_ignored()
             })

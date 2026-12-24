@@ -105,16 +105,11 @@ impl FolderActor {
         if !lstat(&abs).is_ok_and(|stat| stat.is_regular() && stat.size <= MAX_KEPT_RULES) {
             return Ok(());
         }
-        let Ok(rules) = std::fs::read(&abs) else {
+        let Ok(rules) = std::fs::read_to_string(&abs) else {
             return Ok(());
         };
         self.store
-            .keep_ignore_rules(
-                self.folder_id(),
-                path.as_str(),
-                &String::from_utf8_lossy(&rules),
-                self.wall_now_ms(),
-            )
+            .keep_ignore_rules(self.folder_id(), path.as_str(), &rules, self.wall_now_ms())
             .await
     }
 

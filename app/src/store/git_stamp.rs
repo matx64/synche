@@ -1,5 +1,5 @@
 use super::{Store, StoreError};
-use crate::model::FolderId;
+use crate::model::{DeviceId, FolderId};
 use sqlx::Row;
 
 pub struct KeptRules {
@@ -170,8 +170,8 @@ impl Store {
         now_ms: i64,
     ) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT OR REPLACE INTO git_ignores (folder_id, path, rules, worktree, seq, stored_at)
-             SELECT ?1, ?2, ?3, w.path, f.seq, ?4 FROM git_worktrees w
+            "INSERT OR REPLACE INTO git_ignores (folder_id, path, rules, worktree, counter, seq, stored_at)
+             SELECT ?1, ?2, ?3, w.path, w.counter, f.seq, ?4 FROM git_worktrees w
              JOIN files f ON f.folder_id = w.folder_id AND f.path = w.path
              WHERE w.folder_id = ?1 AND w.removed = 0
                AND ?2 > w.path || '/' AND ?2 < w.path || '0'
@@ -189,8 +189,24 @@ impl Store {
     pub async fn kept_ignore_rules(
         &self,
         folder_id: FolderId,
+        me: &DeviceId,
+        now_ms: i64,
         cutoff_ms: i64,
     ) -> Result<Vec<KeptRules>, StoreError> {
+        sqlx::query(
+            "UPDATE git_ignores AS g SET counter = w.counter, seq = f.seq, stored_at = ?3
+             FROM git_worktrees w, files f
+             WHERE g.folder_id = ?1
+               AND w.folder_id = g.folder_id AND w.path = g.worktree
+               AND w.removed = 0 AND w.counter > g.counter
+               AND f.folder_id = g.folder_id AND f.path = g.worktree
+               AND f.deleted = 0 AND f.modified_by <> ?2",
+        )
+        .bind(super::queries::folder_to_blob(folder_id).as_slice())
+        .bind(me.as_bytes().as_slice())
+        .bind(now_ms)
+        .execute(&self.pool)
+        .await?;
         let rows = sqlx::query(
             "SELECT g.path, g.rules, g.stored_at, g.stored_at < ? AND EXISTS (
                SELECT 1 FROM files f WHERE f.folder_id = g.folder_id AND f.path = g.worktree
