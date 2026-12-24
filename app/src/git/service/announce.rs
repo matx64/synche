@@ -148,7 +148,7 @@ impl GitService {
                         .map(|(key, local)| (key.clone(), local.tree.git_dir()))
                         .collect();
                     for (key, git_dir) in known {
-                        watcher.watch(&git_dir);
+                        self.watch_repo(&mut watcher, &key, &git_dir);
                         self.refresh(key);
                     }
                     self.retry_waiting();
@@ -218,8 +218,14 @@ impl GitService {
             self.version.send_modify(|version| *version += 1);
         }
         for (key, git_dir) in added {
-            watcher.watch(&git_dir);
+            self.watch_repo(watcher, &key, &git_dir);
             self.refresh(key);
+        }
+    }
+
+    fn watch_repo(&self, watcher: &mut RepoWatcher, key: &RepoKey, git_dir: &Path) {
+        if let Some(ctx) = self.registry.get(key.0) {
+            watcher.watch(&ctx.root, git_dir);
         }
     }
 
@@ -570,7 +576,7 @@ impl GitService {
                 tracing::debug!("could not read the repository state of {:?}", key.1);
                 return;
             };
-            #[cfg(test)]
+            #[cfg(all(test, unix))]
             super::refs::holds::at(&format!("announce:{}", key.1)).await;
             let fresh = matches!(read.head, Head::Unborn(_)) && branches.is_empty();
             let Some(stamp) = self.observe_head(&key, &read.head, fresh).await else {

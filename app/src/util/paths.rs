@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::io;
 use std::ops::Deref;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 use unicode_normalization::{UnicodeNormalization, is_nfc};
 
@@ -327,6 +328,37 @@ fn base32_encode(bytes: &[u8], cap: Option<usize>) -> String {
         out.push(SHORT_ID_ALPHABET[index] as char);
     }
     out
+}
+
+pub fn real_path(path: &Path) -> io::Result<PathBuf> {
+    std::fs::canonicalize(path).map(without_verbatim_prefix)
+}
+
+#[cfg(not(windows))]
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    path
+}
+
+#[cfg(windows)]
+fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    use std::path::{Component, Prefix};
+    let mut components = path.components();
+    let mut plain = match components.next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::VerbatimDisk(disk) => PathBuf::from(format!("{}:\\", char::from(disk))),
+            Prefix::VerbatimUNC(server, share) => {
+                let mut unc = std::ffi::OsString::from("\\\\");
+                unc.push(server);
+                unc.push("\\");
+                unc.push(share);
+                PathBuf::from(unc)
+            }
+            _ => return path,
+        },
+        _ => return path,
+    };
+    plain.extend(components);
+    plain
 }
 
 pub fn short_id(bytes: &[u8]) -> String {

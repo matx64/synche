@@ -345,7 +345,7 @@ export function folderDetail({ folder, devices, conflicts, info, settings, error
       table([self, ...folder.shares.map((share) => shareRow(share, folder, devices))]),
       shareButton,
     )}
-    ${repos.length ? section("Repositories", String(repos.length), table(repos.map((repo) => repoRow(repo, folder.id)))) : ""}
+    ${repos.length ? section("Repositories", String(repos.length), table(repos.map((repo) => repoRow(repo, folder.id))) + gitOffNotes(folder, devices)) : ""}
     ${section(
       "Recent activity",
       "this session",
@@ -358,9 +358,24 @@ export function folderDetail({ folder, devices, conflicts, info, settings, error
   </div>`;
 }
 
+function gitOffNotes(folder, devices) {
+  return devices
+    .filter((device) => device.git === false)
+    .filter((device) => folder.shares.some((share) => share.id === device.id))
+    .map((device) =>
+      notice(
+        "muted",
+        "alert",
+        `<span><strong>${e(device.name)}</strong> gets the files but not the commits or branches. It needs git 2.48 or newer and an up-to-date Synche. Restart Synche there after installing git.</span>`,
+      ),
+    )
+    .join("");
+}
+
 function gitNote(info) {
   if (info && !info.git.supported) {
-    return "<strong>Git sync is off.</strong> It needs git 2.48 or newer. Files still sync and .git/ is left alone.";
+    const found = info.git.version ? `This device has git ${e(info.git.version)}. ` : "";
+    return `<strong>Git sync is off on this device.</strong> ${found}Install git 2.48 or newer and restart Synche to sync commits and branches. Files still sync and .git/ is left alone.`;
   }
   return "<strong>Git aware.</strong> .gitignore rules apply. Commits and branches sync through git, and .git/ is never copied.";
 }

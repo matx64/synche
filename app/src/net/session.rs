@@ -480,6 +480,7 @@ async fn handshake(
         .await
     {
         Claim::Keeper(handle) => {
+            handle.note_capabilities(peer_hello.capabilities);
             if let Some(admitted) = &deps.admitted {
                 let _ = admitted.send(()).await;
             }

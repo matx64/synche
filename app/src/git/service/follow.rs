@@ -261,8 +261,9 @@ impl GitService {
                 return;
             };
             let outcome = self.follow(&device, serial, &key, &job).await;
-            self.report(&key, &outcome);
-            match self.settle(&device, serial, &key, job.revision, &outcome) {
+            let next_step = self.settle(&device, serial, &key, job.revision, &outcome);
+            self.report(&device, &key, &job.name, &outcome);
+            match next_step {
                 Next::Again => {}
                 Next::Stop => return,
                 wait @ Next::Wait(..) => next = Some(wait),
@@ -372,7 +373,13 @@ impl GitService {
         }
     }
 
-    fn report(&self, key: &RepoKey, outcome: &Result<(), SyncError>) {
+    fn report(
+        &self,
+        device: &DeviceId,
+        key: &RepoKey,
+        name: &str,
+        outcome: &Result<(), SyncError>,
+    ) {
         let place = if key.1.is_empty() { "." } else { &key.1 };
         let note = match outcome {
             Ok(()) => None,
@@ -390,7 +397,21 @@ impl GitService {
             }
             Err(error) => {
                 tracing::warn!("fetch into {place:?} failed: {error}");
-                return;
+                let repeated = self
+                    .grudges
+                    .locked()
+                    .get(&(*device, key.clone()))
+                    .is_some_and(|failed| failed.count > 1);
+                if !repeated || !self.peers.locked().contains_key(device) {
+                    return;
+                }
+                let name = self
+                    .trust
+                    .device_name(device)
+                    .unwrap_or_else(|| name.to_string());
+                Some(format!(
+                    "git sync with {name} keeps failing in {place}: {error}"
+                ))
             }
         };
         if let Some(ctx) = self.registry.get(key.0) {

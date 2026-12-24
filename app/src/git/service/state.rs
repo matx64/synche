@@ -2,7 +2,7 @@ use super::command::{GitError, WorkTree};
 use crate::folder::{FolderCtx, WorktreeState, WorktreeView};
 use crate::model::DeviceId;
 use crate::net::messages::{Head, MAX_WORKTREES, ObjectFormat, RepoState};
-use crate::util::paths::RelativePath;
+use crate::util::paths::{RelativePath, real_path};
 use std::path::PathBuf;
 
 const HEADS: &str = "refs/heads/";
@@ -23,7 +23,7 @@ pub(super) fn head_text(head: &Head) -> String {
     match head {
         Head::Branch(name, _) => name.clone(),
         Head::Detached(oid) => format!("detached {}", oid.get(..12).unwrap_or(oid)),
-        Head::Unborn(name) => name.clone(),
+        Head::Unborn(name) => format!("{name} (no commits yet)"),
     }
 }
 
@@ -90,7 +90,7 @@ pub(super) async fn read_state(
         .success()?;
     let object_format = ObjectFormat::parse(&format.line())
         .ok_or_else(|| GitError::Failed("unknown object format".to_string()))?;
-    let root = std::fs::canonicalize(&ctx.root).unwrap_or_else(|_| ctx.root.clone());
+    let root = real_path(&ctx.root).unwrap_or_else(|_| ctx.root.clone());
     let symbolic = tree.read(&["symbolic-ref", "--quiet", "HEAD"]).await?;
     let branch = match symbolic.code {
         Some(0) => {

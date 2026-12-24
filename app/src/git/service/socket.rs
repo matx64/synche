@@ -1,5 +1,6 @@
 use super::helper::{ACCEPTED, REFUSED};
 use super::pipe::proxy;
+use super::sys::Stream;
 use crate::model::{DeviceId, FolderId};
 use crate::net::codec::{self, TAG_GIT_OPEN, TAG_GIT_REPLY};
 use crate::net::link::{BoxRecv, BoxSend, Link};
@@ -7,11 +8,8 @@ use crate::net::messages::{GitOpen, GitReply, GitService};
 use crate::net::transfer::STREAM_GIT;
 use crate::util::paths::device_id_text;
 use std::io;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::path::Path;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
 use tokio::time::{sleep, timeout};
 
 const SCHEME: &str = "synche://";
@@ -44,20 +42,7 @@ fn parse_url(url: &str) -> Option<Target> {
     })
 }
 
-pub(super) fn bind(path: &Path) -> io::Result<UnixListener> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-    }
-    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket()) {
-        std::fs::remove_file(path)?;
-    }
-    let listener = UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    Ok(listener)
-}
-
-pub(super) async fn read_target(stream: &mut UnixStream) -> io::Result<Target> {
+pub(super) async fn read_target(stream: &mut Stream) -> io::Result<Target> {
     let length = stream.read_u32_le().await? as usize;
     if length > MAX_URL_BYTES {
         return Err(io::Error::other("url is too long"));
@@ -70,7 +55,7 @@ pub(super) async fn read_target(stream: &mut UnixStream) -> io::Result<Target> {
         .ok_or_else(|| io::Error::other("not a synche url"))
 }
 
-pub(super) async fn refuse(mut stream: UnixStream, reason: &str) -> io::Result<()> {
+pub(super) async fn refuse(mut stream: Stream, reason: &str) -> io::Result<()> {
     stream.write_u8(REFUSED).await?;
     stream.write_all(reason.as_bytes()).await?;
     stream.shutdown().await
@@ -116,7 +101,7 @@ pub(super) async fn open_remote(
     }
 }
 
-pub(super) async fn relay(mut stream: UnixStream, mut tx: BoxSend, rx: BoxRecv) -> io::Result<()> {
+pub(super) async fn relay(mut stream: Stream, mut tx: BoxSend, rx: BoxRecv) -> io::Result<()> {
     stream.write_u8(ACCEPTED).await?;
     let (from_helper, to_helper) = stream.into_split();
     let result = proxy(from_helper, &mut tx, rx, to_helper).await;

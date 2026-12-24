@@ -1,4 +1,4 @@
-use crate::util::paths::RelativePath;
+use crate::util::paths::{RelativePath, real_path};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::io::Read;
@@ -134,7 +134,7 @@ pub fn tracked_worktree(root: &Path, dir: &Path) -> bool {
     let rest = match common_dir.strip_prefix(root) {
         Ok(rest) => rest.to_path_buf(),
         Err(_) => {
-            let Ok(resolved) = std::fs::canonicalize(root) else {
+            let Ok(resolved) = real_path(root) else {
                 return false;
             };
             match common_dir.strip_prefix(resolved) {

@@ -1,17 +1,14 @@
 mod cli;
 
 use clap::Parser;
+use synche::git::service::helper;
 
 fn main() {
-    #[cfg(unix)]
+    if std::env::args_os()
+        .next()
+        .is_some_and(|argv0| helper::invoked_as_helper(argv0.as_ref()))
     {
-        use synche::git::service::helper;
-        if std::env::args_os()
-            .next()
-            .is_some_and(|argv0| helper::invoked_as_helper(argv0.as_ref()))
-        {
-            std::process::exit(helper::main());
-        }
+        std::process::exit(helper::main());
     }
     run();
 }

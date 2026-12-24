@@ -277,6 +277,9 @@ pub async fn devices_view(
             .or(success.map(|(addr, _)| addr));
         let last_seen = sessions.ended_at(&id).max(success.map(|(_, at_ms)| at_ms));
         let path = connected.then(|| path_kind(&candidates));
+        let git = sessions
+            .capabilities(&id)
+            .map(|bits| bits & crate::net::messages::CAP_GIT != 0);
         rows.push(json!({
             "id": device_id_text(id),
             "short": crate::util::paths::short_id(id.as_bytes()),
@@ -286,6 +289,7 @@ pub async fn devices_view(
             "path": path,
             "addr": addr.map(|addr| addr.ip().to_string()),
             "last_seen": last_seen,
+            "git": git,
             "error": error,
         }));
     }

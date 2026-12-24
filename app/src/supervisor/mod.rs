@@ -157,6 +157,7 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
     });
     let close_signal = CloseSignal::default();
     let transport = git::GitTransport::start(&dirs, key.id(), git, &registry, &store, &trust);
+    let git = transport.capability();
     let lan_name = config.lan_discovery.then_some(device_name.clone());
     let endpoint = Arc::new(
         NetEndpoint::bind_with(

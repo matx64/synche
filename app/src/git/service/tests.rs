@@ -531,7 +531,7 @@ async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 fn act_as_helper(url: &str) -> ! {
-    let socket = PathBuf::from(std::env::var_os(helper::SOCKET_ENV).expect("socket"));
+    let socket = std::env::var_os(helper::SOCKET_ENV).expect("socket");
     let input = std::fs::File::open("/dev/fd/3").expect("helper input");
     let output = std::fs::OpenOptions::new()
         .write(true)
@@ -603,7 +603,7 @@ async fn slow_fetch(dir: &Path) {
     );
     let helper = HelperPaths {
         bin_dir,
-        socket: dir.join("unused.sock"),
+        address: dir.join("unused.sock").into(),
     };
     let outcome = fetch::pull(
         &tree,
