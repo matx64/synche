@@ -1,9 +1,10 @@
-use super::ignore::{ChainCache, IgnoreRules};
+use super::ignore::{ChainCache, IgnoreRules, ignored_by_kept};
 use crate::folder::sys::{DirHandle, StatInfo, lstat, stat_executable};
 use crate::git::Repo;
 use crate::model::{FileInfo, Kind};
 use crate::util::hash::{FileSignature, compute_hash_blocking};
 use crate::util::paths::RelativePath;
+use ignore::gitignore::Gitignore;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -194,12 +195,19 @@ pub(crate) struct WalkInput {
     pub(crate) scopes: Vec<Scope>,
     pub(crate) root_dev: u64,
     pub(crate) local_worktrees: Arc<[RelativePath]>,
+    pub(crate) kept_ignores: Vec<Gitignore>,
     pub(crate) stop: tokio::sync::watch::Receiver<bool>,
 }
 
 impl WalkInput {
     fn covers(&self, path: &RelativePath) -> bool {
         self.scopes.iter().any(|scope| scope.covers(path))
+    }
+
+    fn is_leftover(&self, path: &RelativePath, is_dir: bool) -> bool {
+        !self.kept_ignores.is_empty()
+            && self.live.get(path).is_none_or(|(file, _)| file.deleted)
+            && ignored_by_kept(&self.kept_ignores, &self.root.join(path.as_str()), is_dir)
     }
 }
 
@@ -234,6 +242,7 @@ fn walk_scope(input: &WalkInput, scope: &Scope, output: &mut WalkOutput) {
             .decide(&input.root, path, is_dir, &mut ChainCache::new())
             .is_ignored()
             || crate::folder::covers_local_worktree(&input.local_worktrees, path)
+            || input.is_leftover(path, is_dir)
         {
             note_boundary(input, path, output);
             return;
@@ -454,6 +463,7 @@ fn walk_dir(
                 .ignore_rules
                 .decide_listed(&input.root, &child_rel, is_dir, &mut cache)
                 .is_ignored()
+            || input.is_leftover(&child_rel, is_dir)
         {
             output.ignored_skipped += 1;
             if is_dir {

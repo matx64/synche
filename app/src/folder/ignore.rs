@@ -182,6 +182,14 @@ impl IgnoreRules {
     }
 }
 
+pub(super) fn ignored_by_kept(kept: &[Gitignore], abs: &Path, is_dir: bool) -> bool {
+    kept.iter()
+        .filter(|rules| abs != rules.path() && abs.starts_with(rules.path()))
+        .map(|rules| from_match(rules.matched_path_or_any_parents(abs, is_dir)))
+        .rfind(|decision| *decision != Decision::None)
+        .is_some_and(Decision::is_ignored)
+}
+
 fn from_match<T>(matched: Match<T>) -> Decision {
     if matched.is_ignore() {
         Decision::Ignore

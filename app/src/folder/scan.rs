@@ -1,7 +1,7 @@
 use super::actor::FolderActor;
 use super::apply::IndexRow;
 use super::author::DrawFail;
-use super::ignore::ChainCache;
+use super::ignore::{ChainCache, rules_from_patterns};
 use super::marker::{self, MarkerState, StartDecision};
 use super::resets::RESET_IGNORE;
 use super::walk::{
@@ -15,10 +15,10 @@ use crate::model::{FileInfo, Kind, Version, VersionFull};
 use crate::store::StoreError;
 use crate::util::hash::FileSignature;
 use crate::util::paths::RelativePath;
+use ignore::gitignore::Gitignore;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::Arc;
 
 #[derive(Debug)]
 pub(crate) enum GuardResult {
@@ -317,7 +317,8 @@ impl FolderActor {
         }
         let root_path = self.ctx.root.clone();
         let ignore_rules = self.ignore_rules.clone();
-        let local_worktrees = self.unsynced_worktrees().await;
+        let local_worktrees = self.ctx.local_worktrees();
+        let kept_ignores = self.kept_ignores().await;
         let stop = self.ctx.stop_signal();
         let walking = tokio::task::spawn_blocking(move || {
             run_walk(WalkInput {
@@ -327,6 +328,7 @@ impl FolderActor {
                 scopes,
                 root_dev,
                 local_worktrees,
+                kept_ignores,
                 stop,
             })
         });
@@ -692,25 +694,35 @@ impl FolderActor {
         }
     }
 
-    async fn unsynced_worktrees(&self) -> Arc<[RelativePath]> {
-        let local = self.ctx.local_worktrees();
-        let removed = self
+    async fn kept_ignores(&self) -> Vec<Gitignore> {
+        let stored = self
             .store
-            .worktrees_removed_by_peers(self.folder_id(), &self.device)
+            .kept_ignore_rules(self.folder_id())
             .await
             .unwrap_or_else(|error| {
-                tracing::warn!("could not list the removed worktrees: {error}");
+                tracing::warn!("could not read the kept ignore rules: {error}");
                 Vec::new()
             });
-        let mut kept = removed
-            .iter()
-            .filter_map(|path| RelativePath::try_new(path).ok())
-            .filter(|path| lstat(&self.ctx.abs(path).join(".git")).is_ok())
-            .peekable();
-        if kept.peek().is_none() {
-            return local;
+        let mut kept = Vec::new();
+        for (path, rules) in stored {
+            let file = self.ctx.root.join(&path);
+            if lstat(&file).is_ok() {
+                if let Err(error) = self
+                    .store
+                    .forget_ignore_rules(self.folder_id(), &path)
+                    .await
+                {
+                    tracing::warn!("could not drop kept ignore rules: {error}");
+                }
+                continue;
+            }
+            let lines: Vec<String> = rules.lines().map(str::to_string).collect();
+            kept.extend(
+                file.parent()
+                    .and_then(|base| rules_from_patterns(&lines, base)),
+            );
         }
-        local.iter().cloned().chain(kept).collect()
+        kept
     }
 
     async fn release_unignored(&mut self, unflagged: bool, scopes: &[Scope]) {

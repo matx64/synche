@@ -182,8 +182,14 @@ CREATE TABLE IF NOT EXISTS git_worktrees (
   path      TEXT NOT NULL,
   counter   INTEGER NOT NULL,
   removed   INTEGER NOT NULL,
-  seq       INTEGER NOT NULL,
   PRIMARY KEY (folder_id, repo, path)
+);
+
+CREATE TABLE IF NOT EXISTS git_ignores (
+  folder_id BLOB NOT NULL,
+  path      TEXT NOT NULL,
+  rules     TEXT NOT NULL,
+  PRIMARY KEY (folder_id, path)
 );
 
 CREATE TABLE IF NOT EXISTS git_remotes (

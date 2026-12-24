@@ -393,6 +393,8 @@ wait_until 30 side_gone || fail "the removed worktree is still on B: $(ls -A "$h
 git -C "$home_b/docs/code" worktree add -q --relative-paths "$(native "$home_b/docs/code/side")" main
 wait_until 60 test -f "$home_a/docs/code/side/.git" || fail "the worktree added again did not reach A"
 wait_until 30 test -f "$home_a/docs/code/side/three.txt" || fail "the files of the worktree added again did not reach A"
+echo later >"$home_a/docs/code/side/later.txt"
+wait_until 30 test -f "$home_b/docs/code/side/later.txt" || fail "a file made in the worktree added again did not reach B"
 wait_until 10 mv "$home_b/docs/code" "$home_b/docs/moved" || fail "the repository directory cannot be renamed while Synche runs"
 step "journey 4 ok"
 

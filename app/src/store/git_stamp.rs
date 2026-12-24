@@ -1,5 +1,5 @@
 use super::{Store, StoreError};
-use crate::model::{DeviceId, FolderId};
+use crate::model::FolderId;
 use sqlx::Row;
 
 impl Store {
@@ -121,6 +121,14 @@ impl Store {
             .bind(repo)
             .execute(&self.pool)
             .await?;
+        sqlx::query(
+            "DELETE FROM git_ignores WHERE folder_id = ?1 AND NOT EXISTS (
+               SELECT 1 FROM git_worktrees w WHERE w.folder_id = ?1 AND w.removed = 0
+               AND git_ignores.path > w.path || '/' AND git_ignores.path < w.path || '0')",
+        )
+        .bind(folder.as_slice())
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -147,24 +155,52 @@ impl Store {
             .collect()
     }
 
-    pub async fn worktrees_removed_by_peers(
+    pub async fn keep_ignore_rules(
         &self,
         folder_id: FolderId,
-        me: &DeviceId,
-    ) -> Result<Vec<String>, StoreError> {
-        let rows = sqlx::query(
-            "SELECT w.path FROM git_worktrees w
-             JOIN files f ON f.folder_id = w.folder_id AND f.path = w.path
-             WHERE w.folder_id = ? AND w.removed = 0
-               AND f.deleted = 1 AND f.seq > w.seq AND f.modified_by <> ?",
+        path: &str,
+        rules: &str,
+    ) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT OR REPLACE INTO git_ignores (folder_id, path, rules)
+             SELECT ?1, ?2, ?3 WHERE EXISTS (
+               SELECT 1 FROM git_worktrees WHERE folder_id = ?1 AND removed = 0
+               AND ?2 > path || '/' AND ?2 < path || '0')",
         )
         .bind(super::queries::folder_to_blob(folder_id).as_slice())
-        .bind(me.as_bytes().as_slice())
+        .bind(path)
+        .bind(rules)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn kept_ignore_rules(
+        &self,
+        folder_id: FolderId,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT path, rules FROM git_ignores WHERE folder_id = ? ORDER BY length(path)",
+        )
+        .bind(super::queries::folder_to_blob(folder_id).as_slice())
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
-            .map(|row| row.try_get("path").map_err(Into::into))
+            .map(|row| Ok((row.try_get("path")?, row.try_get("rules")?)))
             .collect()
+    }
+
+    pub async fn forget_ignore_rules(
+        &self,
+        folder_id: FolderId,
+        path: &str,
+    ) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM git_ignores WHERE folder_id = ? AND path = ?")
+            .bind(super::queries::folder_to_blob(folder_id).as_slice())
+            .bind(path)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     pub async fn set_git_worktree_mark(
@@ -179,9 +215,8 @@ impl Store {
         let folder = super::queries::folder_to_blob(folder_id);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
-            "INSERT OR REPLACE INTO git_worktrees (folder_id, repo, path, counter, removed, seq)
-             VALUES (?1, ?2, ?3, ?4, ?5,
-               (SELECT COALESCE(MAX(seq), 0) FROM files WHERE folder_id = ?1 AND ignored = 0))",
+            "INSERT OR REPLACE INTO git_worktrees (folder_id, repo, path, counter, removed)
+             VALUES (?, ?, ?, ?, ?)",
         )
         .bind(folder.as_slice())
         .bind(repo)
@@ -198,6 +233,14 @@ impl Store {
         .bind(folder.as_slice())
         .bind(repo)
         .bind(keep_removed as i64)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM git_ignores WHERE folder_id = ?1 AND NOT EXISTS (
+               SELECT 1 FROM git_worktrees w WHERE w.folder_id = ?1 AND w.removed = 0
+               AND git_ignores.path > w.path || '/' AND git_ignores.path < w.path || '0')",
+        )
+        .bind(folder.as_slice())
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;

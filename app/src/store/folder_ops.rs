@@ -159,6 +159,7 @@ impl Store {
             "DELETE FROM git_stamps WHERE folder_id = ?",
             "DELETE FROM git_deleted WHERE folder_id = ?",
             "DELETE FROM git_worktrees WHERE folder_id = ?",
+            "DELETE FROM git_ignores WHERE folder_id = ?",
             "DELETE FROM folders WHERE folder_id = ?",
         ] {
             sqlx::query(table)
