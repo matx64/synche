@@ -343,6 +343,25 @@ async fn crash_between_commit_and_row(sim: &mut Sim) -> Expect {
     Expect::kept(&["committed before the row"])
 }
 
+async fn stop_inside_a_batch(sim: &mut Sim) -> Expect {
+    seeded(sim, 2, &[("s", "before the stop")]).await;
+    sim.partition(0, 1);
+    sim.write(0, "p", "first in the batch");
+    sim.write(0, "q", "second in the batch");
+    sim.run_for(3_000).await;
+    let hold = sim.hold("batch", 1);
+    sim.heal(0, 1);
+    sim.reached(&hold).await;
+    sim.running(1).handles[&FOLDER].ctx.request_stop();
+    hold.release();
+    sim.restart(1).await;
+    Expect::kept(&[
+        "before the stop",
+        "first in the batch",
+        "second in the batch",
+    ])
+}
+
 async fn power_loss_with_clock_back(sim: &mut Sim) -> Expect {
     seeded(sim, 2, &[("w", "before the cut"), ("other", "untouched")]).await;
     sim.crash(0).await;
@@ -740,6 +759,7 @@ async fn t9_two_node_convergence() {
         interrupted_transfer,
         row_above_the_axis_cap,
         crash_between_commit_and_row,
+        stop_inside_a_batch,
         power_loss_with_clock_back,
         store_lost,
         store_restored,

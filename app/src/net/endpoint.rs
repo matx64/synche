@@ -22,6 +22,7 @@ pub const DEFAULT_SYNC_PORT: u16 = 42882;
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+pub const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Error)]
 pub enum EndpointError {
@@ -214,7 +215,7 @@ impl NetEndpoint {
     }
 
     pub async fn close(&self) {
-        self.inner.close().await;
+        let _ = timeout(CLOSE_TIMEOUT, self.inner.close()).await;
     }
 }
 

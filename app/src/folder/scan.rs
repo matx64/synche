@@ -317,7 +317,8 @@ impl FolderActor {
         let root_path = self.ctx.root.clone();
         let ignore_rules = self.ignore_rules.clone();
         let local_worktrees = self.ctx.local_worktrees();
-        let walk = tokio::task::spawn_blocking(move || {
+        let stop = self.ctx.stop_signal();
+        let walking = tokio::task::spawn_blocking(move || {
             run_walk(WalkInput {
                 root: root_path,
                 ignore_rules,
@@ -325,9 +326,13 @@ impl FolderActor {
                 scopes,
                 root_dev,
                 local_worktrees,
+                stop,
             })
-        })
-        .await;
+        });
+        let walk = tokio::select! {
+            walk = walking => walk,
+            () = self.ctx.stopped() => return,
+        };
         let walk = match walk {
             Ok(walk) => walk,
             Err(e) => {
@@ -469,6 +474,9 @@ impl FolderActor {
         let mut rows: Vec<IndexRow> = Vec::new();
         let mut authoring_failed = false;
         for change in walk.pending {
+            if self.ctx.stopping() {
+                return;
+            }
             let base_version = change
                 .base
                 .as_ref()
@@ -503,6 +511,9 @@ impl FolderActor {
             rows.push(IndexRow::from_parts(file, change.sig, false));
         }
         for (path, kind) in &walk.missing {
+            if self.ctx.stopping() {
+                return;
+            }
             if self.restore_mode {
                 continue;
             }
@@ -563,6 +574,9 @@ impl FolderActor {
         let chunk_size = self.options.chunk_rows.max(1);
         let total_chunks = rows.len().div_ceil(chunk_size);
         for (index, chunk) in rows.chunks(chunk_size).enumerate() {
+            if self.ctx.stopping() {
+                return;
+            }
             let is_final = index + 1 == total_chunks;
             self.race("scan_chunk");
             let destructive =

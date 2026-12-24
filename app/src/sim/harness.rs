@@ -435,15 +435,10 @@ impl Sim {
         running.close_signal.signal(Close::Shutdown);
         let net = self.net.clone();
         self.until("sessions end", || !net.busy(node)).await;
-        for (_, handle) in std::mem::take(&mut running.handles) {
-            handle
-                .msgs
-                .send(FolderMsg::Shutdown)
-                .await
-                .expect("folder alive");
-            self.until("folder stops", || handle.join.is_finished())
-                .await;
-            running.registry.remove(handle.ctx.spec.folder_id);
+        for (folder, handle) in std::mem::take(&mut running.handles) {
+            let stopped = tokio::spawn(handle.shutdown());
+            self.until("folder stops", || stopped.is_finished()).await;
+            running.registry.remove(folder);
         }
         let puller = running.puller.clone();
         self.until("pulls drain", || !puller.pending()).await;

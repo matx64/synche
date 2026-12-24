@@ -40,7 +40,8 @@ pub use observer::{CONFLICT_TICKS, OBSERVER_TICK_MS, folder_state_text};
 pub use tasks::HEALTHY_RUN_MS;
 use tasks::{health_task, revoked_task, wanted_task};
 
-pub const SHUTDOWN_SESSION_TIMEOUT: Duration = Duration::from_secs(15);
+pub const SHUTDOWN_SESSION_TIMEOUT: Duration = Duration::from_secs(3);
+pub const SHUTDOWN_PULL_TIMEOUT: Duration = Duration::from_secs(1);
 pub const RESTART_TICK_MS: u64 = 500;
 
 #[derive(Debug, Error)]
@@ -329,17 +330,18 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
         }
     };
     close_signal.signal(Close::Shutdown);
-    let _ = tokio::time::timeout(SHUTDOWN_SESSION_TIMEOUT, async {
-        while !sessions.live_keys().is_empty() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await;
-    endpoint.close().await;
     dialer_task.abort();
-    transport.shutdown().await;
-    fleet.shutdown(&registry).await;
-    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+    let network = async {
+        let _ = tokio::time::timeout(SHUTDOWN_SESSION_TIMEOUT, async {
+            while !sessions.live_keys().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        endpoint.close().await;
+    };
+    tokio::join!(network, transport.shutdown(), fleet.shutdown(&registry));
+    let _ = tokio::time::timeout(SHUTDOWN_PULL_TIMEOUT, async {
         while puller.pending() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

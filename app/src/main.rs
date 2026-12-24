@@ -1,7 +1,10 @@
 mod cli;
 
 use clap::Parser;
+use std::time::Duration;
 use synche::git::service::helper;
+
+const EXIT_TIMEOUT: Duration = Duration::from_millis(200);
 
 fn main() {
     if std::env::args_os()
@@ -10,10 +13,17 @@ fn main() {
     {
         std::process::exit(helper::main());
     }
-    run();
+    let runtime = match tokio::runtime::Runtime::new() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("synche: {error}");
+            std::process::exit(1);
+        }
+    };
+    runtime.block_on(run());
+    runtime.shutdown_timeout(EXIT_TIMEOUT);
 }
 
-#[tokio::main]
 async fn run() {
     let args = cli::Cli::parse();
     let outcome = match &args.command {
