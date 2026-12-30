@@ -49,7 +49,7 @@ download() {
     case $(uname -m) in
         x86_64|amd64) arch=x86_64 ;;
         aarch64|arm64) arch=aarch64 ;;
-        *) die "no release for $(uname -m); build from source: https://github.com/matx64/synche/blob/main/docs/BUILD.md" ;;
+        *) die "no release for $(uname -m); build from source: https://github.com/matx64/synche/blob/main/CONTRIBUTING.md" ;;
     esac
     archive=synche-$os-$arch.tar.gz
     tmp_dir=$(mktemp -d)

@@ -101,7 +101,6 @@ jobs:
           cp "target/${{ matrix.target }}/release/${{ matrix.binary_name || 'synche' }}" "$RELEASE_DIR/"
 
           [ -f LICENSE ] && cp LICENSE "$RELEASE_DIR/"
-          [ -f docs/INSTALL.md ] && cp docs/INSTALL.md "$RELEASE_DIR/"
 
           cp -r packaging "$RELEASE_DIR/packaging"
 

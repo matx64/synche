@@ -1,6 +1,6 @@
 [Unit]
 Description=Synche folder sync
-Documentation=https://github.com/matx64/synche/blob/main/docs/INSTALL.md
+Documentation=https://github.com/matx64/synche/blob/main/docs/guide.md
 Wants=network-online.target
 After=network-online.target
 
