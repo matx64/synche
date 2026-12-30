@@ -2,7 +2,7 @@ param([string]$Binary, [switch]$Uninstall)
 
 function Get-Installed($BinPath) {
     Get-Process synche -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -eq $BinPath -and $_.Id -ne $env:SYNCHE_CLI_PID }
+        Where-Object { $_.Path -eq $BinPath -and $_.Id -ne $cliPid }
 }
 
 function Stop-Synche($BinPath) {
@@ -10,14 +10,30 @@ function Stop-Synche($BinPath) {
         ForEach-Object { Stop-Process -Id $_.Id -Force; $_.WaitForExit() }
 }
 
-function Remove-Binary($BinPath) {
-    if (-not (Test-Path $BinPath)) { return }
-    $old = Join-Path (Split-Path $BinPath) "synche-old-$PID.exe"
-    Move-Item $BinPath $old -Force
-    if ($env:SYNCHE_CLI_PID) {
-        $old = Move-Item $old ([IO.Path]::GetTempPath()) -Force -PassThru
+function Remove-Leftovers($Dir) {
+    Get-ChildItem $Dir -Filter 'synche-old-*.exe' -ErrorAction SilentlyContinue |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+}
+
+function Switch-Binary($New, $BinPath, $Old) {
+    $replacing = Test-Path $BinPath
+    if ($replacing) { Move-Item $BinPath $Old -Force }
+    try {
+        Move-Item $New $BinPath -Force
+    } catch {
+        if ($replacing) { Move-Item $Old $BinPath -Force }
+        throw
     }
-    Remove-Item $old -Force -ErrorAction SilentlyContinue
+}
+
+function Remove-Binary($BinPath, $Old) {
+    if (-not (Test-Path $BinPath)) { return }
+    Move-Item $BinPath $Old -Force
+    Remove-Item $Old -Force -ErrorAction SilentlyContinue
+    $temp = [IO.Path]::GetTempPath()
+    if ((Test-Path $Old) -and [IO.Path]::GetPathRoot($temp) -eq [IO.Path]::GetPathRoot($Old)) {
+        Move-Item $Old $temp -Force
+    }
 }
 
 function Set-UserPath($BinDir, [bool]$Present) {
@@ -70,13 +86,14 @@ function Install-Synche($Binary) {
         }
         $version = & $Binary --version
         if ($LASTEXITCODE -ne 0) { throw "$Binary does not run on this system" }
-        $previous = if (Test-Path $binPath) { & $binPath --version }
+        $previous = try { & $binPath --version } catch { $null }
         New-Item -ItemType Directory -Force $binDir | Out-Null
         Copy-Item -LiteralPath $Binary "$binPath.new" -Force
         $updating = [bool](Get-Installed $binPath)
         Stop-Synche $binPath
-        Remove-Binary $binPath
-        Move-Item "$binPath.new" $binPath -Force
+        Remove-Leftovers $binDir
+        Switch-Binary "$binPath.new" $binPath $oldPath
+        Remove-Item $oldPath -Force -ErrorAction SilentlyContinue
     } finally {
         Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue
     }
@@ -122,7 +139,9 @@ function Uninstall-Synche {
     Stop-Synche $binPath
     Remove-ItemProperty $runKey -Name Synche -ErrorAction SilentlyContinue
     Set-UserPath $binDir $false
-    Remove-Binary $binPath
+    Remove-Leftovers $binDir
+    Remove-Leftovers ([IO.Path]::GetTempPath())
+    Remove-Binary $binPath $oldPath
     if ((Test-Path $binDir) -and -not (Get-ChildItem $binDir -Force)) { Remove-Item $binDir }
     Write-Host "Synche and its startup entry removed."
     Write-Host "Kept: config, data and logs in $env:APPDATA\synche, and your synced folders."
@@ -130,6 +149,9 @@ function Uninstall-Synche {
 
 $binDir = Join-Path $env:LOCALAPPDATA 'Programs\Synche'
 $binPath = Join-Path $binDir 'synche.exe'
+$oldPath = Join-Path $binDir "synche-old-$PID.exe"
+$cliPid = $env:SYNCHE_CLI_PID
+Remove-Item Env:SYNCHE_CLI_PID, Env:SYNCHE_SCRIPT -ErrorAction SilentlyContinue
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 
 if ($Uninstall) { Uninstall-Synche } else { Install-Synche $Binary }

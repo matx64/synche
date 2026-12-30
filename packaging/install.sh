@@ -92,7 +92,7 @@ summary() {
     first=$(command -v synche 2>/dev/null || true)
     if [ "$on_path" -eq 0 ]; then
         path_hint
-    elif [ -n "$first" ] && [ "$first" != "$bin_path" ]; then
+    elif [ -n "$first" ] && [ "$(cd -P "$(dirname "$first")" && pwd)" != "$(cd -P "$bin_dir" && pwd)" ]; then
         echo
         echo "Another synche at $first comes first on your PATH. Remove it, or run $bin_path."
     fi
@@ -101,7 +101,8 @@ summary() {
 path_hint() {
     line='export PATH="$HOME/.local/bin:$PATH"'
     echo
-    case $os:${SHELL##*/} in
+    shell=${SHELL:-}
+    case $os:${shell##*/} in
         *:zsh) hint="echo '$line' >> \"\${ZDOTDIR:-\$HOME}/.zshrc\"" ;;
         linux:bash) hint="echo '$line' >> ~/.bashrc" ;;
         *:fish) hint="fish_add_path ~/.local/bin" ;;
@@ -200,9 +201,12 @@ uninstall() {
         if command -v systemctl >/dev/null 2>&1; then
             systemctl --user disable --now --quiet synche.service 2>/dev/null || true
             rm -f "$config_dir/systemd/user/synche.service"
-            systemctl --user daemon-reload 2>/dev/null || true
+            systemctl --user daemon-reload 2>/dev/null || service=0
+        else
+            service=0
         fi
         echo "Synche service and binary removed."
+        [ "$service" -eq 1 ] || echo "If Synche is still running in a terminal, stop it there."
         echo "Kept (delete manually if you want):"
         echo "  $config_dir/synche (config.toml)"
         echo "  $data_dir (identity, API token, sync store, logs)"
