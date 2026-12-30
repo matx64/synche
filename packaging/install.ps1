@@ -1,12 +1,23 @@
 param([string]$Binary, [switch]$Uninstall)
 
 function Get-Installed($BinPath) {
-    Get-Process synche -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $BinPath }
+    Get-Process synche -ErrorAction SilentlyContinue |
+        Where-Object { $_.Path -eq $BinPath -and $_.Id -ne $env:SYNCHE_CLI_PID }
 }
 
 function Stop-Synche($BinPath) {
     Get-Installed $BinPath |
         ForEach-Object { Stop-Process -Id $_.Id -Force; $_.WaitForExit() }
+}
+
+function Remove-Binary($BinPath) {
+    if (-not (Test-Path $BinPath)) { return }
+    $old = Join-Path (Split-Path $BinPath) "synche-old-$PID.exe"
+    Move-Item $BinPath $old -Force
+    if ($env:SYNCHE_CLI_PID) {
+        $old = Move-Item $old ([IO.Path]::GetTempPath()) -Force -PassThru
+    }
+    Remove-Item $old -Force -ErrorAction SilentlyContinue
 }
 
 function Set-UserPath($BinDir, [bool]$Present) {
@@ -24,7 +35,11 @@ function Set-UserPath($BinDir, [bool]$Present) {
 
 function Get-Release($Dir) {
     $url = $env:SYNCHE_DOWNLOAD_URL
-    if (-not $url) { $url = 'https://github.com/matx64/synche/releases/latest/download' }
+    if (-not $url) {
+        $release = 'latest/download'
+        if ($env:SYNCHE_VERSION) { $release = "download/v$($env:SYNCHE_VERSION -replace '^v')" }
+        $url = "https://github.com/matx64/synche/releases/$release"
+    }
     $archive = 'synche-windows-x86_64.zip'
     $zip = Join-Path $Dir $archive
     Write-Host "Downloading $archive"
@@ -55,10 +70,12 @@ function Install-Synche($Binary) {
         }
         $version = & $Binary --version
         if ($LASTEXITCODE -ne 0) { throw "$Binary does not run on this system" }
+        $previous = if (Test-Path $binPath) { & $binPath --version }
         New-Item -ItemType Directory -Force $binDir | Out-Null
         Copy-Item -LiteralPath $Binary "$binPath.new" -Force
         $updating = [bool](Get-Installed $binPath)
         Stop-Synche $binPath
+        Remove-Binary $binPath
         Move-Item "$binPath.new" $binPath -Force
     } finally {
         Remove-Item $temp -Recurse -Force -ErrorAction SilentlyContinue
@@ -77,7 +94,11 @@ function Install-Synche($Binary) {
     }
 
     Write-Host ""
-    Write-Host "$version installed."
+    if ($previous -and $previous -ne $version) {
+        Write-Host "$version installed (was $($previous -replace '^synche '))."
+    } else {
+        Write-Host "$version installed."
+    }
     Write-Host "  binary:   $binPath"
     Write-Host "  startup:  runs in the background, starts at sign-in"
     Write-Host "  logs:     $env:APPDATA\synche\logs"
@@ -101,7 +122,7 @@ function Uninstall-Synche {
     Stop-Synche $binPath
     Remove-ItemProperty $runKey -Name Synche -ErrorAction SilentlyContinue
     Set-UserPath $binDir $false
-    if (Test-Path $binPath) { Remove-Item $binPath -Force }
+    Remove-Binary $binPath
     if ((Test-Path $binDir) -and -not (Get-ChildItem $binDir -Force)) { Remove-Item $binDir }
     Write-Host "Synche and its startup entry removed."
     Write-Host "Kept: config, data and logs in $env:APPDATA\synche, and your synced folders."

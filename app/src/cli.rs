@@ -48,6 +48,10 @@ pub enum Command {
     },
     #[command(about = "Replace this device's identity key (run while Synche is stopped)")]
     ResetIdentity,
+    #[command(about = "Install the latest release and restart Synche")]
+    Update,
+    #[command(about = "Stop Synche and remove it; settings, data and folders stay")]
+    Uninstall,
 }
 
 impl Cli {

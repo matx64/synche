@@ -1,4 +1,5 @@
 mod cli;
+mod installer;
 
 use clap::Parser;
 use std::time::Duration;
@@ -29,6 +30,8 @@ async fn run() {
     let outcome = match &args.command {
         Some(cli::Command::Open { paste }) => cli::run_open(&args, *paste).await,
         Some(cli::Command::ResetIdentity) => cli::run_reset_identity(&args).await,
+        Some(cli::Command::Update) => installer::update(),
+        Some(cli::Command::Uninstall) => installer::uninstall(),
         None => start(&args).await,
     };
     if let Err(message) = outcome {
