@@ -34,7 +34,7 @@ Prints the URL, version and device id. It fails when the instance uses the wrong
 
 - **Signing in:** a browser or `curl` run by the same OS user at `http://127.0.0.1:<port>` needs nothing. Changes need `Origin: http://127.0.0.1:<port>`. For a visitor who is not the owner, add `X-Forwarded-For: 10.0.0.1`; that request then needs a ticket from `synche --config-dir "$dir/a" --http-port 43880 open --paste`.
 - **GUI:** open `http://127.0.0.1:43880`. The first visit opens the setup at `#setup/welcome`; clear localStorage `synche-setup` to see it again. Buttons carry `data-action`, views are hash routes. Check 1280 and 390 px wide, light and dark.
-- **API:** `docs/API.md` lists every endpoint. `curl -N .../api/events` shows the live events.
+- **API:** `app/src/http/api.rs` lists every endpoint in `routes`. `curl -N .../api/events` shows the live events.
 
 Smoke path, after pairing `a` and `b`:
 
@@ -74,7 +74,7 @@ Stops only the instances started under that directory and keeps their files.
 | Conflicts | `#conflicts` | the same file edited on both sides while one is stopped | a conflict copy to keep or drop |
 | Activity | `#activity` | a synced file | the transfer listed |
 | Settings | `#settings` | | values saved, `config.toml` updated |
-| CLI | `synche --help`, `open`, `reset-identity` | | |
+| CLI | `synche --help`, `open`, `reset-identity`; never `update` or `uninstall`, which act on the real install | | |
 
 ## Gotchas
 

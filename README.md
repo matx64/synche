@@ -43,7 +43,7 @@ Synche keeps the same folders on all your devices. They connect directly to each
    irm https://github.com/matx64/synche/releases/latest/download/install.ps1 | iex
    ```
 
-   These commands work from release 0.1.0 on. Until it is out, [build from source](docs/BUILD.md).
+   These commands work from release 0.1.0 on. Until it is out, [build from source](CONTRIBUTING.md#build).
 
 2. The web GUI opens and walks you through the setup. To open it again later:
 
@@ -55,17 +55,14 @@ Synche keeps the same folders on all your devices. They connect directly to each
 
 4. Under **Folders**, click **Add** and share the folder with the other device. Click **Sync** there to start.
 
-The [practical example](docs/EXAMPLE.md) covers each step, plus git repositories and Tailscale.
+`synche update` installs the latest release and `synche uninstall` removes Synche. The [user guide](docs/guide.md) covers git repositories, Tailscale, settings and troubleshooting.
 
 ## Documentation
 
-- [Installation](docs/INSTALL.md): the service, Windows, firewall rules, uninstalling
-- [Practical example](docs/EXAMPLE.md): two devices, a git repository, Tailscale, configuration
-- [Architecture](docs/ARCHITECTURE.md): how it works
-- [HTTP API](docs/API.md): endpoints and events
-- [Design system](docs/DESIGN.md): tokens, voice and brand assets
+- [User guide](docs/guide.md)
+- [Internals](docs/internals.md): the decisions behind the code
+- [Contributing](CONTRIBUTING.md)
 - [Changelog](CHANGELOG.md)
-- [Contributing](docs/CONTRIBUTING.md)
 
 ## License
 
