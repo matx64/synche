@@ -157,13 +157,18 @@ jobs:
             export XDG_RUNTIME_DIR="/run/user/$(id -u)"
           fi
           curl -fsS --retry 10 --retry-connrefused -o /dev/null "$SYNCHE_DOWNLOAD_URL/install.sh"
+          synche="$HOME/.local/bin/synche"
           for round in install update; do
             echo "== $round"
-            curl -fsSL "$SYNCHE_DOWNLOAD_URL/install.sh" | sh
+            if [ "$round" = install ]; then
+              curl -fsSL "$SYNCHE_DOWNLOAD_URL/install.sh" | sh
+            else
+              "$synche" update
+            fi
             curl -fsS --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:42880/api/info
           done
-          curl -fsSL "$SYNCHE_DOWNLOAD_URL/install.sh" | sh -s -- --uninstall
-          test ! -e "$HOME/.local/bin/synche"
+          "$synche" uninstall
+          test ! -e "$synche"
           sleep 2
           ! curl -fsS http://127.0.0.1:42880/api/info
         shell: bash
@@ -178,9 +183,11 @@ jobs:
           $bin = "$env:LOCALAPPDATA\Programs\Synche\synche.exe"
           tar.exe -xf assets/synche-windows-x86_64.zip
           Set-Location (Get-ChildItem -Directory synche-*-windows-msvc).FullName
-          foreach ($round in 'install', 'update', 'local binary') {
+          foreach ($round in 'install', 'update', 'local binary', 'script again') {
             Write-Host "== $round"
-            if ($round -eq 'local binary') {
+            if ($round -eq 'update') {
+              & $bin update
+            } elseif ($round -eq 'local binary') {
               powershell -ExecutionPolicy Bypass -File packaging\install.ps1 synche.exe
             } else {
               powershell -ExecutionPolicy Restricted -Command "irm $env:SYNCHE_DOWNLOAD_URL/install.ps1 | iex"
@@ -196,7 +203,8 @@ jobs:
           }
           $path = [Environment]::GetEnvironmentVariable('Path', 'User')
           if ($path -notlike '*Programs\Synche*') { throw 'not on the user PATH' }
-          & ([scriptblock]::Create((irm "$env:SYNCHE_DOWNLOAD_URL/install.ps1"))) -Uninstall
+          & $bin uninstall
+          if ($LASTEXITCODE -ne 0) { throw 'uninstall failed' }
           if (Test-Path $bin) { throw 'the binary is still there' }
           if (Get-Process synche -ErrorAction SilentlyContinue) { throw 'Synche still runs' }
         shell: powershell

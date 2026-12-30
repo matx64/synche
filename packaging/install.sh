@@ -6,7 +6,7 @@ usage() {
 usage: install.sh [--uninstall] [BINARY]
 
 Installs Synche as a per-user service and the binary to ~/.local/bin/synche.
-Run it again to update.
+Run it again, or run `synche update`, to update.
 
   BINARY        path to a synche binary to install; without it, the latest
                 release is downloaded and its checksum verified
@@ -15,8 +15,9 @@ Run it again to update.
   --help        show this help
 
 environment:
+  SYNCHE_VERSION        release to install, for example 0.1.0 (default: latest)
   SYNCHE_DOWNLOAD_URL   where to download from (default:
-                        https://github.com/matx64/synche/releases/latest/download)
+                        the release on https://github.com/matx64/synche)
 EOF
 }
 
@@ -38,6 +39,11 @@ sha256_of() {
     fi | cut -d ' ' -f 1
 }
 
+fetch() {
+    curl -fL "$2" --retry 3 -o "$tmp_dir/$1" "$download_url/$1" \
+        || die "could not download $download_url/$1"
+}
+
 download() {
     command -v curl >/dev/null 2>&1 || die "curl not found"
     case $(uname -m) in
@@ -48,10 +54,12 @@ download() {
     archive=synche-$os-$arch.tar.gz
     tmp_dir=$(mktemp -d)
     echo "Downloading $archive"
-    for file in "$archive" "$archive.sha256"; do
-        curl -fsSL --retry 3 -o "$tmp_dir/$file" "$download_url/$file" \
-            || die "could not download $download_url/$file"
-    done
+    fetch "$archive.sha256" -sS
+    if [ -t 2 ]; then
+        fetch "$archive" --progress-bar
+    else
+        fetch "$archive" -sS
+    fi
     expected=$(cut -d ' ' -f 1 "$tmp_dir/$archive.sha256")
     [ -n "$expected" ] && [ "$(sha256_of "$tmp_dir/$archive")" = "$expected" ] \
         || die "checksum mismatch for $archive"
@@ -63,7 +71,12 @@ download() {
 
 summary() {
     echo
-    echo "$("$bin_path" --version) installed."
+    version=$("$bin_path" --version)
+    if [ -n "$previous" ] && [ "$previous" != "$version" ]; then
+        echo "$version installed (was ${previous#synche })."
+    else
+        echo "$version installed."
+    fi
     echo "  binary:   $bin_path"
     if [ "$service" -eq 0 ]; then
         echo "  service:  none (no systemd user session here); start Synche with \`$command_name\`, or restart it if it is running"
@@ -76,11 +89,31 @@ summary() {
     fi
     echo "  logs:     $data_dir/logs"
     echo "  web GUI:  http://127.0.0.1:42880"
-    if [ "$command_name" != synche ]; then
+    first=$(command -v synche 2>/dev/null || true)
+    if [ "$on_path" -eq 0 ]; then
+        path_hint
+    elif [ -n "$first" ] && [ "$(cd -P "$(dirname "$first")" && pwd)" != "$(cd -P "$bin_dir" && pwd)" ]; then
         echo
-        echo "$bin_dir is not on your PATH. To run \`synche\` by name, add this line to your shell profile:"
-        echo "  export PATH=\"\$HOME/.local/bin:\$PATH\""
+        echo "Another synche at $first comes first on your PATH. Remove it, or run $bin_path."
     fi
+}
+
+path_hint() {
+    line='export PATH="$HOME/.local/bin:$PATH"'
+    echo
+    shell=${SHELL:-}
+    case $os:${shell##*/} in
+        *:zsh) hint="echo '$line' >> \"\${ZDOTDIR:-\$HOME}/.zshrc\"" ;;
+        linux:bash) hint="echo '$line' >> ~/.bashrc" ;;
+        *:fish) hint="fish_add_path ~/.local/bin" ;;
+        *)
+            echo "$bin_dir is not on your PATH. Add this line to your shell profile:"
+            echo "  $line"
+            return
+            ;;
+    esac
+    echo "$bin_dir is not on your PATH. Run this, then open a new terminal:"
+    echo "  $hint"
 }
 
 has_browser() {
@@ -168,9 +201,12 @@ uninstall() {
         if command -v systemctl >/dev/null 2>&1; then
             systemctl --user disable --now --quiet synche.service 2>/dev/null || true
             rm -f "$config_dir/systemd/user/synche.service"
-            systemctl --user daemon-reload 2>/dev/null || true
+            systemctl --user daemon-reload 2>/dev/null || service=0
+        else
+            service=0
         fi
         echo "Synche service and binary removed."
+        [ "$service" -eq 1 ] || echo "If Synche is still running in a terminal, stop it there."
         echo "Kept (delete manually if you want):"
         echo "  $config_dir/synche (config.toml)"
         echo "  $data_dir (identity, API token, sync store, logs)"
@@ -194,7 +230,13 @@ main() {
     service=1
     tmp_bin=
     tmp_dir=
-    download_url=${SYNCHE_DOWNLOAD_URL:-https://github.com/matx64/synche/releases/latest/download}
+    releases=https://github.com/matx64/synche/releases
+    if [ -n "${SYNCHE_VERSION:-}" ]; then
+        release_url=$releases/download/v${SYNCHE_VERSION#v}
+    else
+        release_url=$releases/latest/download
+    fi
+    download_url=${SYNCHE_DOWNLOAD_URL:-$release_url}
     trap cleanup EXIT
     trap 'exit 1' HUP INT TERM
     for arg in "$@"; do
@@ -208,7 +250,7 @@ main() {
     case $(uname -s) in
         Linux) os=linux ;;
         Darwin) os=macos ;;
-        *) die "unsupported platform: $(uname -s) (on Windows use install.ps1, see docs/INSTALL.md)" ;;
+        *) die "unsupported platform: $(uname -s) (on Windows use install.ps1)" ;;
     esac
 
     [ -n "${HOME:-}" ] || die "HOME is not set"
@@ -216,9 +258,14 @@ main() {
     bin_dir=$HOME/.local/bin
     bin_path=$bin_dir/synche
     case ":$PATH:" in
-        *":$bin_dir:"*) command_name=synche ;;
-        *) command_name=$bin_path ;;
+        *":$bin_dir:"*) on_path=1 ;;
+        *) on_path=0 ;;
     esac
+    command_name=synche
+    if [ "$on_path" -eq 0 ] || [ "$(command -v synche || echo "$bin_path")" != "$bin_path" ]; then
+        command_name=$bin_path
+    fi
+    previous=$("$bin_path" --version 2>/dev/null || true)
 
     if [ "$os" = linux ]; then
         config_dir=${XDG_CONFIG_HOME:-$HOME/.config}

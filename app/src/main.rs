@@ -1,4 +1,5 @@
 mod cli;
+mod installer;
 
 use clap::Parser;
 use std::time::Duration;
@@ -27,8 +28,13 @@ fn main() {
 async fn run() {
     let args = cli::Cli::parse();
     let outcome = match &args.command {
+        Some(cli::Command::Update | cli::Command::Uninstall) if args.config_dir.is_some() => {
+            Err("--config-dir does not apply to update and uninstall".to_string())
+        }
         Some(cli::Command::Open { paste }) => cli::run_open(&args, *paste).await,
         Some(cli::Command::ResetIdentity) => cli::run_reset_identity(&args).await,
+        Some(cli::Command::Update) => installer::update(),
+        Some(cli::Command::Uninstall) => installer::uninstall(),
         None => start(&args).await,
     };
     if let Err(message) = outcome {

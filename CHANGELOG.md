@@ -18,6 +18,7 @@ Core v1 reworks the daemon end to end. The notes below cover the merged rework P
 - Release pipeline: builds for five targets with SHA256 checksums, release notes taken from this file, and end-to-end journeys run by `scripts/e2e.sh` in CI and before a release (#96).
 - Per-user service packaging: `packaging/install.sh` installs the binary to `~/.local/bin/synche` and registers a systemd user unit on Linux or a LaunchAgent on macOS — no sudo, no system paths; `--uninstall` keeps config, data, and synced folders (#97).
 - One-command install, update and uninstall: `install.sh` (Linux, macOS) and `install.ps1` (Windows) download the latest release, verify its checksum, start Synche in the background and open the GUI.
+- `synche update` installs the latest release and `synche uninstall` removes Synche, on every platform. The install scripts take `SYNCHE_VERSION` to install a given release, show download progress on Linux and macOS, and print the command that puts Synche on your `PATH`.
 - The web GUI works without signing in for the user Synche runs as. Only another device or another account on the computer needs a ticket.
 - Full-screen setup on the first visit: home folder, pairing, first folder. Settings can run it again.
 - Notifications in the web GUI for nearby devices, pairing requests, devices going online or offline, offered folders, conflicts and failed files.

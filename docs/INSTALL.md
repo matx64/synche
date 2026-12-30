@@ -17,7 +17,7 @@ curl -fsSL https://github.com/matx64/synche/releases/latest/download/install.sh 
 irm https://github.com/matx64/synche/releases/latest/download/install.ps1 | iex
 ```
 
-The command downloads the latest release for your system, verifies its SHA256 checksum, installs it for your user, starts it in the background and opens the web GUI, signed in. Run the same command again to update: your configuration, data and synced folders stay as they are.
+The command downloads the latest release for your system, verifies its SHA256 checksum, installs it for your user, starts it in the background and opens the web GUI, signed in. Run `synche update` to update: your configuration, data and synced folders stay as they are.
 
 | | Linux | macOS | Windows |
 | --- | --- | --- | --- |
@@ -95,16 +95,8 @@ Synche's own daily-rotated logs are written to `%APPDATA%\synche\logs`.
 
 ## 5. Uninstalling
 
-Linux and macOS:
-
 ```sh
-curl -fsSL https://github.com/matx64/synche/releases/latest/download/install.sh | sh -s -- --uninstall
-```
-
-Windows:
-
-```powershell
-& ([scriptblock]::Create((irm https://github.com/matx64/synche/releases/latest/download/install.ps1))) -Uninstall
+synche uninstall
 ```
 
 This stops Synche and removes its startup entry and the binary. It never deletes your configuration (`config.toml`), Synche's data (identity key, API token, sync store, its own logs) or your synced folders — remove those yourself if you truly want a wipe.
