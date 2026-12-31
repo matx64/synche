@@ -425,7 +425,7 @@ impl FolderExchange for LocalFolderExchange {
             let mut sent_any = false;
             loop {
                 let page = match store
-                    .files_above_seq(folder, cursor, OUTBOUND_BATCH_ROWS as i64)
+                    .shared_files_above_seq(folder, cursor, OUTBOUND_BATCH_ROWS as i64)
                     .await
                 {
                     Ok(page) => page,
@@ -441,11 +441,7 @@ impl FolderExchange for LocalFolderExchange {
                 cursor = last;
                 let mut files = Vec::new();
                 let mut bytes = 0usize;
-                for file in page
-                    .into_iter()
-                    .filter(|row| !row.ignored)
-                    .map(|row| row.file)
-                {
+                for file in page.into_iter().map(|row| row.file) {
                     bytes += postcard::experimental::serialized_size(&file).unwrap_or(0);
                     let seq = file.seq;
                     files.push(file);

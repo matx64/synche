@@ -5,7 +5,7 @@ use crate::folder::commit::{
     CommitOutcome, DeleteOutcome, Displaced, check_ancestors, check_name, commit_delete,
     commit_file, ensure_parents, symlink_copy_hash,
 };
-use crate::folder::needs::{self, NeedMap, TrackedNeed};
+use crate::folder::needs::{self, TrackedNeed};
 use crate::folder::sys::StatInfo;
 use crate::model::{
     Cmp, FileInfo, Kind, MAX_AXES, PeerReject, Records, ReplicaId, Version, WARN_AXES, merge_equal,
@@ -112,6 +112,11 @@ impl BatchState {
 
     pub(crate) fn put_need(&mut self, row: needs::NeedRow) {
         self.need_writes.push(row);
+    }
+
+    fn wanted_hashes(&self) -> HashSet<ContentHash> {
+        let queued = self.need_writes.iter().filter_map(|need| need.target.hash);
+        self.batch_hashes.iter().copied().chain(queued).collect()
     }
 }
 
@@ -332,7 +337,7 @@ impl FolderActor {
         let wall_now = self.wall_now_ms();
         for row in std::mem::take(&mut bs.need_writes) {
             let tracked = TrackedNeed::from_row(row).armed(wall_now);
-            self.needs.insert(tracked.row.path.clone(), tracked);
+            self.needs.insert(tracked);
         }
         for (path, error) in std::mem::take(&mut bs.item_errors) {
             self.item_errors.insert(path, error);
@@ -580,11 +585,11 @@ impl FolderActor {
         let root = self.ctx.root.clone();
         let rel = rel.clone();
         let staged = staged.to_path_buf();
-        let needs_map = self.pending_needs(bs);
-        let batch_hashes = bs.batch_hashes.clone();
+        let needed = self.needs.wanted_hashes();
+        let batch_hashes = bs.wanted_hashes();
         super::commit::run_blocking(move || {
             commit_file(&root, &rel, &staged, sig, local_hash, &|hash| {
-                needs::needs_wanting_hash(&needs_map, hash) || batch_hashes.contains(hash)
+                needed.contains_key(hash) || batch_hashes.contains(hash)
             })
         })
         .await
@@ -600,11 +605,11 @@ impl FolderActor {
         self.race("before_delete");
         let root = self.ctx.root.clone();
         let rel = rel.clone();
-        let needs_map = self.pending_needs(bs);
-        let batch_hashes = bs.batch_hashes.clone();
+        let needed = self.needs.wanted_hashes();
+        let batch_hashes = bs.wanted_hashes();
         super::commit::run_blocking(move || {
             commit_delete(&root, &rel, sig, hash, &|hash| {
-                needs::needs_wanting_hash(&needs_map, hash) || batch_hashes.contains(hash)
+                needed.contains_key(hash) || batch_hashes.contains(hash)
             })
         })
         .await
@@ -622,15 +627,24 @@ impl FolderActor {
         .map_err(|e| e.to_string())
     }
 
-    pub(crate) fn pending_needs(&self, bs: &BatchState) -> NeedMap {
-        let mut map = self.needs.clone();
-        for path in &bs.need_deletes {
-            map.remove(path);
-        }
-        for row in &bs.need_writes {
-            map.insert(row.path.clone(), TrackedNeed::from_row(row.clone()));
-        }
-        map
+    fn pending_losers<'a>(
+        &'a self,
+        origin: &'a RelativePath,
+        bs: &'a BatchState,
+    ) -> impl Iterator<Item = &'a FileInfo> {
+        let settled = |path: &RelativePath| {
+            bs.need_deletes.contains(path) || bs.need_writes.iter().any(|need| need.path == *path)
+        };
+        let queued = bs
+            .need_writes
+            .iter()
+            .filter(move |need| need.path.conflict_origin().is_some_and(|of| of == *origin));
+        self.needs
+            .copies_of(origin)
+            .map(|tracked| &tracked.row)
+            .filter(move |need| !settled(&need.path))
+            .chain(queued)
+            .map(|need| &need.target)
     }
 
     pub(crate) async fn c3_blocked(
@@ -642,8 +656,7 @@ impl FolderActor {
         let Ok(trunc) = path.conflict_trunc() else {
             return false;
         };
-        let pending = self.pending_needs(bs);
-        for loser in needs::known_losers(&pending, &trunc) {
+        for loser in self.pending_losers(&trunc, bs) {
             let Some(loser_hash) = loser.hash else {
                 continue;
             };

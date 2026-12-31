@@ -241,7 +241,7 @@ pub fn commit_file(
                     && wants_hash(&hash)
                 {
                     let _ = std::fs::create_dir_all(&parked);
-                    copy_create_new(&target, &parked_path(&parked, &hash))?;
+                    park_copy(&target, &parked_path(&parked, &hash), &hash)?;
                     rename_over(staged, &target)?;
                     Displaced::Parked(hash)
                 } else {
@@ -634,6 +634,14 @@ fn existing_matches(candidate_abs: &Path, hash: &ContentHash) -> bool {
     )
 }
 
+fn park_copy(source: &Path, parked: &Path, hash: &ContentHash) -> io::Result<()> {
+    if existing_matches(parked, hash) {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(parked);
+    copy_create_new(source, parked)
+}
+
 fn copy_create_new(source: &Path, target: &Path) -> io::Result<()> {
     let mut source_file = std::fs::File::open(source)?;
     let mut target_file = std::fs::OpenOptions::new()
@@ -663,7 +671,7 @@ fn copy_through(source: &Path, staged: &Path, target: &Path, hash: &ContentHash)
     Ok(())
 }
 
-fn wanted_hashes(needs: &NeedMap) -> Vec<String> {
+fn wanted_hashes(needs: &NeedMap) -> HashSet<String> {
     needs
         .values()
         .filter_map(|need| need.row.target.hash.as_ref().map(hash_hex))

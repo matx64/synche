@@ -1,8 +1,10 @@
 pub use crate::store::NeedRow;
 use crate::store::NeedWrite;
 
+use crate::util::hash::ContentHash;
 use crate::util::paths::RelativePath;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use tokio::time::Instant;
 
 pub const PULL_BACKOFF_START_MS: i64 = 5_000;
@@ -67,12 +69,122 @@ impl TrackedNeed {
         self.due = None;
     }
 
+    pub fn is_blocked(&self) -> bool {
+        self.row.state == STATE_BLOCKED
+    }
+
     pub fn is_due(&self, now: Instant) -> bool {
         self.due.is_none_or(|due| due <= now)
     }
 }
 
-pub type NeedMap = HashMap<RelativePath, TrackedNeed>;
+#[derive(Debug, Clone, Default)]
+pub struct NeedMap {
+    needs: HashMap<RelativePath, TrackedNeed>,
+    hashes: Arc<HashMap<ContentHash, usize>>,
+    copies: HashMap<RelativePath, HashSet<RelativePath>>,
+}
+
+impl NeedMap {
+    pub fn new() -> NeedMap {
+        NeedMap::default()
+    }
+
+    pub fn get(&self, path: &RelativePath) -> Option<&TrackedNeed> {
+        self.needs.get(path)
+    }
+
+    pub fn contains_key(&self, path: &RelativePath) -> bool {
+        self.needs.contains_key(path)
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &RelativePath> {
+        self.needs.keys()
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &TrackedNeed> {
+        self.needs.values()
+    }
+
+    pub fn insert(&mut self, tracked: TrackedNeed) {
+        let path = tracked.row.path.clone();
+        self.remove(&path);
+        if let Some(hash) = tracked.row.target.hash {
+            *Arc::make_mut(&mut self.hashes).entry(hash).or_default() += 1;
+        }
+        if let Some(origin) = path.conflict_origin() {
+            self.copies.entry(origin).or_default().insert(path.clone());
+        }
+        self.needs.insert(path, tracked);
+    }
+
+    pub fn remove(&mut self, path: &RelativePath) -> Option<TrackedNeed> {
+        let tracked = self.needs.remove(path)?;
+        if let Some(hash) = tracked.row.target.hash {
+            let hashes = Arc::make_mut(&mut self.hashes);
+            if let Some(count) = hashes.get_mut(&hash) {
+                *count -= 1;
+                if *count == 0 {
+                    hashes.remove(&hash);
+                }
+            }
+        }
+        if let Some(origin) = path.conflict_origin()
+            && let Some(copies) = self.copies.get_mut(&origin)
+        {
+            copies.remove(path);
+            if copies.is_empty() {
+                self.copies.remove(&origin);
+            }
+        }
+        Some(tracked)
+    }
+
+    pub fn update(
+        &mut self,
+        path: &RelativePath,
+        change: impl FnOnce(&mut TrackedNeed),
+    ) -> Option<&TrackedNeed> {
+        let mut tracked = self.remove(path)?;
+        change(&mut tracked);
+        self.insert(tracked);
+        self.get(path)
+    }
+
+    pub fn reset_transfers(&mut self, wall_now_ms: i64) {
+        for tracked in self.needs.values_mut() {
+            if matches!(tracked.row.state.as_str(), STATE_PULL | STATE_COPY) {
+                tracked.reset_attempts(wall_now_ms);
+            }
+        }
+    }
+
+    pub fn clear(&mut self) {
+        *self = NeedMap::new();
+    }
+
+    pub fn wanted_hashes(&self) -> Arc<HashMap<ContentHash, usize>> {
+        self.hashes.clone()
+    }
+
+    pub fn copies_of(&self, origin: &RelativePath) -> impl Iterator<Item = &TrackedNeed> {
+        self.copies
+            .get(origin)
+            .into_iter()
+            .flatten()
+            .filter_map(|path| self.needs.get(path))
+    }
+}
+
+impl FromIterator<TrackedNeed> for NeedMap {
+    fn from_iter<I: IntoIterator<Item = TrackedNeed>>(needs: I) -> NeedMap {
+        let mut map = NeedMap::new();
+        for tracked in needs {
+            map.insert(tracked);
+        }
+        map
+    }
+}
 
 pub fn into_write(row: &NeedRow) -> NeedWrite {
     NeedWrite {
@@ -102,26 +214,4 @@ pub fn new_row(
         next_retry_at: wall_now_ms,
         last_error: None,
     }
-}
-
-pub fn needs_wanting_hash(map: &NeedMap, hash: &[u8; 32]) -> bool {
-    map.values()
-        .any(|need| need.row.target.hash.as_ref() == Some(hash))
-}
-
-pub fn known_losers<'a>(
-    map: &'a NeedMap,
-    origin_trunc: &RelativePath,
-) -> Vec<&'a crate::model::FileInfo> {
-    map.values()
-        .filter(|need| {
-            need.row
-                .path
-                .is_conflict_file()
-                .then(|| need.row.path.conflict_origin())
-                .flatten()
-                .is_some_and(|origin| &origin == origin_trunc)
-        })
-        .map(|need| &need.row.target)
-        .collect()
 }

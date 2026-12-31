@@ -3,7 +3,7 @@ use crate::folder::apply::{BatchState, Compared, IndexRow, map_compare};
 use crate::folder::author::Recheck;
 use crate::folder::commit::{self, check_ancestors, materialize_copy, prepare_staged};
 use crate::folder::needs::{
-    self, NeedRow, STATE_BLOCKED, STATE_COPY, STATE_FAILED, STATE_HELD, STATE_PULL, TrackedNeed,
+    self, NeedRow, STATE_COPY, STATE_FAILED, STATE_HELD, STATE_PULL, TrackedNeed,
 };
 use crate::folder::sys::{lstat, stat_executable};
 use crate::model::DeviceId;
@@ -83,11 +83,7 @@ impl FolderActor {
             puller.forget(self.folder_id(), peer);
         }
         let wall_now = self.wall_now_ms();
-        for tracked in self.needs.values_mut() {
-            if matches!(tracked.row.state.as_str(), STATE_PULL | STATE_COPY) {
-                tracked.reset_attempts(wall_now);
-            }
-        }
+        self.needs.reset_transfers(wall_now);
         self.dispatch_due_pulls();
     }
 
@@ -95,16 +91,18 @@ impl FolderActor {
         self.in_flight.remove(&path);
         let now = tokio::time::Instant::now();
         let wall_now = self.wall_now_ms();
-        let Some(tracked) = self.needs.get_mut(&path) else {
+        let failed = self.needs.update(&path, |tracked| {
+            tracked.record_failure(
+                needs::PULL_BACKOFF_START_MS,
+                needs::PULL_BACKOFF_MAX_MS,
+                now,
+                wall_now,
+                &error,
+            )
+        });
+        if failed.is_none() {
             return;
-        };
-        tracked.record_failure(
-            needs::PULL_BACKOFF_START_MS,
-            needs::PULL_BACKOFF_MAX_MS,
-            now,
-            wall_now,
-            &error,
-        );
+        }
         self.item_errors.insert(path, error);
         self.publish_status();
     }
@@ -274,9 +272,7 @@ impl FolderActor {
     }
 
     pub(crate) fn rearm(&mut self, path: &RelativePath) {
-        if let Some(tracked) = self.needs.get_mut(path) {
-            tracked.due = None;
-        }
+        self.needs.update(path, |tracked| tracked.due = None);
     }
 
     async fn clear_directory(
@@ -357,7 +353,7 @@ impl FolderActor {
             return;
         }
         let mut loser = need.target.clone();
-        loser.path = origin;
+        loser.path = origin.clone();
         let placed = materialize_copy(self.ctx.root.clone(), loser, Some(staged.clone())).await;
         let Ok(Some(copy_path)) = placed else {
             self.demote_to_failed(&need, Some(&staged), "copy name exhausted")
@@ -373,7 +369,10 @@ impl FolderActor {
         bs.need_deletes.push(need.path.clone());
         bs.item_error_clears.push(need.path);
         self.flush(&mut bs).await;
-        self.release_unblocked().await;
+        let winner = self.needs.get(&origin).filter(|need| need.is_blocked());
+        if let Some(target) = winner.map(|need| need.row.target.clone()) {
+            self.release_if_unblocked(target).await;
+        }
     }
 
     pub(crate) async fn keep_displaced(
@@ -529,17 +528,20 @@ impl FolderActor {
         let blocked: Vec<FileInfo> = self
             .needs
             .values()
-            .filter(|tracked| tracked.row.state == STATE_BLOCKED)
+            .filter(|tracked| tracked.is_blocked())
             .map(|tracked| tracked.row.target.clone())
             .collect();
         for target in blocked {
             if self.ctx.stopping() {
                 return;
             }
-            let bs = BatchState::new();
-            if self.c3_blocked(&target.path, &target.version, &bs).await {
-                continue;
-            }
+            self.release_if_unblocked(target).await;
+        }
+    }
+
+    async fn release_if_unblocked(&mut self, target: FileInfo) {
+        let bs = BatchState::new();
+        if !self.c3_blocked(&target.path, &target.version, &bs).await {
             self.reapply(target).await;
         }
     }
@@ -615,20 +617,25 @@ impl FolderActor {
         let _ = std::fs::remove_file(staged);
         let now = tokio::time::Instant::now();
         let wall_now = self.wall_now_ms();
-        let Some(tracked) = self.needs.get_mut(&need.path) else {
-            return;
-        };
-        if tracked.row.target != need.target {
+        if self
+            .needs
+            .get(&need.path)
+            .is_none_or(|tracked| tracked.row.target != need.target)
+        {
             return;
         }
-        tracked.record_failure(
-            needs::PULL_BACKOFF_START_MS,
-            needs::PULL_BACKOFF_MAX_MS,
-            now,
-            wall_now,
-            error,
-        );
-        let row = tracked.row.clone();
+        let failed = self.needs.update(&need.path, |tracked| {
+            tracked.record_failure(
+                needs::PULL_BACKOFF_START_MS,
+                needs::PULL_BACKOFF_MAX_MS,
+                now,
+                wall_now,
+                error,
+            )
+        });
+        let Some(row) = failed.map(|tracked| tracked.row.clone()) else {
+            return;
+        };
         self.persist_need_error(&row, error).await;
     }
 
@@ -653,7 +660,7 @@ impl FolderActor {
             error,
         );
         let row = tracked.row.clone();
-        self.needs.insert(row.path.clone(), tracked);
+        self.needs.insert(tracked);
         self.persist_need_error(&row, error).await;
     }
 
