@@ -133,11 +133,18 @@ async fn delete_against_edit(sim: &mut Sim) -> Expect {
 }
 
 async fn directory_delete_with_children(sim: &mut Sim) -> Expect {
-    seeded(sim, 2, &[("d/x", "x"), ("d/y", "y"), ("d/sub/z", "z")]).await;
+    let files = [
+        ("d/x", "x"),
+        ("d/y", "y"),
+        ("d/sub/z", "z"),
+        ("ação/w", "w"),
+    ];
+    seeded(sim, 2, &files).await;
     sim.remove(0, "d");
+    sim.remove(0, "ação");
     sim.settle().await;
     sim.restart(1).await;
-    Expect::default().gone(&["d", "d/x", "d/sub/z"])
+    Expect::default().gone(&["d", "d/x", "d/sub/z", "ação", "ação/w"])
 }
 
 async fn directory_delete_against_child_create(sim: &mut Sim) -> Expect {

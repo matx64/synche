@@ -500,14 +500,15 @@ impl FolderActor {
 
     pub(crate) fn hold_for_worktree(&mut self, target: &FileInfo, bs: &mut BatchState) -> bool {
         let wall_now = self.wall_now_ms();
-        if let Some(existing) = self.needs.get_mut(&target.path)
+        if let Some(existing) = self.needs.get(&target.path)
             && existing.row.state == STATE_HELD
         {
             if existing.row.next_retry_at <= wall_now {
                 return false;
             }
-            existing.row.target = target.clone();
-            bs.put_need(existing.row.clone());
+            let mut row = existing.row.clone();
+            row.target = target.clone();
+            bs.put_need(row);
             return true;
         }
         let mut need = needs::new_row(
@@ -547,6 +548,6 @@ impl FolderActor {
         bs.item_errors
             .push((tracked.row.path.clone(), error.to_string()));
         bs.put_need(tracked.row.clone());
-        self.needs.insert(tracked.row.path.clone(), tracked);
+        self.needs.insert(tracked);
     }
 }

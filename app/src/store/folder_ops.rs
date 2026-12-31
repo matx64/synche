@@ -282,10 +282,18 @@ impl Store {
     }
 
     pub async fn files_for_folder(&self, folder_id: FolderId) -> Result<Vec<FileRow>, StoreError> {
-        self.files_above_seq(folder_id, 0, i64::MAX).await
+        let rows = sqlx::query(
+            "SELECT path, kind, size, mtime_ns, executable, hash, symlink_target, deleted,
+                    version, modified_by, seq, local_sig, ignored, tombstoned_at
+             FROM files WHERE folder_id = ? ORDER BY seq",
+        )
+        .bind(folder_to_blob(folder_id).as_slice())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.iter().map(file_row_from_row).collect()
     }
 
-    pub async fn files_above_seq(
+    pub async fn shared_files_above_seq(
         &self,
         folder_id: FolderId,
         seq: u64,
@@ -294,7 +302,8 @@ impl Store {
         let rows = sqlx::query(
             "SELECT path, kind, size, mtime_ns, executable, hash, symlink_target, deleted,
                     version, modified_by, seq, local_sig, ignored, tombstoned_at
-             FROM files WHERE folder_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+             FROM files INDEXED BY files_seq
+             WHERE folder_id = ? AND ignored = 0 AND seq > ? ORDER BY seq LIMIT ?",
         )
         .bind(folder_to_blob(folder_id).as_slice())
         .bind(seq as i64)
@@ -313,19 +322,14 @@ impl Store {
         folder_id: FolderId,
         prefix: &RelativePath,
     ) -> Result<Vec<FileRow>, StoreError> {
-        let pattern = format!("{}/", prefix.as_str());
         let rows = sqlx::query(
             "SELECT path, kind, size, mtime_ns, executable, hash, symlink_target, deleted,
                     version, modified_by, seq, local_sig, ignored, tombstoned_at
-             FROM files WHERE folder_id = ? AND path >= ? AND path < ?
-               AND length(path) > ? AND substr(path, 1, ?) = ?",
+             FROM files WHERE folder_id = ? AND path > ? AND path < ?",
         )
         .bind(folder_to_blob(folder_id).as_slice())
-        .bind(&pattern)
+        .bind(format!("{}/", prefix.as_str()))
         .bind(format!("{}0", prefix.as_str()))
-        .bind(pattern.len() as i64)
-        .bind(pattern.len() as i64)
-        .bind(&pattern)
         .fetch_all(&self.pool)
         .await?;
         let mut out = Vec::with_capacity(rows.len());
@@ -342,9 +346,9 @@ impl Store {
         limit: i64,
     ) -> Result<Vec<(RelativePath, Option<FileSignature>, u64)>, StoreError> {
         let rows = sqlx::query(
-            "SELECT path, local_sig, size FROM files
+            "SELECT path, local_sig, size FROM files INDEXED BY files_hash
              WHERE folder_id = ? AND hash = ? AND deleted = 0 AND ignored = 0
-             ORDER BY seq DESC LIMIT ?",
+             ORDER BY rowid DESC LIMIT ?",
         )
         .bind(folder_to_blob(folder_id).as_slice())
         .bind(hash.as_slice())
@@ -373,18 +377,15 @@ impl Store {
         dir: &RelativePath,
         limit: usize,
     ) -> Result<Vec<String>, StoreError> {
-        let prefix = format!("{}/", dir.as_str());
-        let len = prefix.len() as i64 + 1;
         let rows = sqlx::query(
             "SELECT path FROM files
              WHERE folder_id = ? AND deleted = 0 AND ignored = 0
-               AND length(path) >= ? AND substr(path, 1, ?) = ?
+               AND path > ? AND path < ?
              LIMIT ?",
         )
         .bind(folder_to_blob(folder_id).as_slice())
-        .bind(len)
-        .bind(prefix.len() as i64)
-        .bind(&prefix)
+        .bind(format!("{}/", dir.as_str()))
+        .bind(format!("{}0", dir.as_str()))
         .bind(i64::try_from(limit).unwrap_or(i64::MAX))
         .fetch_all(&self.pool)
         .await?;
@@ -443,7 +444,6 @@ impl Store {
         repo: &str,
     ) -> Result<bool, StoreError> {
         let folder = folder_to_blob(folder_id);
-        let prefix = format!("{repo}/");
         let row = if repo.is_empty() {
             sqlx::query(
                 "SELECT 1 FROM needs WHERE folder_id = ?
@@ -456,11 +456,11 @@ impl Store {
             sqlx::query(
                 "SELECT 1 FROM needs WHERE folder_id = ?
                  AND state IN ('pull', 'copy', 'held')
-                 AND substr(path, 1, ?) = ? LIMIT 1",
+                 AND path > ? AND path < ? LIMIT 1",
             )
             .bind(folder.as_slice())
-            .bind(prefix.len() as i64)
-            .bind(&prefix)
+            .bind(format!("{repo}/"))
+            .bind(format!("{repo}0"))
             .fetch_optional(&self.pool)
             .await?
         };
@@ -532,32 +532,6 @@ impl Store {
         tx.commit().await
     }
 
-    pub async fn live_files_under_prefix(
-        &self,
-        folder_id: FolderId,
-        prefix: &RelativePath,
-    ) -> Result<Vec<FileInfo>, StoreError> {
-        let pattern = format!("{}/", prefix.as_str());
-        let rows = sqlx::query(
-            "SELECT path, kind, size, mtime_ns, executable, hash, symlink_target, deleted,
-                    version, modified_by, seq, local_sig, ignored, tombstoned_at
-             FROM files WHERE folder_id = ? AND deleted = 0
-               AND (path = ? OR (length(path) >= ? AND substr(path, 1, ?) = ?))",
-        )
-        .bind(folder_to_blob(folder_id).as_slice())
-        .bind(prefix.as_str())
-        .bind(pattern.len() as i64)
-        .bind(pattern.len() as i64)
-        .bind(&pattern)
-        .fetch_all(&self.pool)
-        .await?;
-        let mut out = Vec::with_capacity(rows.len());
-        for row in &rows {
-            out.push(file_row_from_row(row)?.file);
-        }
-        Ok(out)
-    }
-
     pub async fn live_files_in_dir(
         &self,
         folder_id: FolderId,
@@ -567,13 +541,12 @@ impl Store {
         let rows = sqlx::query(
             "SELECT path, kind, size, mtime_ns, executable, hash, symlink_target, deleted,
                     version, modified_by, seq, local_sig, ignored, tombstoned_at
-             FROM files WHERE folder_id = ? AND deleted = 0
-               AND substr(path, 1, ?) = ? AND instr(substr(path, ? + 1), '/') = 0",
+             FROM files WHERE folder_id = ?1 AND deleted = 0
+               AND substr(path, 1, length(?2)) = ?2
+               AND instr(substr(path, length(?2) + 1), '/') = 0",
         )
         .bind(folder_to_blob(folder_id).as_slice())
-        .bind(prefix.len() as i64)
         .bind(&prefix)
-        .bind(prefix.len() as i64)
         .fetch_all(&self.pool)
         .await?;
         let mut out = Vec::with_capacity(rows.len());

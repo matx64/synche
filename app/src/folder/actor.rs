@@ -366,7 +366,7 @@ impl FolderActor {
             .await
             .map_err(|e| e.to_string())?
             .into_iter()
-            .map(|row| (row.path.clone(), TrackedNeed::from_row(row).armed(wall_now)))
+            .map(|row| TrackedNeed::from_row(row).armed(wall_now))
             .collect();
         self.item_errors = self
             .store

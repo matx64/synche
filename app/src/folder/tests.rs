@@ -347,10 +347,7 @@ impl Env {
             None,
             self.wall_now(),
         );
-        self.actor.needs.insert(
-            RelativePath::try_new(path).expect("path"),
-            TrackedNeed::from_row(row),
-        );
+        self.actor.needs.insert(TrackedNeed::from_row(row));
     }
 }
 
