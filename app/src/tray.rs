@@ -113,7 +113,7 @@ impl Tray {
             look,
             stale: false,
         };
-        tray.show(view);
+        tray.stale = tray.fill(&view.status).is_err();
         Ok(tray)
     }
 
@@ -286,12 +286,19 @@ mod platform {
             } else {
                 None
             };
-            let due = tray.stale && message.message == WM_TIMER;
-            if update.is_some() || due {
-                shown = update.unwrap_or(shown);
+            if let Some(view) = update {
+                shown = view;
                 tray.show(&shown);
             }
+            if tray.stale
+                && message.message == WM_TIMER
+                && message.wParam == retry
+                && let Some(added) = Tray::try_new(&shown)
+            {
+                tray = added;
+            }
             if tray.stale && retry == 0 {
+                tracing::warn!("the taskbar did not take the tray icon; trying again");
                 retry = unsafe { SetTimer(std::ptr::null_mut(), 0, RETRY_MS, None) };
             } else if !tray.stale && retry != 0 {
                 unsafe { KillTimer(std::ptr::null_mut(), retry) };

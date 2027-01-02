@@ -3,6 +3,7 @@ mod installer;
 mod tray;
 
 use clap::Parser;
+use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -37,7 +38,7 @@ fn main() {
     let quit = CloseSignal::default();
     let close_signal = quit.clone();
     let (tray_open, tray_closed) = mpsc::channel::<()>();
-    std::thread::spawn(move || {
+    let daemon = std::thread::spawn(move || {
         let code = finish(runtime, start(&args, views, close_signal));
         let _ = tray_closed.recv_timeout(tray::CLOSE_TIMEOUT);
         std::process::exit(code);
@@ -46,9 +47,8 @@ fn main() {
         tracing::warn!("the tray icon stopped");
     }
     drop(tray_open);
-    loop {
-        std::thread::park();
-    }
+    let _ = daemon.join();
+    std::process::exit(FAILURE);
 }
 
 fn finish(runtime: Runtime, work: impl Future<Output = Result<(), String>>) -> i32 {
@@ -57,7 +57,7 @@ fn finish(runtime: Runtime, work: impl Future<Output = Result<(), String>>) -> i
     match outcome {
         Ok(Ok(())) => 0,
         Ok(Err(message)) => {
-            eprintln!("synche: {message}");
+            let _ = writeln!(std::io::stderr(), "synche: {message}");
             FAILURE
         }
         Err(_) => FAILURE,
