@@ -221,6 +221,7 @@ write_config() {
   peer_sync="$5"
   {
     printf 'home_path = "%s"\n' "$(native "$home")"
+    [ -n "${CI:-}" ] || printf 'tray = false\n'
     if [ -n "$peer_id" ]; then
       printf '\n[[device]]\nid = "%s"\nname = "%s"\naddresses = ["127.0.0.1:%s"]\n' "$peer_id" "$peer_name" "$peer_sync"
     fi

@@ -24,7 +24,7 @@ const CLOCK_TICK_MS = 30_000;
 
 export const cache = {
   info: null,
-  status: null,
+  status: { tone: 'muted', text: 'Loading' },
   devices: [],
   pending: [],
   nearby: [],
@@ -106,7 +106,7 @@ function setCount(view, count, tone) {
 }
 
 function render() {
-  if (!cache.info || !cache.folders || !cache.status) return;
+  if (!cache.info || !cache.folders) return;
   if (inSetup()) {
     renderSetup(cache, setHtml);
     return;

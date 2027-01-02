@@ -1,5 +1,6 @@
 use futures::executor::block_on;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use synche::http::sign_in::open_from_service;
 use synche::net::messages::Close;
 use synche::net::session_types::CloseSignal;
@@ -24,7 +25,7 @@ const QUIT: &str = "quit";
 
 type Views = watch::Receiver<Option<TrayView>>;
 
-pub use platform::daemon_stopped;
+pub use platform::CLOSE_TIMEOUT;
 
 pub fn run(mut views: Views, quit: CloseSignal) {
     let Some(first) = next(&mut views) else {
@@ -32,9 +33,10 @@ pub fn run(mut views: Views, quit: CloseSignal) {
     };
     let url = Arc::new(Mutex::new(first.url.clone()));
     let pages = url.clone();
+    let menu_quit = quit.clone();
     MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
         match event.id.as_ref() {
-            QUIT => quit.signal(Close::Shutdown),
+            QUIT => menu_quit.signal(Close::Shutdown),
             OPEN => open(pages.locked().clone()),
             page => open(format!("{}/#{page}", pages.locked())),
         }
@@ -50,7 +52,7 @@ pub fn run(mut views: Views, quit: CloseSignal) {
             open(url.locked().clone());
         }
     }));
-    platform::run(first, views);
+    platform::run(first, views, quit);
 }
 
 fn next(views: &mut Views) -> Option<TrayView> {
@@ -73,6 +75,7 @@ struct Tray {
     rows: [MenuItem; 3],
     visible: usize,
     look: Look,
+    stale: bool,
 }
 
 impl Tray {
@@ -108,15 +111,20 @@ impl Tray {
             rows,
             visible: 0,
             look,
+            stale: false,
         };
-        tray.fill(&view.status)?;
+        tray.show(view);
         Ok(tray)
     }
 
     fn show(&mut self, view: &TrayView) {
-        if let Err(e) = self.fill(&view.status) {
+        let filled = self.fill(&view.status);
+        if let Err(e) = &filled
+            && !self.stale
+        {
             tracing::warn!("could not update the tray icon: {e}");
         }
+        self.stale = filled.is_err();
     }
 
     fn fill(&mut self, status: &Status) -> Result<(), Box<dyn std::error::Error>> {
@@ -133,15 +141,15 @@ impl Tray {
                 self.visible += 1;
             }
         }
-        let lines: Vec<String> = std::iter::once(platform::tooltip(&status.text))
-            .chain(attention.into_iter().flatten())
-            .collect();
-        self.icon.set_tooltip(Some(lines.join("\n")))?;
         let look = Look::of(status);
         if look != self.look {
             platform::set_icon(&self.icon, look.icon()?)?;
             self.look = look;
         }
+        let lines: Vec<String> = std::iter::once(platform::tooltip(&status.text))
+            .chain(attention.into_iter().flatten())
+            .collect();
+        self.icon.set_tooltip(Some(lines.join("\n")))?;
         Ok(())
     }
 
@@ -212,12 +220,13 @@ mod platform {
 
     pub const MENU_ON_CLICK: bool = false;
     pub const TITLE: &str = "Synche";
+    pub const CLOSE_TIMEOUT: Duration = Duration::ZERO;
 
     pub fn tooltip(text: &str) -> String {
         text.to_string()
     }
 
-    pub fn run(first: TrayView, mut views: Views) {
+    pub fn run(first: TrayView, mut views: Views, _quit: CloseSignal) {
         let Some(mut tray) = Tray::try_new(&first) else {
             return;
         };
@@ -233,10 +242,6 @@ mod platform {
     pub fn set_icon(tray: &TrayIcon, icon: Icon) -> tray_icon::Result<()> {
         tray.set_icon(Some(icon))
     }
-
-    pub fn daemon_stopped(code: i32) -> i32 {
-        code
-    }
 }
 
 #[cfg(windows)]
@@ -244,17 +249,20 @@ mod platform {
     use super::*;
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, TranslateMessage, WM_APP,
+        DispatchMessageW, GetMessageW, KillTimer, MSG, PostThreadMessageW, SetTimer,
+        TranslateMessage, WM_APP, WM_TIMER,
     };
 
     pub const MENU_ON_CLICK: bool = false;
     pub const TITLE: &str = "Synche";
+    pub const CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
+    const RETRY_MS: u32 = 5000;
 
     pub fn tooltip(text: &str) -> String {
         format!("Synche: {text}")
     }
 
-    pub fn run(first: TrayView, mut views: Views) {
+    pub fn run(first: TrayView, mut views: Views, _quit: CloseSignal) {
         let Some(mut tray) = Tray::try_new(&first) else {
             return;
         };
@@ -270,9 +278,24 @@ mod platform {
             }
         });
         let mut message = MSG::default();
+        let mut shown = first;
+        let mut retry = 0;
         while let Ok(changed) = views.has_changed() {
-            if changed && let Some(view) = views.borrow_and_update().clone() {
-                tray.show(&view);
+            let update = if changed {
+                views.borrow_and_update().clone()
+            } else {
+                None
+            };
+            let due = tray.stale && message.message == WM_TIMER;
+            if update.is_some() || due {
+                shown = update.unwrap_or(shown);
+                tray.show(&shown);
+            }
+            if tray.stale && retry == 0 {
+                retry = unsafe { SetTimer(std::ptr::null_mut(), 0, RETRY_MS, None) };
+            } else if !tray.stale && retry != 0 {
+                unsafe { KillTimer(std::ptr::null_mut(), retry) };
+                retry = 0;
             }
             unsafe {
                 if GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) <= 0 {
@@ -291,34 +314,62 @@ mod platform {
     pub fn set_icon(tray: &TrayIcon, icon: Icon) -> tray_icon::Result<()> {
         tray.set_icon(Some(icon))
     }
-
-    pub fn daemon_stopped(code: i32) -> i32 {
-        code
-    }
 }
 
 #[cfg(target_os = "macos")]
 mod platform {
     use super::*;
     use dispatch2::DispatchQueue;
-    use objc2::MainThreadMarker;
-    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use objc2::rc::Retained;
+    use objc2::runtime::ProtocolObject;
+    use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
+    use objc2_app_kit::{
+        NSApplication, NSApplicationActivationPolicy, NSApplicationDelegate,
+        NSApplicationTerminateReply,
+    };
     use objc2_core_graphics::CGSessionCopyCurrentDictionary;
-    use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
+    use objc2_foundation::{
+        NSActivityOptions, NSObject, NSObjectProtocol, NSProcessInfo, NSString,
+    };
     use std::cell::RefCell;
 
     pub const MENU_ON_CLICK: bool = true;
     pub const TITLE: &str = "";
+    pub const CLOSE_TIMEOUT: Duration = Duration::ZERO;
 
     thread_local! {
         static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[thread_kind = MainThreadOnly]
+        #[ivars = CloseSignal]
+        struct Delegate;
+
+        unsafe impl NSObjectProtocol for Delegate {}
+
+        unsafe impl NSApplicationDelegate for Delegate {
+            #[unsafe(method(applicationShouldTerminate:))]
+            fn should_terminate(&self, _app: &NSApplication) -> NSApplicationTerminateReply {
+                self.ivars().signal(Close::Shutdown);
+                NSApplicationTerminateReply::TerminateLater
+            }
+        }
+    );
+
+    impl Delegate {
+        fn new(quit: CloseSignal, main_thread: MainThreadMarker) -> Retained<Self> {
+            let this = Self::alloc(main_thread).set_ivars(quit);
+            unsafe { msg_send![super(this), init] }
+        }
     }
 
     pub fn tooltip(text: &str) -> String {
         format!("Synche: {text}")
     }
 
-    pub fn run(first: TrayView, mut views: Views) {
+    pub fn run(first: TrayView, mut views: Views, quit: CloseSignal) {
         let Some(main_thread) = MainThreadMarker::new() else {
             return;
         };
@@ -332,6 +383,8 @@ mod platform {
         );
         let app = NSApplication::sharedApplication(main_thread);
         app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        let delegate = Delegate::new(quit, main_thread);
+        app.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         let queue = DispatchQueue::main();
         queue.exec_async(move || TRAY.set(Tray::try_new(&first)));
         std::thread::spawn(move || {
@@ -354,9 +407,5 @@ mod platform {
 
     pub fn set_icon(tray: &TrayIcon, icon: Icon) -> tray_icon::Result<()> {
         tray.set_icon_templated(Some(icon))
-    }
-
-    pub fn daemon_stopped(code: i32) -> i32 {
-        std::process::exit(code)
     }
 }

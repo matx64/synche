@@ -3,6 +3,8 @@ mod installer;
 mod tray;
 
 use clap::Parser;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::mpsc;
 use std::time::Duration;
 use synche::git::service::helper;
 use synche::net::session_types::CloseSignal;
@@ -34,23 +36,31 @@ fn main() {
     let (views, shown) = watch::channel(None);
     let quit = CloseSignal::default();
     let close_signal = quit.clone();
-    let daemon = std::thread::spawn(move || {
+    let (tray_open, tray_closed) = mpsc::channel::<()>();
+    std::thread::spawn(move || {
         let code = finish(runtime, start(&args, views, close_signal));
-        tray::daemon_stopped(code)
+        let _ = tray_closed.recv_timeout(tray::CLOSE_TIMEOUT);
+        std::process::exit(code);
     });
-    tray::run(shown, quit);
-    std::process::exit(daemon.join().unwrap_or(FAILURE));
+    if catch_unwind(AssertUnwindSafe(|| tray::run(shown, quit))).is_err() {
+        tracing::warn!("the tray icon stopped");
+    }
+    drop(tray_open);
+    loop {
+        std::thread::park();
+    }
 }
 
 fn finish(runtime: Runtime, work: impl Future<Output = Result<(), String>>) -> i32 {
-    let outcome = runtime.block_on(work);
+    let outcome = catch_unwind(AssertUnwindSafe(|| runtime.block_on(work)));
     runtime.shutdown_timeout(EXIT_TIMEOUT);
     match outcome {
-        Ok(()) => 0,
-        Err(message) => {
+        Ok(Ok(())) => 0,
+        Ok(Err(message)) => {
             eprintln!("synche: {message}");
             FAILURE
         }
+        Err(_) => FAILURE,
     }
 }
 
