@@ -1,4 +1,4 @@
-import { deviceRow, folderRow, offerRow, pendingRow, nearbyRow, hint, shareChoices } from './views.js';
+import { deviceRow, folderRow, offerRow, ownFolders, pendingRow, nearbyRow, hint, shareChoices } from './views.js';
 
 export const SETUP_STEPS = ['welcome', 'home', 'devices', 'folder', 'done'];
 const SETUP_KEY = 'synche-setup';
@@ -76,7 +76,7 @@ export function renderSetup(cache, setHtml) {
 
   const listed = [
     ...offers.map((offer) => offerRow(offer, devices)),
-    ...folders.map((folder) => folderRow(folder, cache.conflicts, devices)),
+    ...ownFolders(folders).map((folder) => folderRow(folder, cache.conflicts, devices)),
   ];
   setHtml(byId('setup-folder-list'), listed.join(''));
   byId('setup-folder-list').hidden = listed.length === 0;

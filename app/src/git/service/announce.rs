@@ -271,18 +271,26 @@ impl GitService {
         }
         for (key, git_dir) in &gone {
             watcher.unwatch(git_dir);
-            self.checkouts.locked().remove(key);
+            self.checkouts.locked().retain(|(repo, _), _| repo != key);
             self.stale_worktrees.locked().remove(key);
             self.marks.locked().remove(key);
             self.unlinked_worktrees.locked().remove(key);
             let kept = self.kept_worktrees.locked().remove(key).unwrap_or_default();
+            let mut unplaced = BTreeSet::new();
+            self.unplaced.locked().retain(|(repo, _), held| {
+                let other = repo != key;
+                if !other {
+                    unplaced.extend(held.keys().cloned());
+                }
+                other
+            });
             if let Some(ctx) = self.registry.get(key.0) {
                 ctx.clear_git_divergences(&key.1);
                 ctx.clear_git_worktrees(&key.1);
                 ctx.clear_git_status(&key.1);
                 ctx.clear_repo_notes(&key.1);
-                for path in kept.keys() {
-                    let id = state::note_key(&key.1, path.as_str());
+                for path in kept.keys().chain(&unplaced) {
+                    let id = state::note_key(&key.1, path);
                     ctx.set_git_note(GitNote::Worktree, &id, None);
                 }
             }
@@ -696,7 +704,18 @@ impl GitService {
     }
 
     async fn announce(&self, key: &RepoKey, ctx: &FolderCtx, tree: &WorkTree) -> Option<RepoState> {
-        let Ok((mut read, branches, mut views)) = state::read_state(tree, ctx, &key.1).await else {
+        let raws = state::worktree_list(tree)
+            .await
+            .inspect_err(|error| tracing::debug!("could not list the worktrees: {error}"))
+            .ok()?;
+        self.track_linked(tree, ctx, key, &raws)
+            .await
+            .inspect_err(|error| tracing::warn!("could not track the worktrees: {error}"))
+            .ok()?;
+        self.release_held(ctx, key, &raws);
+        let Ok((mut read, branches, mut views)) =
+            state::read_state(self, tree, ctx, &key.1, raws).await
+        else {
             tracing::debug!("could not read the repository state of {:?}", key.1);
             return None;
         };
@@ -728,11 +747,16 @@ impl GitService {
         let announced = self.announced_worktrees(key);
         for view in &mut views {
             let note_key = state::note_key(&key.1, &view.path);
-            view.note = ctx.git_note(GitNote::Worktree, &note_key).or_else(|| {
-                (view.state == WorktreeState::Synced
-                    && !announced.iter().any(|path| path == &view.path))
-                .then(|| "not announced by peers".to_string())
-            });
+            let own = view.note.take();
+            view.note = ctx
+                .git_note(GitNote::Worktree, &note_key)
+                .or(own)
+                .or_else(|| {
+                    (view.state == WorktreeState::Synced
+                        && Path::new(&view.path).is_relative()
+                        && !announced.iter().any(|path| path == &view.path))
+                    .then(|| "not announced by peers".to_string())
+                });
         }
         views.sort_by(|a, b| a.path.cmp(&b.path));
         let before = self.remembered_branches(key);

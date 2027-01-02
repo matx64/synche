@@ -143,6 +143,7 @@ impl Device {
             grace: Duration::from_millis(300),
             needs_poll: Duration::from_millis(25),
             lock_retries: TEST_LOCK_RETRIES.to_vec(),
+            host: None,
         })
         .expect("git service");
         Device {
@@ -322,6 +323,8 @@ fn announced(repo: &str) -> RepoState {
         head: Head::Unborn("main".to_string()),
         head_stamp: (0, DeviceId::from_bytes([0; 32])),
         worktrees: Vec::new(),
+        linked: Vec::new(),
+        unlinked: Vec::new(),
         marks: Vec::new(),
         refs: [0; 32],
     }
@@ -457,7 +460,11 @@ async fn quiet(x: &Device, y: &Device, repo: &str) -> bool {
     for (me, other) in [(x, y), (y, x)] {
         let key = (me.folders[0].ctx.spec.folder_id, repo.to_string());
         let tree = me.git.work_tree(me.root.join(repo));
-        let Ok((mut now, _, _)) = super::state::read_state(&tree, &me.folders[0].ctx, &key.1).await
+        let Ok(raws) = super::state::worktree_list(&tree).await else {
+            return false;
+        };
+        let Ok((mut now, _, _)) =
+            super::state::read_state(&me.git, &tree, &me.folders[0].ctx, &key.1, raws).await
         else {
             return false;
         };
@@ -495,7 +502,11 @@ async fn quiet(x: &Device, y: &Device, repo: &str) -> bool {
 async fn heard_catches(x: &Device, y: &Device, repo: &str) -> bool {
     let key = (x.folders[0].ctx.spec.folder_id, repo.to_string());
     let tree = y.git.work_tree(y.root.join(repo));
-    let Ok((mut now, _, _)) = super::state::read_state(&tree, &x.folders[0].ctx, &key.1).await
+    let Ok(raws) = super::state::worktree_list(&tree).await else {
+        return false;
+    };
+    let Ok((mut now, _, _)) =
+        super::state::read_state(&x.git, &tree, &x.folders[0].ctx, &key.1, raws).await
     else {
         return false;
     };

@@ -190,6 +190,15 @@ CREATE TABLE IF NOT EXISTS git_worktrees (
   PRIMARY KEY (folder_id, repo, path)
 );
 
+CREATE TABLE IF NOT EXISTS worktree_links (
+  folder_id  BLOB PRIMARY KEY,
+  parent     BLOB NOT NULL,
+  repo       TEXT NOT NULL,
+  path       TEXT NOT NULL,
+  state      TEXT NOT NULL,
+  changed_at INTEGER NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS git_ignores (
   folder_id BLOB NOT NULL,
   path      TEXT NOT NULL,

@@ -495,6 +495,7 @@ pub(crate) fn peer_folder_entry(
         epoch,
         restart: false,
         paused: false,
+        worktree: false,
     }
 }
 

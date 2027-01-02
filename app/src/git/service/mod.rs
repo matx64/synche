@@ -4,6 +4,7 @@ mod fetch;
 mod fingerprint;
 mod follow;
 pub mod helper;
+mod linked;
 mod marks;
 mod pipe;
 mod refs;
@@ -34,6 +35,7 @@ use command::{GitEnv, WorkTree};
 use fetch::HelperPaths;
 pub use follow::Backoff;
 use follow::{Failed, Peer};
+pub use linked::WorktreeHost;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::future::Future;
@@ -77,6 +79,7 @@ pub struct GitDeps {
     pub grace: Duration,
     pub needs_poll: Duration,
     pub lock_retries: Vec<Duration>,
+    pub host: Option<Arc<dyn WorktreeHost>>,
 }
 
 pub(super) type RepoKey = (FolderId, String);
@@ -109,13 +112,13 @@ pub struct GitService {
             std::collections::BTreeSet<crate::util::paths::RelativePath>,
         >,
     >,
-    checkouts: Mutex<BTreeMap<RepoKey, BTreeMap<String, String>>>,
-    stale_worktrees:
-        Mutex<BTreeMap<RepoKey, std::collections::BTreeSet<crate::util::paths::RelativePath>>>,
+    checkouts: Mutex<linked::Held>,
+    stale_worktrees: Mutex<BTreeMap<RepoKey, std::collections::BTreeSet<PathBuf>>>,
     marks: Mutex<HashMap<RepoKey, marks::Marks>>,
     rechecks: Mutex<std::collections::HashSet<RepoKey>>,
-    kept_worktrees:
-        Mutex<BTreeMap<RepoKey, BTreeMap<crate::util::paths::RelativePath, marks::Kept>>>,
+    kept_worktrees: Mutex<BTreeMap<RepoKey, BTreeMap<String, marks::Kept>>>,
+    unplaced: Mutex<linked::Held>,
+    host: Option<Arc<dyn WorktreeHost>>,
     unlinked_worktrees: Mutex<HashMap<RepoKey, BTreeMap<String, marks::Unlinked>>>,
     sessions: Mutex<u64>,
     tasks: Mutex<Option<JoinSet<()>>>,
@@ -173,6 +176,8 @@ impl GitService {
             marks: Mutex::new(HashMap::new()),
             rechecks: Mutex::new(std::collections::HashSet::new()),
             kept_worktrees: Mutex::new(BTreeMap::new()),
+            unplaced: Mutex::new(BTreeMap::new()),
+            host: deps.host,
             unlinked_worktrees: Mutex::new(HashMap::new()),
             sessions: Mutex::new(0),
             tasks: Mutex::new(Some(JoinSet::new())),

@@ -422,4 +422,43 @@ echo "after the restart" >"$tmp/work-a/place/last.txt"
 wait_until 30 cmp -s "$tmp/work-a/place/last.txt" "$tmp/work-b/kept/last.txt" || fail "B forgot where the folder is after a restart"
 step "journey 5 ok"
 
+step "journey 6: worktrees outside the folder follow, and go only when git drops them"
+code_a="$home_a/docs/moved"
+code_b="$home_b/docs/moved"
+trees_b="$home_b/worktrees/moved"
+wait_until 60 test -d "$code_a/.git" || fail "the renamed repository did not reach A"
+wait_until 60 git -C "$code_a" rev-parse -q --verify main >/dev/null || fail "the renamed repository on A has no main branch"
+git -C "$code_a" worktree add -q -b agent "$(native "$tmp/work-a/agent")" main
+wait_until 60 test -f "$trees_b/agent/.git" || fail "the worktree outside the folder did not reach B"
+wait_until 30 cmp -s "$tmp/work-a/agent/file.txt" "$trees_b/agent/file.txt" || fail "the files of the worktree outside the folder did not reach B"
+printf 'agent work\n' >"$tmp/work-a/agent/work.txt"
+wait_until 30 cmp -s "$tmp/work-a/agent/work.txt" "$trees_b/agent/work.txt" || fail "an uncommitted file in the worktree did not reach B"
+git -C "$tmp/work-a/agent" add .
+git -C "$tmp/work-a/agent" commit -q -m agent
+agent_level() {
+  [ "$(git -C "$tmp/work-a/agent" rev-parse HEAD)" = "$(git -C "$trees_b/agent" rev-parse HEAD)" ] &&
+    [ -z "$(git -C "$tmp/work-a/agent" status --porcelain)" ] &&
+    [ -z "$(git -C "$trees_b/agent" status --porcelain)" ]
+}
+wait_until 30 agent_level || fail "the commit in the worktree did not reach B clean: $(git -C "$trees_b/agent" status --porcelain)"
+printf 'from B\n' >>"$trees_b/agent/work.txt"
+git -C "$trees_b/agent" commit -q -a -m back
+wait_until 30 agent_level || fail "the commit made in the worktree on B did not reach A clean"
+mv "$trees_b/agent" "$tmp/work-b/agent-away"
+printf 'while away\n' >"$tmp/work-a/agent/away.txt"
+git -C "$tmp/work-a/agent" add .
+git -C "$tmp/work-a/agent" commit -q -m away
+sleep 8
+[ -f "$tmp/work-a/agent/work.txt" ] || fail "moving the worktree away on B deleted files on A"
+mv "$tmp/work-b/agent-away" "$trees_b/agent"
+wait_until 30 cmp -s "$tmp/work-a/agent/away.txt" "$trees_b/agent/away.txt" || fail "the worktree on B did not resume when it came back"
+wait_until 90 agent_level || fail "the commit made while the worktree was away left B behind or modified: $(git -C "$trees_b/agent" status --porcelain)"
+git -C "$code_a" worktree remove --force "$(native "$tmp/work-a/agent")"
+agent_gone() {
+  [ ! -e "$trees_b/agent" ] && ! git -C "$code_b" worktree list | grep -q agent
+}
+wait_until 60 agent_gone || fail "the removed worktree is still on B: $(ls -A "$trees_b/agent")"
+[ ! -e "$tmp/work-a/agent" ] || fail "the removed worktree came back on A"
+step "journey 6 ok"
+
 step "all journeys passed"

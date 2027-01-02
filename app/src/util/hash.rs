@@ -24,6 +24,15 @@ pub struct HashedFile {
     pub sig: Option<FileSignature>,
 }
 
+pub fn hash_parts(parts: &[&[u8]]) -> ContentHash {
+    let mut hasher = Hasher::new();
+    for part in parts {
+        hasher.update(&(part.len() as u64).to_le_bytes());
+        hasher.update(part);
+    }
+    *hasher.finalize().as_bytes()
+}
+
 pub async fn compute_hash(path: &Path) -> io::Result<HashedFile> {
     let owned = path.to_path_buf();
     tokio::task::spawn_blocking(move || compute_hash_blocking(&owned))

@@ -138,6 +138,10 @@ pub trait FolderExchange: Send + Sync {
         incremental: bool,
     ) -> mpsc::Receiver<IndexBatch>;
     async fn forward_batch(&self, peer: &DeviceId, batch: IndexBatch) -> Applied;
+    fn is_worktree(&self, folder: FolderId) -> bool {
+        let _ = folder;
+        false
+    }
     async fn entry(&self, peer: &DeviceId, folder: FolderId) -> Option<FolderState> {
         let _ = (peer, folder);
         None

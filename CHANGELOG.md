@@ -25,8 +25,10 @@ Core v1 reworks the daemon end to end. The notes below cover the merged rework P
 - Git sync on Windows: commits, branches and linked worktrees follow to and from a Windows device with git 2.48 or newer.
 - The Repositories section names a connected device that cannot sync git, and a repository without a commit says so. A fetch that keeps failing shows as a folder warning.
 - Folders sync where they are: give **Add** a path, or run `synche share` in the folder. The other device chooses where its copy goes. Before, every folder had to be inside the home folder.
+- Worktrees sync wherever they are, also outside the synced folder and in directories that `.gitignore` excludes. Other devices put them in `worktrees/<repository>/<name>` in their home folder.
 
 ### Changed
+- Devices on an earlier build cannot connect to this one. Update all your devices together.
 - Adding a folder needs sign-in from another device or account.
 - Removing a linked worktree on one device removes it on the others. A device that still has files there that do not sync, or unfinished git work, keeps its copy and says why.
 - Synche stops in under a second. It could take 15 s or more while a folder was syncing or a device had just disconnected.

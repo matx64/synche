@@ -120,8 +120,8 @@ export function folderStatus(folder, conflicts, online) {
   return { tone: "plain", text: "Up to date" };
 }
 
-function listLink({ href, iconName, name, meta, side, selected }) {
-  return `<a class="list-row" href="#${e(href)}"${selected ? ' aria-current="true"' : ""}>
+function listLink({ href, iconName, name, meta, side, selected, nested }) {
+  return `<a class="list-row${nested ? " list-row-nested" : ""}" href="#${e(href)}"${selected ? ' aria-current="true"' : ""}>
     ${icon(iconName)}
     <span class="list-main"><strong>${e(name)}</strong>${meta}</span>
     <span class="list-side">${e(side)}</span>
@@ -204,17 +204,28 @@ export function shareChoices(devices) {
     .join("");
 }
 
+export function ownFolders(folders) {
+  return folders.filter((folder) => !folder.worktree_of);
+}
+
 export function folderList({ folders, offers, devices, conflicts, selected }) {
   const online = onlineSet(devices);
-  const rows = folders.map((folder) => {
+  const ordered = ownFolders(folders).flatMap((folder) => [
+    folder,
+    ...folders.filter((row) => row.worktree_of === folder.id),
+  ]);
+  const rows = ordered.map((folder) => {
     const { tone, text } = folderStatus(folder, conflicts, online);
+    const nested = Boolean(folder.worktree_of);
+    const shared = folder.shares.length ? plural(folder.shares.length + 1, "device") : "not shared";
     return listLink({
       href: `folders/${folder.id}`,
-      iconName: "folder",
+      iconName: nested ? "branch" : "folder",
       name: folder.name,
       meta: status(tone, text),
-      side: folder.shares.length ? plural(folder.shares.length + 1, "device") : "not shared",
+      side: nested ? "worktree" : shared,
       selected: folder.id === selected,
+      nested,
     });
   });
   const offered = offers.map((offer) => offerRow(offer, devices));
@@ -262,7 +273,7 @@ function shareRow(share, folder, devices) {
     ${addrCell(device?.addr)}
     <span class="mono cell-id" title="${e(share.id)}">${e(shortId(share.id))}</span>
     ${device ? deviceStatus(device) : status("muted", "not paired")}
-    <button class="icon-btn" data-action="unshare-folder" data-folder-id="${e(folder.id)}" data-device-id="${e(share.id)}" aria-label="Stop sharing with ${e(name)}" title="Stop sharing" type="button">${icon("x")}</button>
+    ${folder.worktree_of ? '<span class="icon-btn" aria-hidden="true"></span>' : `<button class="icon-btn" data-action="unshare-folder" data-folder-id="${e(folder.id)}" data-device-id="${e(share.id)}" aria-label="Stop sharing with ${e(name)}" title="Stop sharing" type="button">${icon("x")}</button>`}
   </div>`;
 }
 
@@ -305,13 +316,23 @@ function stateBanner(folder) {
   );
 }
 
-export function folderDetail({ folder, devices, conflicts, info, errors }) {
+function worktreeNote(folder, folders) {
+  const parent = folders.find((row) => row.id === folder.worktree_of);
+  if (!parent) return "";
+  return notice(
+    "muted",
+    "branch",
+    `<span>A worktree of a repository in <a href="#folders/${e(parent.id)}">${e(parent.name)}</a>. It syncs with the same devices as that folder.</span>`,
+  );
+}
+
+export function folderDetail({ folder, folders, devices, conflicts, info, errors }) {
   const own = conflicts.filter((row) => row.folder_id === folder.id);
   const rows = activityRows(folder);
   const repos = folder.repos || [];
-  const canShare = devices.some(
-    (device) => !folder.shares.some((share) => share.id === device.id),
-  );
+  const canShare =
+    !folder.worktree_of &&
+    devices.some((device) => !folder.shares.some((share) => share.id === device.id));
   const self = `<div class="table-row device-row">
     ${icon("laptop")}
     <strong class="grow">${e(info?.device_name)}</strong>
@@ -325,13 +346,14 @@ export function folderDetail({ folder, devices, conflicts, info, errors }) {
     : "";
   return `${detailHead({
     back: "folders",
-    tile: "folder",
+    tile: folder.worktree_of ? "branch" : "folder",
     title: folder.name,
     subtitle: folder.path ?? "",
     actions: `<button class="icon-btn" data-action="rescan-folder" data-folder-id="${e(folder.id)}" aria-label="Rescan ${e(folder.name)}" title="Rescan" type="button">${icon("refresh")}</button>
-      <button class="btn btn-danger-soft" data-action="remove-folder" data-folder-id="${e(folder.id)}" data-folder-name="${e(folder.name)}" type="button">${icon("x")}Stop syncing</button>`,
+      <button class="btn btn-danger-soft" data-action="remove-folder" data-folder-id="${e(folder.id)}" data-folder-name="${e(folder.name)}" data-worktree="${folder.worktree_of ? "true" : "false"}" type="button">${icon("x")}Stop syncing</button>`,
   })}
   <div class="detail-body">
+    ${worktreeNote(folder, folders)}
     ${stateBanner(folder)}
     ${folder.warning ? notice("muted", "alert", e(folder.warning)) : ""}
     ${transferBanner(folder)}
@@ -497,7 +519,9 @@ const PATH_TEXT = {
 
 export function deviceDetail({ device, folders, conflicts, devices }) {
   const online = onlineSet(devices);
-  const shared = folders.filter((folder) => folder.shares.some((share) => share.id === device.id));
+  const shared = ownFolders(folders).filter((folder) =>
+    folder.shares.some((share) => share.id === device.id),
+  );
   const rows = shared.map((folder) => {
     const { tone, text } = folderStatus(folder, conflicts, online);
     return `<a class="table-row" href="#folders/${e(folder.id)}">${icon("folder")}<strong class="grow">${e(folder.name)}</strong>${status(tone, text)}</a>`;

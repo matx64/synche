@@ -1,8 +1,8 @@
 use crate::folder::FolderRegistry;
 use crate::git::GitCapability;
 use crate::git::service::{
-    Backoff, FOLLOW_GRACE, GitDeps, GitService, LOCK_RETRY_DELAYS, NEEDS_POLL, current_binary,
-    socket_path,
+    Backoff, FOLLOW_GRACE, GitDeps, GitService, LOCK_RETRY_DELAYS, NEEDS_POLL, WorktreeHost,
+    current_binary, socket_path,
 };
 use crate::identity::TrustStore;
 use crate::model::DeviceId;
@@ -24,6 +24,7 @@ impl GitTransport {
         registry: &Arc<FolderRegistry>,
         store: &Arc<Store>,
         trust: &Arc<TrustStore>,
+        host: Arc<dyn WorktreeHost>,
     ) -> Self {
         if !capability.supported() {
             return Self {
@@ -46,6 +47,7 @@ impl GitTransport {
                 grace: FOLLOW_GRACE,
                 needs_poll: NEEDS_POLL,
                 lock_retries: LOCK_RETRY_DELAYS.to_vec(),
+                host: Some(host),
             })
         });
         match started {

@@ -12,8 +12,8 @@ use crate::net::codec::{
 use crate::net::git_port::GitPeer;
 use crate::net::link::Link;
 use crate::net::messages::{
-    CAP_GIT, Close, FolderState, Folders, Head, Hello, IndexBatch, ObjectFormat, Replicas,
-    RepoState,
+    CAP_GIT, Close, FolderState, Folders, Head, Hello, IndexBatch, ObjectFormat, PROTOCOL_VERSION,
+    Replicas, RepoState,
 };
 use crate::net::session::{Applied, PullError, STREAM_FILE, STREAM_GIT, STREAM_PING, pull};
 use crate::net::sim::{Sabotage, SimLink, pair};
@@ -163,6 +163,8 @@ async fn git_capability(remote: DeviceId) {
                         head: Head::Unborn("main".to_string()),
                         head_stamp: (0, DeviceId::from_bytes([0; 32])),
                         worktrees: Vec::new(),
+                        linked: Vec::new(),
+                        unlinked: Vec::new(),
                         marks: Vec::new(),
                         refs: [0; 32],
                     };
@@ -187,12 +189,12 @@ async fn test_wire_session() {
         let node = test_node().await;
         let (mut peer, session, _link, _folders, _files) = open_session(&node, remote).await;
         let mut hello = hello_for("raw-peer", fresh_instance().expect("instance id"));
-        hello.protocol = 2;
+        hello.protocol = PROTOCOL_VERSION + 1;
         peer.send_hello(&hello).await;
         assert_eq!(
             peer.read_to_close().await,
             Some(Close::ProtocolError),
-            "Hello.protocol = 2"
+            "a newer Hello.protocol"
         );
         let end = expect_end(session).await;
         assert_eq!(end.sent, Some(Close::ProtocolError));
@@ -1208,6 +1210,7 @@ async fn test_wire_session() {
             epoch: 1,
             restart: false,
             paused: false,
+            worktree: false,
         };
         peer.send_folders(&Folders {
             folders: vec![entry],

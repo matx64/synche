@@ -8,6 +8,7 @@ import {
   folderDetail,
   folderList,
   folderStatus,
+  ownFolders,
   onlineSet,
   plural,
   selfDetail,
@@ -154,7 +155,7 @@ function renderSidebar() {
     : cache.devices.length
       ? `${plural(online, 'peer')} online`
       : 'Pair one to start';
-  setCount('folders', cache.folders.length, 'plain');
+  setCount('folders', ownFolders(cache.folders).length, 'plain');
   setCount('devices', cache.pending.length || cache.devices.length, cache.pending.length ? 'sync' : 'plain');
   setCount('conflicts', cache.conflicts.length, 'conflict');
   byId('own-name').textContent = info.device_name;
@@ -309,7 +310,10 @@ export const refreshDevices = loader('/api/devices', 'Could not load devices.', 
 });
 
 export const refreshFolders = loader('/api/folders', 'Could not load folders.', (data) => {
-  cache.folders = (data.folders || []).sort((a, b) => a.name.localeCompare(b.name));
+  cache.folders = (data.folders || []).sort(
+    (a, b) =>
+      Boolean(a.worktree_of) - Boolean(b.worktree_of) || a.name.localeCompare(b.name),
+  );
   cache.offers = data.offers || [];
   loadFolderErrors();
 });
@@ -906,7 +910,10 @@ async function runAction(btn) {
     case 'remove-folder':
       openConfirm({
         title: 'Stop syncing folder',
-        text: `Stop syncing ${ds.folderName}? The folder is removed from Synche; files on disk are not deleted.`,
+        text:
+          ds.worktree === 'true'
+            ? `Stop syncing the worktree ${ds.folderName}? Every device keeps its copy. You can publish it again from its repository's folder.`
+            : `Stop syncing ${ds.folderName}? The folder is removed from Synche; files on disk are not deleted.`,
         label: 'Stop syncing',
         run: () => deleteFolder(ds.folderId),
       });

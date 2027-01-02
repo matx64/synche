@@ -94,6 +94,22 @@ impl IgnoreRules {
         self.decide(root, rel, is_dir, cache).is_ignored()
     }
 
+    pub fn only_git_ignores(
+        &self,
+        root: &Path,
+        rel: &RelativePath,
+        is_dir: bool,
+        cache: &mut ChainCache,
+    ) -> bool {
+        self.is_ignored(root, rel, is_dir, cache)
+            && !super::is_permanently_excluded(rel)
+            && !crate::git::within_boundary(root, rel, is_dir, &mut cache.boundaries)
+            && ignore_test_path(rel).is_some_and(|path| {
+                let abs = root.join(path.as_str());
+                self.chain_decision(root, &abs, is_dir, cache, SYNCHENAME, true) != Decision::Ignore
+            })
+    }
+
     pub fn decide(
         &self,
         root: &Path,
