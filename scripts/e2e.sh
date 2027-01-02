@@ -415,11 +415,6 @@ sleep 3
 [ -f "$tmp/work-a/place/old.txt" ] || fail "moving the folder away on B deleted files on A"
 mv "$tmp/work-b/away" "$tmp/work-b/kept"
 wait_until 30 cmp -s "$tmp/work-a/place/new.txt" "$tmp/work-b/kept/new.txt" || fail "the folder on B did not resume when it came back"
-stop_instance "$pid_b"
-pid_b=""
-start_b
-echo "after the restart" >"$tmp/work-a/place/last.txt"
-wait_until 30 cmp -s "$tmp/work-a/place/last.txt" "$tmp/work-b/kept/last.txt" || fail "B forgot where the folder is after a restart"
 step "journey 5 ok"
 
 step "journey 6: worktrees outside the folder follow, and go only when git drops them"
@@ -460,5 +455,13 @@ agent_gone() {
 wait_until 60 agent_gone || fail "the removed worktree is still on B: $(ls -A "$trees_b/agent")"
 [ ! -e "$tmp/work-a/agent" ] || fail "the removed worktree came back on A"
 step "journey 6 ok"
+
+step "journey 7: a folder outside the home folder is found again after a restart"
+stop_instance "$pid_b"
+pid_b=""
+start_b
+echo "after the restart" >"$tmp/work-a/place/last.txt"
+wait_until 30 cmp -s "$tmp/work-a/place/last.txt" "$tmp/work-b/kept/last.txt" || fail "B forgot where the folder is after a restart"
+step "journey 7 ok"
 
 step "all journeys passed"
