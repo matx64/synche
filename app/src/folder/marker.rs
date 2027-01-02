@@ -7,6 +7,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub(crate) const ROOT_MISSING: &str = "root missing";
 pub const MARKER_DIR: &str = ".synche";
 pub const MARKER_FILE: &str = "folder.toml";
 
@@ -117,6 +118,7 @@ pub fn decide(
     marker: MarkerState,
     root_stat: Option<StatInfo>,
     restore_pending: bool,
+    root_returned: bool,
 ) -> StartDecision {
     let store_generation = row.as_ref().map(|r| r.generation).unwrap_or(0);
     match (marker, row) {
@@ -130,7 +132,7 @@ pub fn decide(
                     bump_generation: store_generation + 1,
                 };
             }
-            decide_generation(&row, &marker, root_stat, restore_pending)
+            decide_generation(&row, &marker, root_stat, restore_pending, root_returned)
         }
         (MarkerState::Present(marker), None) => match marker.folder_id() {
             Some(id) if id == spec.folder_id => StartDecision::Readopt {
@@ -141,13 +143,13 @@ pub fn decide(
         },
         (MarkerState::Missing, Some(_)) => match root_exists_non_empty(root) {
             Some(true) => StartDecision::Pause("marker missing"),
-            _ => StartDecision::Pause("root missing"),
+            _ => StartDecision::Pause(ROOT_MISSING),
         },
         (MarkerState::Missing, None) => {
             if root_stat.is_some() {
                 StartDecision::AdoptExistingDirectory
             } else {
-                StartDecision::Pause("root missing")
+                StartDecision::Pause(ROOT_MISSING)
             }
         }
     }
@@ -158,6 +160,7 @@ fn decide_generation(
     marker: &Marker,
     root_stat: Option<StatInfo>,
     restore_pending: bool,
+    root_returned: bool,
 ) -> StartDecision {
     let store_generation = row.generation;
     let marker_generation = marker.generation;
@@ -185,7 +188,7 @@ fn decide_generation(
         Some(stat) => row.root_dev != 0 && row.root_dev != stat.dev,
         None => false,
     };
-    if dev_changed {
+    if dev_changed || root_returned {
         return StartDecision::Scan {
             bump_generation: store_generation + 1,
             rotate_index_id: false,
@@ -239,12 +242,14 @@ pub async fn adopt_after_confirmation(
     store: &Store,
     root: &Path,
     spec: &crate::folder::FolderSpec,
+    pinned: Option<&str>,
 ) -> Result<(u128, u64), StoreError> {
     let adoption_id = random_u128().ok_or(StoreError::Entropy)?;
     let index_id = random_u64().ok_or(StoreError::Entropy)?;
     write(root, &Marker::new(spec.folder_id, adoption_id, 0)).map_err(StoreError::Io)?;
     let mut tx = store.begin_folder_tx(spec.folder_id).await?;
     tx.ensure_folder_row(&spec.name).await?;
+    tx.set_folder_root(pinned).await?;
     tx.replace_folder_identity(adoption_id, index_id).await?;
     tx.set_folder_flags(false, None, None, Some(index_id))
         .await?;

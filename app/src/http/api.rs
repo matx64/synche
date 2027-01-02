@@ -12,7 +12,8 @@ use crate::http::sse::SseEvent;
 use crate::identity::{TrustError, TrustStore};
 use crate::model::DeviceId;
 use crate::net::registry::SessionSet;
-use crate::supervisor::{self, SupCommand};
+use crate::supervisor::place::{check_home, expand_user, root_of, validate_folder_name};
+use crate::supervisor::{self, Location, SupCommand};
 use crate::util::paths::{RelativePath, device_id_from_text, device_id_text};
 use crate::util::sync::MutexExt;
 use axum::{
@@ -103,7 +104,7 @@ pub fn routes(state: Arc<HttpState>) -> Router {
         .route("/api/info", get(info))
         .route("/api/events", get(events))
         .route("/api/devices", get(devices))
-        .route("/api/folders", get(folders).post(create_folder))
+        .route("/api/folders", get(folders))
         .route("/api/folders/{id}/rescan", post(rescan_folder))
         .route("/api/folders/{id}/errors", get(folder_errors))
         .route("/api/conflicts", get(conflicts))
@@ -115,6 +116,8 @@ pub fn routes(state: Arc<HttpState>) -> Router {
         .route("/api/devices/{id}/accept", post(accept_device))
         .route("/api/devices/{id}/reject", post(reject_device))
         .route("/api/devices/{id}", delete(revoke_device))
+        .route("/api/folders", post(create_folder))
+        .route("/api/directories", post(directories))
         .route("/api/folders/{id}", delete(delete_folder))
         .route("/api/folders/{id}/share", post(share_folder))
         .route("/api/folders/{id}/unshare", post(unshare_folder))
@@ -416,6 +419,8 @@ async fn folders(State(state): State<Arc<HttpState>>) -> Response {
         Ok(rows) => rows,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, "store", &e.to_string()),
     };
+    let home = state.trust.settings().await.home_path;
+    let real_home = crate::util::paths::real_path(&home).unwrap_or_else(|_| home.clone());
     let mut out = Vec::new();
     for row in rows {
         let id = row.folder_id;
@@ -427,6 +432,13 @@ async fn folders(State(state): State<Arc<HttpState>>) -> Response {
         };
         let mut view = folder_state_view(&state, id, row.name.clone(), state_text);
         let counts = state.store.folder_counts(id).await.unwrap_or_default();
+        if let Ok(root) = root_of(&state.store, &home, &row).await {
+            view["path"] = json!(home_text(&root));
+            view["root"] = json!(match root.strip_prefix(&home) {
+                Ok(inner) => real_home.join(inner),
+                Err(_) => root,
+            });
+        }
         view["items"] = json!(counts.items);
         view["needs"] = json!(counts.needs);
         view["pending"] = json!(counts.pending);
@@ -569,6 +581,9 @@ async fn folders(State(state): State<Arc<HttpState>>) -> Response {
             json!({
                 "id": format!("{:x}", offer.folder_id),
                 "name": offer.name_hint,
+                "path": validate_folder_name(&offer.name_hint)
+                    .ok()
+                    .map(|name| home_text(&home.join(name))),
                 "from": device_id_text(offer.from),
             })
         })
@@ -577,21 +592,70 @@ async fn folders(State(state): State<Arc<HttpState>>) -> Response {
 }
 
 #[derive(Deserialize)]
-struct NameBody {
-    name: String,
+struct PlaceBody {
+    name: Option<String>,
+    path: Option<String>,
+    merge_existing: Option<bool>,
+}
+
+impl PlaceBody {
+    fn location(&self) -> Option<Location> {
+        match (&self.path, &self.name) {
+            (Some(path), _) => Some(Location::At(path.into())),
+            (None, Some(name)) => Some(Location::InHome(name.clone())),
+            (None, None) => None,
+        }
+    }
+}
+
+const MAX_DIRECTORIES: usize = 50;
+
+#[derive(Deserialize)]
+struct DirectoriesQuery {
+    path: String,
+}
+
+async fn directories(Json(query): Json<DirectoriesQuery>) -> Response {
+    let found = tokio::task::spawn_blocking(move || matching_directories(&query.path)).await;
+    ok_json(json!({ "directories": found.unwrap_or_default() }))
+}
+
+fn matching_directories(typed: &str) -> Vec<String> {
+    let Some(split) = typed.rfind(std::path::is_separator) else {
+        return Vec::new();
+    };
+    let (base, prefix) = typed.split_at(split + 1);
+    let parent = expand_user(std::path::Path::new(base));
+    if !parent.is_absolute() {
+        return Vec::new();
+    }
+    let prefix = prefix.to_lowercase();
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| name.to_lowercase().starts_with(&prefix))
+        .filter(|name| prefix.starts_with('.') || !name.starts_with('.'))
+        .collect();
+    names.sort_unstable();
+    names.truncate(MAX_DIRECTORIES);
+    names.iter().map(|name| format!("{base}{name}")).collect()
 }
 
 async fn create_folder(
     State(state): State<Arc<HttpState>>,
-    Json(body): Json<NameBody>,
+    Json(body): Json<PlaceBody>,
 ) -> Response {
+    let Some(location) = body.location() else {
+        return bad_request("give a name or a path");
+    };
     let (done, answer) = tokio::sync::oneshot::channel();
     if state
         .control
-        .send(SupCommand::CreateFolder {
-            name: body.name,
-            done,
-        })
+        .send(SupCommand::CreateFolder { location, done })
         .await
         .is_err()
     {
@@ -689,12 +753,6 @@ async fn unshare_folder(
 }
 
 #[derive(Deserialize)]
-struct AcceptOfferBody {
-    name: String,
-    merge_existing: Option<bool>,
-}
-
-#[derive(Deserialize)]
 struct LocalWorktreeBody {
     path: String,
     local: bool,
@@ -737,8 +795,11 @@ async fn set_local_worktree(
 async fn accept_offer(
     State(state): State<Arc<HttpState>>,
     Path(id): Path<String>,
-    Json(body): Json<AcceptOfferBody>,
+    Json(body): Json<PlaceBody>,
 ) -> Response {
+    let Some(location) = body.location() else {
+        return bad_request("give a name or a path");
+    };
     let Some(folder) = parse_folder_id(&id) else {
         return bad_request("id is not a folder id");
     };
@@ -753,7 +814,7 @@ async fn accept_offer(
         .control
         .send(SupCommand::AcceptOffer {
             folder,
-            name: body.name,
+            location,
             merge_existing: body.merge_existing.unwrap_or(false),
             from,
             done,
@@ -1020,15 +1081,22 @@ async fn update_settings(
     let Ok(relays) = body.relays.as_deref().map(RelayChoice::parse).transpose() else {
         return bad_request("relays must be \"off\", \"n0\" or a relay URL");
     };
-    if let Some(home_path) = &body.home_path
-        && !std::path::Path::new(home_path).is_dir()
-    {
-        return bad_request("home_path must be an existing directory");
+    let home_path = body
+        .home_path
+        .as_deref()
+        .map(|typed| expand_user(std::path::Path::new(typed)));
+    if let Some(home_path) = &home_path {
+        if !home_path.is_dir() {
+            return bad_request(&format!("{} is not a directory", home_path.display()));
+        }
+        if let Err(message) = check_home(&state.store, home_path).await {
+            return bad_request(&message);
+        }
     }
     let mut changed: Vec<String> = Vec::new();
     let apply = |doc: &mut crate::config::ConfigDoc| {
-        if let Some(home_path) = &body.home_path {
-            doc.set_home_path(&std::path::PathBuf::from(home_path));
+        if let Some(home_path) = &home_path {
+            doc.set_home_path(home_path);
             changed.push("home_path".to_string());
         }
         if let Some(choice) = relays {
@@ -1051,12 +1119,12 @@ async fn update_settings(
     if let Some(auto) = body.tailscale_auto_approve {
         state.trust.set_auto_approve(auto);
     }
-    if let Some(home_path) = &body.home_path {
+    if let Some(home_path) = &home_path {
         let (done, answer) = tokio::sync::oneshot::channel();
         if state
             .control
             .send(SupCommand::ReloadHome {
-                path: std::path::PathBuf::from(home_path),
+                path: home_path.clone(),
                 done,
             })
             .await

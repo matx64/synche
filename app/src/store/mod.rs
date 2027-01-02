@@ -312,6 +312,7 @@ pub struct DeviceSeen {
     pub tailscale_id: Option<String>,
 }
 
+#[derive(Clone)]
 pub struct FolderRow {
     pub folder_id: FolderId,
     pub name: String,

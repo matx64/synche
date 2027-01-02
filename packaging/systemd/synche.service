@@ -11,9 +11,7 @@ Restart=always
 RestartSec=2
 
 NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=strict
-ReadWritePaths=%h %t
+ProtectSystem=full
 LockPersonality=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes

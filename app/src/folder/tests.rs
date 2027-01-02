@@ -880,6 +880,7 @@ fn run_t5_row(name: &str) {
                 "\u{202a}.git/config",
                 ".GIT\u{206f}",
                 ".Synche/folder.toml",
+                "inner/.synche/folder.toml",
                 ".syn\u{feff}che/folder.toml",
                 ".\u{17f}ynche/folder.toml",
             ] {
@@ -3236,6 +3237,7 @@ const T7_ROWS: &[&str] = &[
     "marker gone mid-walk stops before the next tombstone chunk",
     "hinted rescan of a missing file with the marker gone pauses",
     "dev change with equal generation runs restore mode",
+    "a root that comes back incomplete deletes nothing",
     "interrupted restore resumes in restore mode",
     "older backup marker re-adopts",
     "in-place restore re-adopts",
@@ -3506,6 +3508,49 @@ async fn run_t7_row(name: &str) {
             );
         })
         .await,
+        "a root that comes back incomplete deletes nothing" => Box::pin(async move {
+            let mut env = new_env("t7", true, vec![]).await;
+            for name in ["keep.txt", "late.txt"] {
+                let _ = env
+                    .seed_file(name, b"DATA", env.peer_version(1), env.peer, 1_000, false)
+                    .await;
+            }
+            let away = env.root.with_extension("away");
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            std::fs::rename(&env.root, &away).expect("root goes away");
+            env.actor.run_scan(None).await;
+            assert_eq!(env.actor.state.paused_reason(), Some(marker::ROOT_MISSING));
+            std::fs::create_dir(&env.root).expect("empty mount point");
+            env.actor.resume_returned_root().await;
+            assert!(env.actor.state.paused(), "an empty root must not resume");
+            marker::write(
+                &env.root,
+                &marker::read_via_path(&away)
+                    .ok()
+                    .and_then(|found| match found {
+                        marker::MarkerState::Present(marker) => Some(marker),
+                        _ => None,
+                    })
+                    .expect("marker"),
+            )
+            .expect("copied marker");
+            env.actor.root_retry_at = 0;
+            env.actor.resume_returned_root().await;
+            assert!(env.actor.state.paused(), "a copy in progress must not resume");
+            std::fs::remove_dir_all(&env.root).expect("mount point goes");
+            std::fs::remove_file(away.join("late.txt")).expect("not copied yet");
+            std::fs::rename(&away, &env.root).expect("root comes back");
+            env.actor.root_retry_at = 0;
+            env.actor.resume_returned_root().await;
+            assert!(!env.actor.state.paused(), "the returned root resumes");
+            assert!(env.actor.ctx.status().warning.is_none());
+            assert!(
+                env.stored_file("late.txt").await.is_none(),
+                "a file missing from a returned root is fetched again, not tombstoned"
+            );
+            assert!(!env.stored_file("keep.txt").await.expect("row").deleted);
+        })
+        .await,
         "interrupted restore resumes in restore mode" => Box::pin(async move {
             let mut env = new_env("t7", true, vec![]).await;
             let _ = env
@@ -3609,6 +3654,7 @@ async fn run_t7_row(name: &str) {
                 Some(env.row().await),
                 marker::read_via_path(&env.root).expect("marker"),
                 Some(super::sys::lstat(&env.root).expect("stat")),
+                false,
                 false,
             );
             assert!(
@@ -3888,6 +3934,7 @@ async fn run_t7_row(name: &str) {
                 Some(env.row().await),
                 marker::read_via_path(&env.root).expect("marker"),
                 Some(super::sys::lstat(&env.root).expect("stat")),
+                false,
                 false,
             );
             assert!(matches!(decision, StartDecision::Readopt { .. }));

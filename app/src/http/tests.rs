@@ -97,6 +97,7 @@ async fn test_http() -> TestHttp {
         start_watcher: false,
         mailbox: 64,
         crashed: Arc::new(StdMutex::new(Default::default())),
+        own_dirs: vec![data],
     };
     tokio::spawn(drain_commands(deps.clone(), command_rx));
     let state = Arc::new(HttpState {
@@ -732,6 +733,81 @@ async fn test_api_contract() {
             .expect("folder row")
             .is_some()
     );
+    let outside = env._dir.path().join("work");
+    for dir in [
+        "project/src",
+        "copy/.synche",
+        "other",
+        "repo/.git/hooks",
+        "repo/ignored",
+        "bare.git/objects",
+        "bare.git/refs",
+    ] {
+        std::fs::create_dir_all(outside.join(dir)).expect("outside dir");
+    }
+    std::fs::write(outside.join("project/keep.txt"), "mine").expect("existing file");
+    std::fs::write(outside.join("repo/.gitignore"), "ignored/\n").expect("gitignore");
+    std::fs::write(outside.join("bare.git/HEAD"), "ref: refs/heads/main\n").expect("bare HEAD");
+    let home = env._dir.path().join("home");
+    std::fs::copy(
+        home.join("docs/.synche/folder.toml"),
+        outside.join("copy/.synche/folder.toml"),
+    )
+    .expect("copied marker");
+    let unsigned = request_with(
+        Method2::Post,
+        "/api/folders",
+        "localhost:1",
+        json_body(&json!({"path": outside.join("other")})),
+        vec![("origin", "http://localhost:1".to_string())],
+    );
+    assert_eq!(
+        send(router, unsigned).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        send(
+            router,
+            request_with(
+                Method2::Post,
+                "/api/directories",
+                "localhost:1",
+                json_body(&json!({"path": "/"})),
+                vec![("origin", "http://localhost:1".to_string())],
+            )
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for (path, expected) in [
+        (outside.join("project"), StatusCode::CREATED),
+        (outside.join("project"), StatusCode::BAD_REQUEST),
+        (outside.join("project/src"), StatusCode::BAD_REQUEST),
+        (outside.clone(), StatusCode::BAD_REQUEST),
+        (outside.join("copy"), StatusCode::BAD_REQUEST),
+        (outside.join("missing"), StatusCode::BAD_REQUEST),
+        (outside.join("repo/.git"), StatusCode::BAD_REQUEST),
+        (outside.join("repo/.git/hooks"), StatusCode::BAD_REQUEST),
+        (outside.join("repo/ignored"), StatusCode::BAD_REQUEST),
+        (outside.join("bare.git"), StatusCode::BAD_REQUEST),
+        (home.join("docs/sub"), StatusCode::BAD_REQUEST),
+        (home.clone(), StatusCode::BAD_REQUEST),
+        (env._dir.path().join("data"), StatusCode::BAD_REQUEST),
+        ("work/other".into(), StatusCode::BAD_REQUEST),
+    ] {
+        let body = json!({ "path": path });
+        let answer = send(
+            router,
+            json_request(Method2::Post, "/api/folders", &body, token_header()),
+        )
+        .await;
+        assert_eq!(answer.status(), expected, "{}", path.display());
+    }
+    assert_eq!(
+        std::fs::read_to_string(outside.join("project/keep.txt")).expect("kept file"),
+        "mine"
+    );
     let share = send(
         router,
         json_request(
@@ -785,7 +861,7 @@ async fn test_api_contract() {
         json_request(
             Method2::Post,
             &format!("/api/folders/{offered_id:x}/accept"),
-            &json!({"name": "from-peer"}),
+            &json!({"path": outside.join("other/from-peer")}),
             token_header(),
         ),
     )
@@ -801,6 +877,7 @@ async fn test_api_contract() {
     );
     let offered_ctx = env.state.registry.get(offered_id).expect("accepted ctx");
     assert!(offered_ctx.shared(&offerer_id));
+    assert!(offered_ctx.root.ends_with("work/other/from-peer"));
     assert!(env.state.offers.list().is_empty());
     let listed = body_json(send(router, get("/api/folders", "localhost:1")).await).await;
     assert!(
@@ -912,7 +989,7 @@ async fn test_api_contract() {
             .await
             .expect("folders after reload")
             .len(),
-        2
+        3
     );
     let noop = send(
         router,
@@ -975,7 +1052,7 @@ async fn test_api_contract() {
             .await
             .expect("folders after no-op")
             .len(),
-        2
+        3
     );
     let page = send(router, get("/", "localhost:1")).await;
     assert_eq!(page.status(), StatusCode::OK, "the shell renders");

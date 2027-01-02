@@ -38,10 +38,13 @@ impl FolderActor {
     pub(crate) async fn guard(&mut self, root: &DirHandle) -> GuardResult {
         let fd_stat = match root.stat() {
             Ok(stat) => stat,
-            Err(_) => return GuardResult::Paused("root missing"),
+            Err(_) => return GuardResult::Paused(marker::ROOT_MISSING),
         };
         match lstat(&self.ctx.root) {
             Ok(path_stat) if path_stat.dev == fd_stat.dev && path_stat.ino == fd_stat.ino => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return GuardResult::Paused(marker::ROOT_MISSING);
+            }
             _ => return GuardResult::Paused("root replaced"),
         }
         let marker_state = match marker::read_through(root) {
@@ -60,6 +63,7 @@ impl FolderActor {
             marker_state,
             Some(fd_stat),
             self.restore_mode,
+            self.root_returned,
         );
         match decision {
             StartDecision::Scan {
@@ -89,6 +93,7 @@ impl FolderActor {
                     self.scan_due = true;
                     self.restore_mode = true;
                 }
+                self.root_returned = false;
                 GuardResult::Proceed
             }
             StartDecision::Readopt {
@@ -99,6 +104,7 @@ impl FolderActor {
                     return GuardResult::Failed(e);
                 }
                 tracing::info!("folder re-adopted: {reason}");
+                self.root_returned = false;
                 GuardResult::Proceed
             }
             StartDecision::AdoptExistingDirectory => {
@@ -191,7 +197,7 @@ impl FolderActor {
         let root = match DirHandle::open_root(&self.ctx.root) {
             Ok(root) => root,
             Err(_) => {
-                self.pause("root missing").await;
+                self.pause(marker::ROOT_MISSING).await;
                 return BatchGuard::Refuse;
             }
         };
@@ -222,10 +228,13 @@ impl FolderActor {
         snapshot: &MarkerState,
     ) -> GuardResult {
         let Ok(fd_stat) = root.stat() else {
-            return GuardResult::Paused("root missing");
+            return GuardResult::Paused(marker::ROOT_MISSING);
         };
         match lstat(&self.ctx.root) {
             Ok(path_stat) if path_stat.dev == fd_stat.dev && path_stat.ino == fd_stat.ino => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return GuardResult::Paused(marker::ROOT_MISSING);
+            }
             _ => return GuardResult::Paused("root replaced"),
         }
         let current = match marker::read_through(root) {
@@ -242,7 +251,7 @@ impl FolderActor {
         let root = match DirHandle::open_root(&self.ctx.root) {
             Ok(root) => root,
             Err(_) => {
-                self.pause("root missing").await;
+                self.pause(marker::ROOT_MISSING).await;
                 return;
             }
         };
@@ -269,7 +278,7 @@ impl FolderActor {
         let root_dev = match root.stat() {
             Ok(stat) => stat.dev,
             Err(_) => {
-                self.pause("root missing").await;
+                self.pause(marker::ROOT_MISSING).await;
                 return;
             }
         };

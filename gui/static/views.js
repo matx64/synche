@@ -147,7 +147,7 @@ export function offerRow(offer, devices) {
     iconName: "folder",
     name: offer.name,
     meta: `on ${e(fromName)}`,
-    actions: `<button class="btn btn-sync" data-action="accept-offer" data-folder-id="${e(offer.id)}" data-offer-name="${e(offer.name)}" data-offer-from="${e(fromName)}" type="button">${icon("plus")}Sync</button>`,
+    actions: `<button class="btn btn-sync" data-action="accept-offer" data-folder-id="${e(offer.id)}" data-offer-name="${e(offer.name)}" data-offer-path="${e(offer.path ?? "")}" data-offer-from="${e(fromName)}" type="button">${icon("plus")}Sync</button>`,
   });
 }
 
@@ -305,10 +305,8 @@ function stateBanner(folder) {
   );
 }
 
-export function folderDetail({ folder, devices, conflicts, info, settings, errors }) {
+export function folderDetail({ folder, devices, conflicts, info, errors }) {
   const own = conflicts.filter((row) => row.folder_id === folder.id);
-  const home = settings ? settings.home_text : "";
-  const separator = home.includes("\\") ? "\\" : "/";
   const rows = activityRows(folder);
   const repos = folder.repos || [];
   const canShare = devices.some(
@@ -329,7 +327,7 @@ export function folderDetail({ folder, devices, conflicts, info, settings, error
     back: "folders",
     tile: "folder",
     title: folder.name,
-    subtitle: home ? `${home}${separator}${folder.name}` : "",
+    subtitle: folder.path ?? "",
     actions: `<button class="icon-btn" data-action="rescan-folder" data-folder-id="${e(folder.id)}" aria-label="Rescan ${e(folder.name)}" title="Rescan" type="button">${icon("refresh")}</button>
       <button class="btn btn-danger-soft" data-action="remove-folder" data-folder-id="${e(folder.id)}" data-folder-name="${e(folder.name)}" type="button">${icon("x")}Stop syncing</button>`,
   })}

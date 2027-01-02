@@ -44,6 +44,15 @@ function httpErrorMessage(response, statusMessages) {
   return `HTTP ${response.status}: ${reason}`;
 }
 
+async function serverMessage(response) {
+  try {
+    const { message } = await response.json();
+    return message ? `${message[0].toUpperCase()}${message.slice(1)}.` : null;
+  } catch (err) {
+    return null;
+  }
+}
+
 export function clearInlineError(inlineError) {
   if (!inlineError) {
     return;
@@ -137,7 +146,7 @@ export function showApiError(message, inlineError) {
 export async function requestApi(
   url,
   options = {},
-  { expectedStatus = null, inlineError = null, statusMessages = {} } = {},
+  { expectedStatus = null, inlineError = null, statusMessages = {}, explained = [] } = {},
 ) {
   clearInlineError(inlineError);
 
@@ -160,7 +169,8 @@ export async function requestApi(
     const signInNeeded = response.status === 401 && !statusMessages?.[401];
     const message = signInNeeded
       ? DEFAULT_STATUS_MESSAGES[401]
-      : httpErrorMessage(response, statusMessages);
+      : ((explained.includes(response.status) && (await serverMessage(response))) ||
+        httpErrorMessage(response, statusMessages));
     if (signInNeeded) {
       showInlineError(message, inlineError);
       document.dispatchEvent(new Event(SIGN_IN_NEEDED));

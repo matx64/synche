@@ -359,6 +359,22 @@ impl FolderTx {
         Ok(())
     }
 
+    pub async fn set_folder_root(&mut self, path: Option<&str>) -> Result<(), StoreError> {
+        let blob = folder_to_blob(self.folder_id);
+        sqlx::query("DELETE FROM folder_roots WHERE folder_id = ?")
+            .bind(blob.as_slice())
+            .execute(&mut *self.tx)
+            .await?;
+        if let Some(path) = path {
+            sqlx::query("INSERT INTO folder_roots (folder_id, path) VALUES (?, ?)")
+                .bind(blob.as_slice())
+                .bind(path)
+                .execute(&mut *self.tx)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub async fn commit(self) -> Result<(), StoreError> {
         self.tx.commit().await?;
         Ok(())

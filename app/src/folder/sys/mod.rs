@@ -101,6 +101,18 @@ pub fn lstat(path: &Path) -> io::Result<StatInfo> {
     Ok(sig_of_meta(&meta))
 }
 
+pub fn arrived_at(path: &Path) -> Option<std::time::SystemTime> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    #[cfg(unix)]
+    let changed = unix::changed_at(&meta)?;
+    #[cfg(not(unix))]
+    let changed = windows::changed_at(path)?;
+    Some(
+        meta.created()
+            .map_or(changed, |created| created.max(changed)),
+    )
+}
+
 pub fn fsync_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {

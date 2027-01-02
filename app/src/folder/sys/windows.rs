@@ -36,6 +36,30 @@ pub fn sig_of_meta(meta: &std::fs::Metadata) -> StatInfo {
     }
 }
 
+pub fn changed_at(path: &Path) -> Option<std::time::SystemTime> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandleEx,
+    };
+    const TICKS_TO_UNIX_EPOCH: i64 = 116_444_736_000_000_000;
+    let file = open_file_nofollow(path).ok()?;
+    let mut info = FILE_BASIC_INFO::default();
+    let read = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileBasicInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    let ticks = u64::try_from(info.ChangeTime.checked_sub(TICKS_TO_UNIX_EPOCH)?).ok()?;
+    let since_epoch =
+        std::time::Duration::new(ticks / 10_000_000, (ticks % 10_000_000) as u32 * 100);
+    (read != 0)
+        .then(|| std::time::SystemTime::UNIX_EPOCH.checked_add(since_epoch))
+        .flatten()
+}
+
 fn mtime_ns_of(meta: &std::fs::Metadata) -> i64 {
     match meta.modified() {
         Ok(time) => match time.duration_since(std::time::SystemTime::UNIX_EPOCH) {

@@ -1,3 +1,4 @@
+use super::place::{self, Location};
 use crate::folder::pull_worker::PullWorker;
 use crate::folder::{
     FolderHandle, FolderMsg, FolderOptions, FolderRegistry, FolderSpec, SpawnArgs, WallClock,
@@ -7,11 +8,10 @@ use crate::identity::TrustStore;
 use crate::model::DeviceId;
 use crate::net::git_port::GitPeer;
 use crate::net::registry::SessionSet;
-use crate::store::Store;
-use crate::util::paths::RelativePath;
+use crate::store::{FolderRow, Store};
 use crate::util::sync::MutexExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::AtomicBool;
@@ -28,12 +28,12 @@ pub enum SupCommand {
         done: oneshot::Sender<Result<(), String>>,
     },
     CreateFolder {
-        name: String,
+        location: Location,
         done: oneshot::Sender<Result<u128, String>>,
     },
     AcceptOffer {
         folder: u128,
-        name: String,
+        location: Location,
         merge_existing: bool,
         from: Option<DeviceId>,
         done: oneshot::Sender<Result<(), String>>,
@@ -67,6 +67,7 @@ pub struct SupDeps {
     pub start_watcher: bool,
     pub mailbox: usize,
     pub crashed: Arc<StdMutex<HashMap<u128, String>>>,
+    pub own_dirs: Vec<PathBuf>,
 }
 
 impl SupDeps {
@@ -77,7 +78,7 @@ impl SupDeps {
 
 pub struct Fleet {
     handles: BTreeMap<u128, FolderHandle>,
-    names: BTreeMap<u128, String>,
+    rows: BTreeMap<u128, FolderRow>,
     backoff: HashMap<u128, Duration>,
     restart_at: HashMap<u128, Instant>,
 }
@@ -92,7 +93,7 @@ impl Fleet {
     pub fn new() -> Self {
         Self {
             handles: BTreeMap::new(),
-            names: BTreeMap::new(),
+            rows: BTreeMap::new(),
             backoff: HashMap::new(),
             restart_at: HashMap::new(),
         }
@@ -109,13 +110,13 @@ impl Fleet {
         let mut live = HashSet::new();
         for row in rows {
             live.insert(row.folder_id);
-            self.names.insert(row.folder_id, row.name.clone());
+            self.rows.insert(row.folder_id, row.clone());
             if self.handles.contains_key(&row.folder_id)
                 || self.restart_at.contains_key(&row.folder_id)
             {
                 continue;
             }
-            match spawn_folder_actor(deps, &row.name, row.folder_id).await {
+            match spawn_folder_actor(deps, &self.handles, &row).await {
                 Ok(handle) => {
                     tracing::info!("folder {} ({}) started", row.name, row.folder_id);
                     self.handles.insert(row.folder_id, handle);
@@ -135,7 +136,7 @@ impl Fleet {
             if let Some(handle) = self.handles.remove(&id) {
                 handle.shutdown().await;
             }
-            self.names.remove(&id);
+            self.rows.remove(&id);
             self.backoff.remove(&id);
             self.restart_at.remove(&id);
             deps.registry.remove(id);
@@ -144,11 +145,7 @@ impl Fleet {
     }
 
     async fn schedule_restart(&mut self, deps: &SupDeps, id: u128, reason: String) {
-        let name = self
-            .names
-            .get(&id)
-            .cloned()
-            .unwrap_or_else(|| id.to_string());
+        let name = self.name(&id);
         tracing::warn!("folder {name} ({id}): {reason}");
         deps.crashed.locked().insert(id, "folder error".to_string());
         let delay = self
@@ -196,13 +193,13 @@ impl Fleet {
             .collect();
         for id in due {
             self.restart_at.remove(&id);
-            let Some(name) = self.names.get(&id).cloned() else {
+            let Some(row) = self.rows.get(&id).cloned() else {
                 self.backoff.remove(&id);
                 continue;
             };
-            match spawn_folder_actor(deps, &name, id).await {
+            match spawn_folder_actor(deps, &self.handles, &row).await {
                 Ok(handle) => {
-                    tracing::info!("folder {name} ({id}) restarted");
+                    tracing::info!("folder {} ({id}) restarted", row.name);
                     self.handles.insert(id, handle);
                     self.backoff.remove(&id);
                     deps.crashed.locked().remove(&id);
@@ -216,9 +213,9 @@ impl Fleet {
     }
 
     fn name(&self, id: &u128) -> String {
-        self.names
+        self.rows
             .get(id)
-            .cloned()
+            .map(|row| row.name.clone())
             .unwrap_or_else(|| id.to_string())
     }
 
@@ -232,7 +229,7 @@ impl Fleet {
             });
         }
         stops.join_all().await;
-        self.names.clear();
+        self.rows.clear();
         self.backoff.clear();
         self.restart_at.clear();
     }
@@ -240,11 +237,19 @@ impl Fleet {
 
 async fn spawn_folder_actor(
     deps: &SupDeps,
-    name: &str,
-    folder_id: u128,
+    running: &BTreeMap<u128, FolderHandle>,
+    row: &FolderRow,
 ) -> Result<FolderHandle, String> {
-    let home = deps.home().await;
-    let root = home.join(name);
+    let folder_id = row.folder_id;
+    let root = place::root_of(&deps.store, &deps.home().await, row)
+        .await
+        .map_err(|e| e.to_string())?;
+    if let Some(message) = running
+        .values()
+        .find_map(|other| place::overlap(&root, &other.ctx.root))
+    {
+        return Err(message);
+    }
     let shares = deps
         .store
         .shares_for(folder_id)
@@ -261,7 +266,7 @@ async fn spawn_folder_actor(
     let handle = crate::folder::spawn(SpawnArgs {
         spec: FolderSpec {
             folder_id,
-            name: name.to_string(),
+            name: row.name.clone(),
             ignore_patterns: Vec::new(),
         },
         root,
@@ -292,18 +297,18 @@ pub async fn handle_command(deps: &SupDeps, fleet: &mut Fleet, command: SupComma
             let outcome = reload_home(deps, fleet, path).await;
             let _ = done.send(outcome);
         }
-        SupCommand::CreateFolder { name, done } => {
-            let outcome = create_folder(deps, fleet, &name).await;
+        SupCommand::CreateFolder { location, done } => {
+            let outcome = create_folder(deps, fleet, &location).await;
             let _ = done.send(outcome);
         }
         SupCommand::AcceptOffer {
             folder,
-            name,
+            location,
             merge_existing,
             from,
             done,
         } => {
-            let outcome = accept_offer(deps, fleet, folder, &name, merge_existing, from).await;
+            let outcome = accept_offer(deps, fleet, folder, &location, merge_existing, from).await;
             let _ = done.send(outcome);
         }
         SupCommand::DeleteFolder { folder, done } => {
@@ -363,53 +368,81 @@ async fn reload_home(deps: &SupDeps, fleet: &mut Fleet, path: PathBuf) -> Result
     Ok(())
 }
 
-async fn create_folder(deps: &SupDeps, fleet: &mut Fleet, name: &str) -> Result<u128, String> {
-    let name = validate_folder_name(name)?;
-    let home = deps.home().await;
-    let root = home.join(&name);
-    if root.exists() {
-        return Err(format!(
-            "{} already exists; adopt it through a folder offer",
-            root.display()
-        ));
-    }
-    std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    let spec = FolderSpec {
-        folder_id: fresh_folder_id(deps).await?,
-        name: name.clone(),
-        ignore_patterns: Vec::new(),
-    };
-    match crate::folder::marker::check_offer_target(&deps.store, &root, &spec).await {
-        Ok(crate::folder::marker::OfferCheck::AdoptReady) => {}
-        Ok(_) => {
+async fn create_folder(
+    deps: &SupDeps,
+    fleet: &mut Fleet,
+    location: &Location,
+) -> Result<u128, String> {
+    let place = place::resolve(deps, location).await?;
+    let root = place.root;
+    if matches!(location, Location::InHome(_)) {
+        if root.exists() {
             return Err(format!(
-                "{} cannot be adopted as a new folder",
+                "{} already exists; give its full path to sync it as it is",
                 root.display()
             ));
         }
-        Err(e) => return Err(e.to_string()),
+        std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    } else if !root.is_dir() {
+        return Err(format!("{} does not exist", root.display()));
     }
-    crate::folder::marker::adopt_after_confirmation(&deps.store, &root, &spec)
+    let spec = FolderSpec {
+        folder_id: fresh_folder_id(deps).await?,
+        name: place.name,
+        ignore_patterns: Vec::new(),
+    };
+    let check = crate::folder::marker::check_offer_target(&deps.store, &root, &spec)
         .await
         .map_err(|e| e.to_string())?;
+    if matches!(check, crate::folder::marker::OfferCheck::Refused) {
+        return Err(copied_marker(&root));
+    }
+    adopt(deps, &root, &spec, place.pinned.as_deref()).await?;
     fleet.sync(deps).await;
     Ok(spec.folder_id)
+}
+
+fn copied_marker(root: &Path) -> String {
+    format!(
+        "{} is a copy of a folder that already syncs; delete the .synche directory in it first",
+        root.display()
+    )
+}
+
+async fn adopt(
+    deps: &SupDeps,
+    root: &Path,
+    spec: &FolderSpec,
+    pinned: Option<&str>,
+) -> Result<(), String> {
+    crate::folder::marker::adopt_after_confirmation(&deps.store, root, spec, pinned)
+        .await
+        .map(|_| ())
+        .map_err(|e| format!("Synche cannot write in {}: {e}", root.display()))
 }
 
 async fn accept_offer(
     deps: &SupDeps,
     fleet: &mut Fleet,
     folder: u128,
-    name: &str,
+    location: &Location,
     merge_existing: bool,
     from: Option<DeviceId>,
 ) -> Result<(), String> {
-    let name = validate_folder_name(name)?;
-    let home = deps.home().await;
-    let root = home.join(&name);
+    if deps
+        .store
+        .folder_row(folder)
+        .await
+        .map_err(|e| e.to_string())?
+        .is_some()
+    {
+        return Err("this folder already syncs on this device".to_string());
+    }
+    let place = place::resolve(deps, location).await?;
+    let root = place.root;
     let spec = FolderSpec {
         folder_id: folder,
-        name: name.clone(),
+        name: place.name,
         ignore_patterns: Vec::new(),
     };
     match crate::folder::marker::check_offer_target(&deps.store, &root, &spec).await {
@@ -420,14 +453,12 @@ async fn accept_offer(
             }
         }
         Ok(crate::folder::marker::OfferCheck::Refused) => {
-            return Err(format!("{} cannot adopt this folder", root.display()));
+            return Err(copied_marker(&root));
         }
         Err(e) => return Err(e.to_string()),
     }
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
-    crate::folder::marker::adopt_after_confirmation(&deps.store, &root, &spec)
-        .await
-        .map_err(|e| e.to_string())?;
+    adopt(deps, &root, &spec, place.pinned.as_deref()).await?;
     if let Some(peer) = from {
         deps.store
             .set_share(folder, peer, true)
@@ -455,7 +486,7 @@ async fn delete_folder(deps: &SupDeps, fleet: &mut Fleet, folder: u128) -> Resul
         handle.shutdown().await;
     }
     deps.registry.remove(folder);
-    fleet.names.remove(&folder);
+    fleet.rows.remove(&folder);
     fleet.backoff.remove(&folder);
     fleet.restart_at.remove(&folder);
     deps.store
@@ -463,23 +494,6 @@ async fn delete_folder(deps: &SupDeps, fleet: &mut Fleet, folder: u128) -> Resul
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
-}
-
-fn validate_folder_name(name: &str) -> Result<String, String> {
-    let name = name.trim();
-    if name.is_empty() || name.len() > 255 {
-        return Err("folder name must be 1..255 bytes".to_string());
-    }
-    if name == "." || name == ".." || name.contains('/') || name.contains('\\') {
-        return Err("folder name must be a single path component".to_string());
-    }
-    if name.starts_with('.') {
-        return Err("folder name must not start with a dot".to_string());
-    }
-    let path = RelativePath::try_from(name.to_string())
-        .map_err(|_| "folder name is not a valid path component".to_string())?;
-    crate::folder::commit::check_name(&path)?;
-    Ok(name.to_string())
 }
 
 async fn fresh_folder_id(deps: &SupDeps) -> Result<u128, String> {

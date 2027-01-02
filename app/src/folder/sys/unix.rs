@@ -16,6 +16,15 @@ pub fn sig_of_meta(meta: &std::fs::Metadata) -> StatInfo {
     }
 }
 
+pub fn changed_at(meta: &std::fs::Metadata) -> Option<std::time::SystemTime> {
+    use std::os::unix::fs::MetadataExt;
+    let since_epoch = std::time::Duration::new(
+        meta.ctime().try_into().ok()?,
+        meta.ctime_nsec().try_into().ok()?,
+    );
+    std::time::SystemTime::UNIX_EPOCH.checked_add(since_epoch)
+}
+
 pub fn fsync_dir(path: &Path) -> io::Result<()> {
     let file = std::fs::File::open(path)?;
     file.sync_all()
