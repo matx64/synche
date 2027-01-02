@@ -350,15 +350,16 @@
             </header>
 
             <section class="setup-step" id="setup-welcome">
-                <h2 tabindex="-1">Keep your folders the same on every computer</h2>
+                <h2 tabindex="-1">Keep your work the same on all your computers</h2>
                 <p class="setup-lead">
-                    Synche copies files and git repositories straight between
-                    your devices. No account and no cloud in the middle.
+                    Folders and git repositories sync straight between your
+                    devices, uncommitted changes included. No account and no
+                    cloud in the middle.
                 </p>
                 <ol class="setup-plan">
                     <li><svg class="icon" aria-hidden="true"><use href="#i-home" /></svg><p><strong>Choose a home folder</strong> on this device</p></li>
                     <li><svg class="icon" aria-hidden="true"><use href="#i-laptop" /></svg><p><strong>Pair another device</strong> that runs Synche</p></li>
-                    <li><svg class="icon" aria-hidden="true"><use href="#i-folder" /></svg><p><strong>Share a folder</strong> and it stays in sync</p></li>
+                    <li><svg class="icon" aria-hidden="true"><use href="#i-folder" /></svg><p><strong>Share a folder or repository</strong> and it stays in sync</p></li>
                 </ol>
                 <div class="setup-actions" id="setup-start">
                     <button class="btn btn-primary" data-action="setup-step" data-step="home" type="button">
@@ -383,11 +384,11 @@
             </section>
 
             <section class="setup-step" hidden id="setup-home">
-                <h2 tabindex="-1">Where should synced folders live?</h2>
+                <h2 tabindex="-1">Choose a home folder</h2>
                 <p class="setup-lead">
-                    New folders are created in this one. You can also sync
-                    folders that live anywhere else. Each device can use a
-                    different place.
+                    Folders you already have sync where they are. This one
+                    holds the rest: folders you create in Synche, and copies
+                    from your other devices unless you choose another place.
                 </p>
                 <form id="setup-home-form">
                     <label for="setup-home-path">Home folder</label>
@@ -431,16 +432,16 @@
             </section>
 
             <section class="setup-step" hidden id="setup-folder">
-                <h2 tabindex="-1">Sync your first folder</h2>
+                <h2 tabindex="-1">Share your first folder</h2>
                 <p class="setup-lead">
-                    Give the path of a folder you already have, and it syncs
-                    where it is. Or type a name, and Synche creates it in your
-                    home folder.
+                    Give the path of a folder or git repository you already
+                    have, and it syncs where it is. Or type a name, and Synche
+                    creates it in your home folder.
                 </p>
                 <div class="setup-list" hidden id="setup-folder-list"></div>
                 <form id="setup-folder-form">
                     <label for="setup-folder-place">Path or new name</label>
-                    <input autocapitalize="off" autocomplete="off" class="mono" id="setup-folder-place" list="directory-options" name="place" placeholder="~/Documents/notes" required spellcheck="false" />
+                    <input autocapitalize="off" autocomplete="off" class="mono" id="setup-folder-place" list="directory-options" name="place" placeholder="~/code/my-project" required spellcheck="false" />
                     <div class="setup-share" id="setup-share"></div>
                     <p class="form-error" hidden role="alert"></p>
                     <button class="btn btn-ghost" type="submit">
@@ -456,8 +457,9 @@
             <section class="setup-step" hidden id="setup-done">
                 <h2 tabindex="-1">Synche is ready</h2>
                 <p class="setup-lead">
-                    It keeps working in the background while it runs. This page
-                    shows what is syncing.
+                    Shared folders stay the same on your devices on their own.
+                    To share another one, run <code>synche share</code> in it.
+                    To open this page again, run <code>synche open</code>.
                 </p>
                 <dl class="card settings-list">
                     <div><dt>Home folder</dt><dd class="mono" id="setup-done-home"></dd></div>

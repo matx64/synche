@@ -99,7 +99,7 @@ Synche is not a backup: a deletion reaches every device.
 
 ## Git repositories
 
-Put a repository inside a synced folder and it syncs as a repository: commits, branches, the current branch and linked worktrees, plus uncommitted edits. Every device needs git 2.48 or newer; without it the folder syncs plain files and shows a warning.
+Share a repository, or a folder that holds some, and it syncs as a repository: commits, branches, the current branch and worktrees, plus uncommitted edits. Every device needs git 2.48 or newer; without it the folder syncs plain files and shows a warning.
 
 - A commit or a branch switch on one device appears on the others.
 - `git worktree add` creates the worktree on every device, wherever its path is. Inside the folder it gets the same path. Outside it, or in a directory that `.gitignore` excludes, the other device puts it in `worktrees/<repository>/<name>` in its home folder.
