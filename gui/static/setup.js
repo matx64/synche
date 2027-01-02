@@ -88,6 +88,6 @@ export function renderSetup(cache, setHtml) {
     ? devices.map((device) => device.name).join(', ')
     : 'None yet. Pair one from Devices.';
   byId('setup-done-folders').textContent = folders.length
-    ? folders.map((folder) => folder.name).join(', ')
+    ? ownFolders(folders).map((folder) => folder.name).join(', ')
     : 'None yet. Add one from Folders.';
 }
