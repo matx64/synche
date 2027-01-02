@@ -418,8 +418,8 @@ wait_until 30 cmp -s "$tmp/work-a/place/new.txt" "$tmp/work-b/kept/new.txt" || f
 stop_instance "$pid_b"
 pid_b=""
 start_b
-echo "from B" >"$tmp/work-b/kept/back.txt"
-wait_until 30 cmp -s "$tmp/work-b/kept/back.txt" "$tmp/work-a/place/back.txt" || fail "B forgot where the folder is after a restart"
+echo "after the restart" >"$tmp/work-a/place/last.txt"
+wait_until 30 cmp -s "$tmp/work-a/place/last.txt" "$tmp/work-b/kept/last.txt" || fail "B forgot where the folder is after a restart"
 step "journey 5 ok"
 
 step "all journeys passed"
