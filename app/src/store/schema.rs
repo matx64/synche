@@ -63,6 +63,11 @@ CREATE TABLE IF NOT EXISTS folders (
   state       TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS folder_roots (
+  folder_id BLOB PRIMARY KEY REFERENCES folders(folder_id) ON DELETE CASCADE,
+  path      TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS h2_rejections (
   folder_id BLOB NOT NULL REFERENCES folders(folder_id) ON DELETE CASCADE,
   replica   INTEGER NOT NULL,

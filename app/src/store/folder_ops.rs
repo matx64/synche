@@ -107,6 +107,15 @@ impl Store {
         }))
     }
 
+    pub async fn folder_root(&self, folder_id: FolderId) -> Result<Option<String>, StoreError> {
+        Ok(
+            sqlx::query_scalar("SELECT path FROM folder_roots WHERE folder_id = ?")
+                .bind(folder_to_blob(folder_id).as_slice())
+                .fetch_optional(&self.pool)
+                .await?,
+        )
+    }
+
     pub async fn all_folders(&self) -> Result<Vec<FolderRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT folder_id, name, adoption_id, index_id, max_seq, generation, root_dev,
@@ -160,6 +169,7 @@ impl Store {
             "DELETE FROM git_deleted WHERE folder_id = ?",
             "DELETE FROM git_worktrees WHERE folder_id = ?",
             "DELETE FROM git_ignores WHERE folder_id = ?",
+            "DELETE FROM folder_roots WHERE folder_id = ?",
             "DELETE FROM folders WHERE folder_id = ?",
         ] {
             sqlx::query(table)

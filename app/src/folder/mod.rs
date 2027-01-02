@@ -34,6 +34,7 @@ use tokio::sync::watch as tokio_watch;
 use tokio::sync::{Notify, mpsc};
 
 pub const DEFAULT_RESCAN_INTERVAL_MS: i64 = 3_600_000;
+pub const ROOT_RETRY_INTERVAL_MS: i64 = 5_000;
 pub const GUARD_RETRY_BACKOFF_MS: i64 = 1_000;
 pub const GUARD_RETRY_BACKOFF_CAP_MS: i64 = 60_000;
 pub const WATCH_LIMIT_RESCAN_INTERVAL_MS: i64 = 60_000;
@@ -879,7 +880,6 @@ pub fn spawn(args: SpawnArgs) -> FolderHandle {
 pub fn is_permanently_excluded(rel: &RelativePath) -> bool {
     rel.as_str()
         .split('/')
-        .next()
-        .is_some_and(|first| crate::git::resolves_to(first.as_ref(), marker::MARKER_DIR))
+        .any(|name| crate::git::resolves_to(name.as_ref(), marker::MARKER_DIR))
         || crate::git::is_never_synced(rel)
 }

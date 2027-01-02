@@ -38,6 +38,7 @@ Dependencies point up this table, except that `store` uses `identity::Vouch`. `n
 - **Shutdown takes about a second**, even while a folder is busy. `FolderHandle::shutdown` sets a stop flag before it sends the message, so queued work is skipped. Any new loop over many rows in the actor checks `FolderCtx::stopping`. A batch cut short commits its rows without progress, and the peer sends it again. `main` gives leftover blocking threads 0.2 s, so whatever writes user files is awaited by its actor.
 - **Crash loops cost version axes.** After more than 3 unclean starts, local changes wait before they are recorded (1 minute, doubling to 1 hour) while remote changes keep applying.
 - **The instance id is drawn once per process.** Accepted and dialed sessions both send it. Two ids make an honest device look like a copied one.
+- **Where a folder lives** is decided only in `supervisor::place`. A folder in the home folder is stored by name and moves with it; any other one is stored by its full path. Folders never overlap each other, the home folder or Synche's own directories. The path always comes from this device's user: a peer sends a name, never a path.
 - **Changing the home folder** restarts the folder actors under the new root; sessions stay up.
 - **Removing a folder** from Synche deletes its rows only: no tombstones, no change on disk.
 
@@ -65,7 +66,7 @@ Dependencies point up this table, except that `store` uses `identity::Vouch`. `n
 ## Restores and folder identity
 
 - A folder's identity is the marker `.synche/folder.toml` (folder id, adoption id, generation) matched against the store. `folder::marker::decide` is the only place that decides what a mismatch means.
-- Missing marker or missing root: the folder **pauses** and deletes nothing. An unmounted drive must never look like a mass deletion.
+- Missing marker or missing root: the folder **pauses** and deletes nothing. An unmounted drive must never look like a mass deletion. The folder resumes by itself only when the same marker is back at the root and is older than the pause, as after a mount or a rename. A newer one means a copy that may still be running: resuming would take old or cut-off files for edits. Every resume that the user did not pause scans in restore mode.
 - A generation counter lives in the marker and in the store and moves at most once a minute after changes. Store older than the marker: the store was restored, so the scan runs in restore mode and records no deletions. Marker older than the store: the folder was restored, so it is adopted again and every file counts as new.
 - After a restore, deletions made since the backup come back. That is the intended trade: contents survive, deletions do not.
 - Two folders with the same name on two devices are two folders. Accepting an offer into a directory with files needs a confirmation, then merges.
@@ -151,7 +152,7 @@ Files in a repository sync like any other file, uncommitted edits included. Noth
 
 ## HTTP and GUI
 
-- The routes are in [`http/api.rs`](../app/src/http/api.rs), the live events in [`http/sse.rs`](../app/src/http/sse.rs). Changes need sign-in, except creating and rescanning a folder; reading does not.
+- The routes are in [`http/api.rs`](../app/src/http/api.rs), the live events in [`http/sse.rs`](../app/src/http/sse.rs). Changes need sign-in, except rescanning a folder; reading does not, except `/api/directories`, which lists the disk. It is a POST so that the origin guard covers it: a GET would let any web page make Synche open a path.
 - **No sign-in for the owner.** A request counts as the owner's when the OS says that the client socket belongs to the user Synche runs as (`http::owner`), on the exact numeric address, with no forwarding headers. Any doubt answers no, and Windows with an unspecified bind always does. `localhost` is redirected to `127.0.0.1`, because a name can be pointed elsewhere.
 - Anyone else signs in with a ticket from `synche open --paste`: single use, 60 s, exchanged for an `HttpOnly`, `SameSite=Strict` cookie. No endpoint gives a ticket to a request without the API token.
 - Guard order: `Host` allowlist (DNS rebinding), `Origin` on changes (cross-site requests), then sign-in. The first two live in `http::server::served_router`. Sign-in applies to the `gated` router in `http::api::routes`: a new route that changes something goes there.
@@ -167,7 +168,7 @@ Files in a repository sync like any other file, uncommitted edits included. Noth
 - The installers never use administrator rights or system paths, and never remove configuration, data or synced folders. `install.ps1` must run on Windows PowerShell 5.1 and through `iex`.
 - `install.sh` and `install.ps1` are release assets, fetched from `releases/latest/download/`. Archive names carry no version and must match in both scripts and `release.yml`.
 - `synche update` runs the newest release's script, `synche uninstall` the one built into the binary, so uninstalling works offline.
-- The systemd unit must keep `%h` and `%t` writable: folders live in the first, the git helper's socket in the second.
+- The systemd unit must not restrict where Synche can write beyond `ProtectSystem=full`, and must not hide `/tmp`: a folder can live anywhere, and the git helper's socket is in `%t`.
 - Linux releases are built on Debian 11 to run with glibc 2.31.
 
 ## Known limits

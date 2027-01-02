@@ -459,8 +459,27 @@ async function submitPair(form) {
   }
 }
 
+function placeOf(form) {
+  const text = form.elements['place'].value.trim();
+  return /[\\/]/.test(text) ? { path: text } : { name: text };
+}
+
+const suggestDirectories = coalesced(async () => {
+  const input = document.activeElement;
+  if (input?.getAttribute('list') !== 'directory-options' || !cache.info?.signed_in) return;
+  const result = await requestApi('/api/directories', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: input.value }),
+  });
+  const data = result.ok && (await jsonOf(result));
+  if (!data) return;
+  byId('directory-options').innerHTML = data.directories
+    .map((path) => `<option value="${escapeHtml(path)}"></option>`)
+    .join('');
+});
+
 async function submitAddFolder(form) {
-  const name = String(form.elements['name'].value ?? '').trim();
   const submitBtn = form.querySelector('button[type="submit"]');
   submitBtn.disabled = true;
   const result = await requestApi(
@@ -468,13 +487,13 @@ async function submitAddFolder(form) {
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name }),
+      body: JSON.stringify(placeOf(form)),
     },
     {
       expectedStatus: 201,
+      explained: [400],
       inlineError: form.querySelector('.form-error'),
       statusMessages: {
-        400: 'Choose a single folder name that does not start with a dot.',
         500: 'Could not create the folder.',
       },
     },
@@ -544,8 +563,8 @@ async function submitHome(form) {
     {
       expectedStatus: 200,
       inlineError: form.querySelector('.form-error'),
+      explained: [400],
       statusMessages: {
-        400: 'Choose an existing directory path.',
         500: 'Could not change the home path.',
       },
     },
@@ -608,6 +627,12 @@ async function submitNetwork(form) {
 
 let offerState = null;
 
+function resetMerge() {
+  if (offerState) offerState.merging = false;
+  byId('offer-note').hidden = true;
+  byId('offer-confirm').textContent = 'Accept offer';
+}
+
 function openOfferDialog(ds) {
   offerState = {
     folderId: ds.folderId,
@@ -615,9 +640,9 @@ function openOfferDialog(ds) {
     merging: false,
   };
   byId('offer-text').textContent =
-    `Accept folder "${ds.offerName}" offered by ${ds.offerFrom}?`;
+    `Choose where to keep "${ds.offerName}" from ${ds.offerFrom} on this device.`;
   const form = byId('offer-form');
-  form.elements['name'].value = ds.offerName;
+  form.elements['place'].value = ds.offerPath;
   const note = byId('offer-note');
   note.hidden = true;
   note.textContent = '';
@@ -628,8 +653,7 @@ function openOfferDialog(ds) {
 
 async function submitOffer(form) {
   if (!offerState) return;
-  const name = String(form.elements['name'].value ?? '').trim();
-  const body = { name };
+  const body = placeOf(form);
   if (offerState.merging) body.merge_existing = true;
   const submitBtn = form.querySelector('button[type="submit"]');
   submitBtn.disabled = true;
@@ -642,9 +666,9 @@ async function submitOffer(form) {
     },
     {
       expectedStatus: [204, 409],
+      explained: [400],
       inlineError: byId('offer-error'),
       statusMessages: {
-        400: 'Enter a folder name that does not start with a dot.',
         500: 'Could not accept the offer.',
       },
     },
@@ -656,7 +680,7 @@ async function submitOffer(form) {
     const note = byId('offer-note');
     note.hidden = false;
     note.textContent =
-      'The target directory exists. Confirm to merge into it.';
+      'This folder exists here. Confirm to merge the two; if a file differs, both versions are kept.';
     byId('offer-confirm').textContent = 'Merge into it';
     return;
   }
@@ -992,6 +1016,11 @@ document.addEventListener('click', (event) => {
   if (btn) {
     runAction(btn).catch((err) => console.error('Action failed:', err));
   }
+});
+
+document.addEventListener('input', (event) => {
+  if (event.target.getAttribute('list') === 'directory-options') suggestDirectories();
+  if (event.target.form?.id === 'offer-form') resetMerge();
 });
 
 document.addEventListener('submit', (event) => {

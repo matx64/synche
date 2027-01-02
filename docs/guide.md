@@ -64,11 +64,20 @@ Devices that are not paired cannot connect to each other. To end a pairing, revo
 
 ## Share a folder
 
-1. Under **Folders**, click **Add** and name it, for example `my-project`. Synche creates it inside the home folder: `~/Synche/my-project`, unless you chose another home folder.
+1. Under **Folders**, click **Add** and enter the path of a folder you already have, such as `~/code/my-project`. It syncs where it is. Enter only a name to create a new folder in the home folder, `~/Synche` unless you chose another.
 2. Click **Share** next to **Shared with** and pick the other device.
-3. On the other device, the folder appears under **Available from peers**. Click **Sync**, then **Accept offer**. If a directory with that name exists, Synche asks before it merges the two.
+3. On the other device, the folder appears under **Available from peers**. Click **Sync**, choose where to keep it there, then **Accept offer**. If that folder exists, Synche asks before it merges the two.
 
-Files put in the folder now appear on the other device. **Add** creates new directories only: to sync files you already have, add the folder first and then move them in.
+Files put in the folder now appear on the other device.
+
+From a terminal, `synche share` does the first two steps for the current folder:
+
+```sh
+cd ~/code/my-project
+synche share                  # or: synche share PATH --with laptop
+```
+
+Synced folders cannot overlap: to sync a folder that holds one already synced, stop syncing the inner one first. Each folder has to be on one drive. A bare repository, a `.git` directory or a directory that git ignores in the repository around it cannot be a synced folder.
 
 ## Conflicts and deletions
 
@@ -76,7 +85,7 @@ When two devices edit the same file before they sync, the newer edit stays and t
 
 Deletions sync like edits. A device that was offline for more than 30 days can bring deleted files back.
 
-If a folder's drive is missing, or its `.synche` directory was deleted, Synche pauses the folder and deletes nothing on the other devices. Reconnect the drive and restart Synche. If `.synche` was deleted, click **Re-adopt** on the folder's page.
+If a folder's drive is missing, or its `.synche` directory was deleted, Synche pauses the folder and deletes nothing on the other devices. Reconnect the drive and the folder resumes within a few seconds. If you copied the folder back instead, restart Synche when the copy is done. If `.synche` was deleted, click **Re-adopt** on the folder's page.
 
 Synche is not a backup: a deletion reaches every device.
 
@@ -109,9 +118,9 @@ This works on Linux and Windows. On macOS, or for a tagged node or one of anothe
 
 ## Open the GUI from another device
 
-The GUI is at `http://127.0.0.1:42880` and only this computer can reach it. To reach it from your phone, set `bind = "0.0.0.0"` under `[http]` in `config.toml` and open `http://<ip address>:42880`. Use the address, not a hostname. There is no encryption and anyone who can reach the page can see names and file paths and add folders, so do this on trusted networks only.
+The GUI is at `http://127.0.0.1:42880` and only this computer can reach it. To reach it from your phone, set `bind = "0.0.0.0"` under `[http]` in `config.toml` and open `http://<ip address>:42880`. Use the address, not a hostname. There is no encryption and anyone who can reach the page can see names and file paths, so do this on trusted networks only.
 
-From another device or another user account you can only look, add a folder and rescan until you sign in. To sign in, click **Sign in**, run `synche open --paste` on the computer where Synche runs, and paste the ticket. Sign in again after Synche restarts. On Windows with `0.0.0.0`, the computer itself has to sign in too: run `synche open`.
+From another device or another user account you can only look and rescan until you sign in. To sign in, click **Sign in**, run `synche open --paste` on the computer where Synche runs, and paste the ticket. Sign in again after Synche restarts. On Windows with `0.0.0.0`, the computer itself has to sign in too: run `synche open`.
 
 ## Configuration
 

@@ -29,6 +29,7 @@ mod fleet;
 mod git;
 mod links;
 mod observer;
+pub(crate) mod place;
 mod tasks;
 
 pub use fleet::{
@@ -37,6 +38,7 @@ pub use fleet::{
 use links::{SessionHandleBundle, accept_loop, dial_links_task};
 use observer::observe;
 pub use observer::{CONFLICT_TICKS, OBSERVER_TICK_MS, folder_state_text};
+pub use place::Location;
 pub use tasks::HEALTHY_RUN_MS;
 use tasks::{health_task, revoked_task, wanted_task};
 
@@ -229,6 +231,10 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
         start_watcher: true,
         mailbox: 128,
         crashed: crashed.clone(),
+        own_dirs: vec![
+            dirs.data_dir().to_path_buf(),
+            dirs.config_dir().to_path_buf(),
+        ],
     };
     health_task(store.clone(), deps.holdoff.clone(), close_signal.clone());
     wanted_task(deps.clone(), wanted_tx, close_signal.clone());

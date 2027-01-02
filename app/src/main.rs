@@ -32,6 +32,7 @@ async fn run() {
             Err("--config-dir does not apply to update and uninstall".to_string())
         }
         Some(cli::Command::Open { paste }) => cli::run_open(&args, *paste).await,
+        Some(cli::Command::Share { path, devices }) => cli::run_share(&args, path, devices).await,
         Some(cli::Command::ResetIdentity) => cli::run_reset_identity(&args).await,
         Some(cli::Command::Update) => installer::update(),
         Some(cli::Command::Uninstall) => installer::uninstall(),

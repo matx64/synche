@@ -74,7 +74,7 @@ Stops only the instances started under that directory and keeps their files.
 | Conflicts | `#conflicts` | the same file edited on both sides while one is stopped | a conflict copy to keep or drop |
 | Activity | `#activity` | a synced file | the transfer listed |
 | Settings | `#settings` | | values saved, `config.toml` updated |
-| CLI | `synche --help`, `open`, `reset-identity`; never `update` or `uninstall`, which act on the real install | | |
+| CLI | `synche --help`, `open`, `share`, `reset-identity`; never `update` or `uninstall`, which act on the real install | | |
 
 ## Gotchas
 

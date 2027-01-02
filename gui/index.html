@@ -226,13 +226,15 @@
                         <section class="card">
                             <h3>Home path</h3>
                             <p class="muted">
-                                Folders are created under this path. Changing it
-                                restarts folder syncing; files are not moved.
+                                New folders are created under this path. Changing
+                                it restarts folder syncing; files are not moved.
+                                Folders added by their path stay where they are.
                             </p>
                             <form id="home-form">
                                 <input
                                     aria-label="Home path"
                                     autocomplete="off"
+                                    list="directory-options"
                                     name="home-path"
                                     required
                                     spellcheck="false"
@@ -383,12 +385,13 @@
             <section class="setup-step" hidden id="setup-home">
                 <h2 tabindex="-1">Where should synced folders live?</h2>
                 <p class="setup-lead">
-                    Every folder you sync becomes a subfolder of this one. Each
-                    device can use a different place.
+                    New folders are created in this one. You can also sync
+                    folders that live anywhere else. Each device can use a
+                    different place.
                 </p>
                 <form id="setup-home-form">
                     <label for="setup-home-path">Home folder</label>
-                    <input autocomplete="off" class="mono" id="setup-home-path" name="home-path" required spellcheck="false" />
+                    <input autocomplete="off" class="mono" id="setup-home-path" list="directory-options" name="home-path" required spellcheck="false" />
                     <p class="form-error" hidden role="alert"></p>
                     <p class="muted">The folder has to exist already. You can change it later in Settings.</p>
                     <div class="setup-actions">
@@ -430,13 +433,14 @@
             <section class="setup-step" hidden id="setup-folder">
                 <h2 tabindex="-1">Sync your first folder</h2>
                 <p class="setup-lead">
-                    Name a folder. Synche creates it in your home folder. To
-                    sync files you already have, move them in afterwards.
+                    Give the path of a folder you already have, and it syncs
+                    where it is. Or type a name, and Synche creates it in your
+                    home folder.
                 </p>
                 <div class="setup-list" hidden id="setup-folder-list"></div>
                 <form id="setup-folder-form">
-                    <label for="setup-folder-name">Folder name</label>
-                    <input autocomplete="off" id="setup-folder-name" name="name" placeholder="Documents" required />
+                    <label for="setup-folder-place">Path or new name</label>
+                    <input autocapitalize="off" autocomplete="off" class="mono" id="setup-folder-place" list="directory-options" name="place" placeholder="~/Documents/notes" required spellcheck="false" />
                     <div class="setup-share" id="setup-share"></div>
                     <p class="form-error" hidden role="alert"></p>
                     <button class="btn btn-ghost" type="submit">
@@ -466,6 +470,8 @@
                 </div>
             </section>
         </main>
+
+        <datalist id="directory-options"></datalist>
 
         <dialog id="sign-in-dialog" aria-labelledby="sign-in-title">
             <h2 id="sign-in-title">Sign in to Synche</h2>
@@ -558,17 +564,21 @@
         <dialog id="add-folder-dialog" aria-labelledby="add-folder-title">
             <h2 id="add-folder-title">Add folder</h2>
             <p class="muted">
-                Synche creates it in your home folder. To sync files you
-                already have, move them in afterwards.
+                Give the path of a folder you already have, and it syncs where
+                it is. Or type a name, and Synche creates it in your home
+                folder.
             </p>
             <form id="add-folder-form">
                 <input
-                    aria-label="Folder name"
+                    aria-label="Folder path or new name"
+                    autocapitalize="off"
                     autocomplete="off"
-                    minlength="1"
-                    name="name"
-                    placeholder="Folder name"
+                    class="mono"
+                    list="directory-options"
+                    name="place"
+                    placeholder="~/Documents/notes"
                     required
+                    spellcheck="false"
                 />
                 <p
                     class="form-error"
@@ -622,12 +632,15 @@
             <p class="muted" id="offer-text"></p>
             <form id="offer-form">
                 <input
-                    aria-label="Folder name"
+                    aria-label="Where to keep it on this device"
+                    autocapitalize="off"
                     autocomplete="off"
-                    minlength="1"
-                    name="name"
-                    placeholder="Folder name"
+                    class="mono"
+                    list="directory-options"
+                    name="place"
+                    placeholder="~/Documents/notes"
                     required
+                    spellcheck="false"
                 />
                 <p
                     class="form-error"

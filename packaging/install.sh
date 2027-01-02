@@ -210,7 +210,7 @@ uninstall() {
         echo "Kept (delete manually if you want):"
         echo "  $config_dir/synche (config.toml)"
         echo "  $data_dir (identity, API token, sync store, logs)"
-        echo "  synced folders (home_path, default $HOME/Synche)"
+        echo "  synced folders, wherever they are (new ones go to $HOME/Synche by default)"
     else
         launchctl bootout "gui/$(id -u)/dev.synche" >/dev/null 2>&1 || true
         rm -f "$HOME/Library/LaunchAgents/dev.synche.plist"
@@ -218,7 +218,7 @@ uninstall() {
         echo "Kept (delete manually if you want):"
         echo "  $data_dir (config.toml, identity, API token, sync store, logs)"
         echo "  $HOME/Library/Logs/Synche (service stdout/stderr)"
-        echo "  synced folders (home_path, default $HOME/Synche)"
+        echo "  synced folders, wherever they are (new ones go to $HOME/Synche by default)"
     fi
     rm -f "$bin_path"
 }

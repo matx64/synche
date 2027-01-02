@@ -14,7 +14,7 @@ use super::apply::{BatchState, IndexRow};
 use super::author::{DrawFail, Recheck};
 use super::commit;
 use super::ignore::IgnoreRules;
-use super::marker;
+use super::marker::{self, ROOT_MISSING};
 use super::watch::{self, WatchHandle};
 use super::{
     ApiCommand, FolderCtx, FolderMsg, FolderOptions, FolderStateKind, FolderStatus, ResolveAction,
@@ -43,6 +43,9 @@ pub(crate) struct FolderActor {
     pub(crate) scan_due: bool,
     pub(crate) kept_rules_end: Option<i64>,
     pub(crate) guard_pause: Option<String>,
+    pub(crate) root_retry_at: i64,
+    pub(crate) root_returned: bool,
+    pub(crate) paused_at: std::time::SystemTime,
     pub(crate) guard_retry_at: i64,
     pub(crate) guard_retry_backoff_ms: i64,
     pub(crate) pending_root_dev_write: bool,
@@ -64,6 +67,8 @@ pub(crate) struct FolderActor {
     pub(crate) hook: Option<RaceHook>,
 }
 
+const FILE_TIME_LAG: Duration = Duration::from_millis(100);
+
 impl FolderActor {
     pub(crate) fn new(
         ctx: Arc<FolderCtx>,
@@ -82,6 +87,9 @@ impl FolderActor {
             scan_due: false,
             kept_rules_end: None,
             guard_pause: None,
+            root_retry_at: 0,
+            root_returned: false,
+            paused_at: std::time::SystemTime::now(),
             guard_retry_at: 0,
             guard_retry_backoff_ms: crate::folder::GUARD_RETRY_BACKOFF_MS,
             pending_root_dev_write: false,
@@ -170,6 +178,7 @@ impl FolderActor {
                         self.kept_rules_end = None;
                         self.ctx.push_hints(true, []);
                     }
+                    self.resume_returned_root().await;
                     self.drain_hints().await;
                     self.check_resets().await;
                     if self.guard_pause.is_some() && self.wall_now_ms() >= self.guard_retry_at {
@@ -351,6 +360,7 @@ impl FolderActor {
                     marker_state,
                     marker::root_stat(&self.ctx.root),
                     false,
+                    false,
                 );
                 if let marker::StartDecision::Pause(reason) = decision {
                     self.pause(reason).await;
@@ -385,7 +395,10 @@ impl FolderActor {
             self.publish_status();
             return Ok(());
         }
-        let root = DirHandle::open_root(&self.ctx.root).map_err(|_| "root missing".to_string())?;
+        let Ok(root) = DirHandle::open_root(&self.ctx.root) else {
+            self.pause(ROOT_MISSING).await;
+            return Ok(());
+        };
         match self.guard(&root).await {
             super::scan::GuardResult::Proceed => {}
             super::scan::GuardResult::Paused(reason) => {
@@ -400,6 +413,51 @@ impl FolderActor {
         self.start_services().await;
         self.run_scan(None).await;
         Ok(())
+    }
+
+    async fn resume(&mut self) {
+        self.root_returned |= self.state.paused_reason() != Some(USER_PAUSE_REASON);
+        self.mark_active();
+        self.ctx.bump_epoch();
+        let _ = self
+            .store
+            .set_folder_state_now(self.folder_id(), "active")
+            .await;
+        if !self.services_started {
+            self.start_services().await;
+        }
+        self.run_scan(None).await;
+    }
+
+    pub(crate) async fn resume_returned_root(&mut self) {
+        if self.state.paused_reason() != Some(ROOT_MISSING)
+            || self.wall_now_ms() < self.root_retry_at
+        {
+            return;
+        }
+        self.root_retry_at = self.wall_now_ms() + crate::folder::ROOT_RETRY_INTERVAL_MS;
+        let returned = DirHandle::open_root(&self.ctx.root)
+            .ok()
+            .and_then(|root| marker::read_through(&root).ok())
+            .is_some_and(|found| match found {
+                marker::MarkerState::Present(marker) => {
+                    marker.folder_id() == Some(self.folder_id())
+                        && marker.adoption_id() == self.cached_row_adoption
+                }
+                _ => false,
+            });
+        let marker = marker::marker_path(&self.ctx.root);
+        let copied =
+            super::sys::arrived_at(&marker).is_none_or(|at| at + FILE_TIME_LAG >= self.paused_at);
+        if !returned || copied {
+            return;
+        }
+        tracing::info!("folder {} is back; resuming", self.ctx.spec.name);
+        if let Some(watcher) = self.watcher.take() {
+            watcher.stop();
+        }
+        self.services_started = false;
+        self.resume().await;
     }
 
     async fn start_services(&mut self) {
@@ -432,19 +490,8 @@ impl FolderActor {
                 }
             }
             ApiCommand::Resume => {
-                if let FolderStateKind::Paused(_) = self.state {
-                    self.state = FolderStateKind::Active;
-                    self.ctx
-                        .publish(|status| status.state = FolderStateKind::Active);
-                    self.ctx.bump_epoch();
-                    let _ = self
-                        .store
-                        .set_folder_state_now(self.folder_id(), "active")
-                        .await;
-                    if !self.services_started {
-                        self.start_services().await;
-                    }
-                    self.run_scan(None).await;
+                if self.state.paused() {
+                    self.resume().await;
                 }
             }
             ApiCommand::Readopt => {
@@ -687,6 +734,7 @@ impl FolderActor {
 
     pub(crate) async fn pause(&mut self, reason: &str) {
         self.guard_pause = None;
+        self.paused_at = std::time::SystemTime::now();
         self.state = FolderStateKind::Paused(reason.to_string());
         let state_text = format!("paused: {reason}");
         let _ = self
@@ -702,9 +750,13 @@ impl FolderActor {
     }
 
     pub(crate) fn mark_active(&mut self) {
-        self.state = FolderStateKind::Active;
-        self.ctx
-            .publish(|status| status.state = FolderStateKind::Active);
+        let ended = std::mem::replace(&mut self.state, FolderStateKind::Active);
+        self.ctx.publish(|status| {
+            status.state = FolderStateKind::Active;
+            if status.warning.as_deref() == ended.paused_reason() {
+                status.warning = None;
+            }
+        });
     }
 
     pub(crate) fn publish_status(&self) {

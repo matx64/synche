@@ -398,4 +398,28 @@ wait_until 30 test -f "$home_b/docs/code/side/later.txt" || fail "a file made in
 wait_until 10 mv "$home_b/docs/code" "$home_b/docs/moved" || fail "the repository directory cannot be renamed while Synche runs"
 step "journey 4 ok"
 
+step "journey 5: a folder outside the home folder syncs where it is"
+mkdir -p "$tmp/work-a/place" "$tmp/work-b"
+echo "already here" >"$tmp/work-a/place/old.txt"
+"$bin" --config-dir "$(native "$cfg_a")" --http-port "$http_a" share "$(native "$tmp/work-a/place")" || fail "synche share failed"
+place_offered() {
+  place_id="$(curl -fsS "http://127.0.0.1:$http_b/api/folders" | jq -r '.offers[] | select(.name == "place") | .id' | head -n 1)"
+  [ -n "$place_id" ]
+}
+wait_until 30 place_offered || fail "B did not receive the offer for the folder shared in place"
+api "$http_b" POST "/api/folders/$place_id/accept" "$token_b" "{\"path\":\"$(native "$tmp/work-b/kept")\"}" >/dev/null
+wait_until 30 cmp -s "$tmp/work-a/place/old.txt" "$tmp/work-b/kept/old.txt" || fail "the file already in the folder did not reach B"
+mv "$tmp/work-b/kept" "$tmp/work-b/away"
+echo "while away" >"$tmp/work-a/place/new.txt"
+sleep 3
+[ -f "$tmp/work-a/place/old.txt" ] || fail "moving the folder away on B deleted files on A"
+mv "$tmp/work-b/away" "$tmp/work-b/kept"
+wait_until 30 cmp -s "$tmp/work-a/place/new.txt" "$tmp/work-b/kept/new.txt" || fail "the folder on B did not resume when it came back"
+stop_instance "$pid_b"
+pid_b=""
+start_b
+echo "from B" >"$tmp/work-b/kept/back.txt"
+wait_until 30 cmp -s "$tmp/work-b/kept/back.txt" "$tmp/work-a/place/back.txt" || fail "B forgot where the folder is after a restart"
+step "journey 5 ok"
+
 step "all journeys passed"
