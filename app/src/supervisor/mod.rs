@@ -30,6 +30,7 @@ mod git;
 mod links;
 mod observer;
 pub(crate) mod place;
+mod status;
 mod tasks;
 mod worktrees;
 
@@ -40,6 +41,7 @@ use links::{SessionHandleBundle, accept_loop, dial_links_task};
 use observer::observe;
 pub use observer::{CONFLICT_TICKS, OBSERVER_TICK_MS, folder_state_text};
 pub use place::Location;
+pub use status::{Status, Tone, TrayView, overall, plural};
 pub use tasks::HEALTHY_RUN_MS;
 use tasks::{health_task, revoked_task, wanted_task};
 
@@ -101,7 +103,12 @@ fn hostname() -> String {
     name
 }
 
-pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result<(), Fatal> {
+pub async fn run(
+    dirs: crate::util::dirs::SyncheDirs,
+    ports: CliPorts,
+    tray: watch::Sender<Option<TrayView>>,
+    close_signal: CloseSignal,
+) -> Result<(), Fatal> {
     let load = config::load(dirs.config_dir()).await?;
     for warning in &load.warnings {
         tracing::warn!("{warning}");
@@ -110,6 +117,7 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
         tracing::warn!("0.0.x directory {name:?} is no longer synced; add folders through the API");
     }
     let config = load.doc.config().clone();
+    let tray = config.tray.then_some(tray);
     let git = crate::git::probe().await;
     if let Some(warning) = git.warning() {
         tracing::warn!("{warning}");
@@ -161,7 +169,6 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
         store: store.clone(),
         registry: registry.clone(),
     });
-    let close_signal = CloseSignal::default();
     let host = Arc::new(worktrees::FleetHost {
         commands: command_tx.clone(),
         offers: offers.clone(),
@@ -283,7 +290,8 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
             "HTTP server bound to non-loopback {bound}: reads are open to this network; the token still guards mutations"
         );
     }
-    tracing::info!("Web GUI: http://{}", http::sign_in::browser_addr(bound));
+    let url = format!("http://{}", http::sign_in::browser_addr(bound));
+    tracing::info!("Web GUI: {url}");
     tracing::info!("device {} ({})", device_name, short_id(key.id().as_bytes()));
 
     let mut fleet = Fleet::new();
@@ -312,6 +320,16 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
         close_signal.clone(),
         handles,
     ));
+    if let Some(views) = tray {
+        tokio::spawn(status::feed_tray(
+            deps.clone(),
+            offers.clone(),
+            url,
+            events_tx.subscribe(),
+            views,
+            close_signal.clone(),
+        ));
+    }
     tokio::spawn(observe(
         deps.clone(),
         offers.clone(),

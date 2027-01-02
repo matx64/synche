@@ -25,7 +25,7 @@ case "$command" in
     dir="$base/$name"
     mkdir -p "$dir/config" "$dir/home"
     [ -f "$dir/config/config.toml" ] ||
-      printf 'home_path = "%s"\n' "$dir/home" >"$dir/config/config.toml"
+      printf 'home_path = "%s"\ntray = false\n' "$dir/home" >"$dir/config/config.toml"
     setsid "$bin" --config-dir "$dir" --http-port "$(http_port "$index")" \
       --sync-port "$(($(http_port "$index") + 2))" >>"$dir/log" 2>&1 </dev/null &
     echo $! >"$dir/pid"

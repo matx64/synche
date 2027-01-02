@@ -26,6 +26,7 @@ Core v1 reworks the daemon end to end. The notes below cover the merged rework P
 - The Repositories section names a connected device that cannot sync git, and a repository without a commit says so. A fetch that keeps failing shows as a folder warning.
 - Folders sync where they are: give **Add** a path, or run `synche share` in the folder. The other device chooses where its copy goes. Before, every folder had to be inside the home folder.
 - Worktrees sync wherever they are, also outside the synced folder and in directories that `.gitignore` excludes. Other devices put them in `worktrees/<repository>/<name>` in their home folder.
+- A tray icon on Linux, macOS and Windows shows the sync status, pairing requests, offered folders and conflicts, opens the web GUI and quits Synche. `tray = false` in `config.toml` hides it.
 
 ### Changed
 - Devices on an earlier build cannot connect to this one. Update all your devices together.

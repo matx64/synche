@@ -1,0 +1,362 @@
+use futures::executor::block_on;
+use std::sync::{Arc, Mutex};
+use synche::http::sign_in::open_from_service;
+use synche::net::messages::Close;
+use synche::net::session_types::CloseSignal;
+use synche::supervisor::{Status, Tone, TrayView, plural};
+use synche::util::sync::MutexExt;
+use tokio::sync::watch;
+use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+
+const MARK: &[u8] = include_bytes!("../assets/tray.png");
+const JADE: [u8; 3] = [0x0E, 0x9F, 0x6E];
+const GRAY: [u8; 3] = [0x85, 0x85, 0x8D];
+const VIOLET: [u8; 3] = [0x8B, 0x5C, 0xF6];
+const CRIMSON: [u8; 3] = [0xE1, 0x1D, 0x48];
+const DOT_CENTER: f32 = 48.0;
+const DOT_RADIUS: f32 = 14.0;
+const DOT_GAP: f32 = 5.0;
+const ROWS_AT: usize = 1;
+
+const OPEN: &str = "open";
+const QUIT: &str = "quit";
+
+type Views = watch::Receiver<Option<TrayView>>;
+
+pub use platform::daemon_stopped;
+
+pub fn run(mut views: Views, quit: CloseSignal) {
+    let Some(first) = next(&mut views) else {
+        return;
+    };
+    let url = Arc::new(Mutex::new(first.url.clone()));
+    let pages = url.clone();
+    MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+        match event.id.as_ref() {
+            QUIT => quit.signal(Close::Shutdown),
+            OPEN => open(pages.locked().clone()),
+            page => open(format!("{}/#{page}", pages.locked())),
+        }
+    })));
+    TrayIconEvent::set_event_handler(Some(move |event| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } = event
+            && !platform::MENU_ON_CLICK
+        {
+            open(url.locked().clone());
+        }
+    }));
+    platform::run(first, views);
+}
+
+fn next(views: &mut Views) -> Option<TrayView> {
+    block_on(views.changed()).ok()?;
+    views.borrow_and_update().clone()
+}
+
+fn open(url: String) {
+    std::thread::spawn(move || {
+        if let Err(e) = open_from_service(&url) {
+            tracing::warn!("could not open {url} from the tray icon: {e}");
+        }
+    });
+}
+
+struct Tray {
+    icon: TrayIcon,
+    menu: Menu,
+    text: MenuItem,
+    rows: [MenuItem; 3],
+    visible: usize,
+    look: Look,
+}
+
+impl Tray {
+    fn try_new(view: &TrayView) -> Option<Self> {
+        Self::new(view)
+            .inspect_err(|e| tracing::warn!("no tray icon: {e}"))
+            .ok()
+    }
+
+    fn new(view: &TrayView) -> Result<Self, Box<dyn std::error::Error>> {
+        let text = MenuItem::new(&view.status.text, false, None);
+        let rows =
+            ["devices", "folders", "conflicts"].map(|page| MenuItem::with_id(page, "", true, None));
+        let menu = Menu::new();
+        menu.append_items(&[
+            &text,
+            &PredefinedMenuItem::separator(),
+            &MenuItem::with_id(OPEN, "Open Synche", true, None),
+            &PredefinedMenuItem::separator(),
+            &MenuItem::with_id(QUIT, "Quit Synche", true, None),
+        ])?;
+        let look = Look::of(&view.status);
+        let builder = TrayIconBuilder::new()
+            .with_id("synche")
+            .with_title(platform::TITLE)
+            .with_menu(Box::new(menu.clone()))
+            .with_menu_on_left_click(platform::MENU_ON_CLICK);
+        let icon = platform::first_icon(builder, look.icon()?).build()?;
+        let mut tray = Self {
+            icon,
+            menu,
+            text,
+            rows,
+            visible: 0,
+            look,
+        };
+        tray.fill(&view.status)?;
+        Ok(tray)
+    }
+
+    fn show(&mut self, view: &TrayView) {
+        if let Err(e) = self.fill(&view.status) {
+            tracing::warn!("could not update the tray icon: {e}");
+        }
+    }
+
+    fn fill(&mut self, status: &Status) -> Result<(), Box<dyn std::error::Error>> {
+        let attention = attention(status);
+        self.text.set_text(&status.text);
+        for row in self.rows.iter().filter(|row| self.has(row)) {
+            self.menu.remove(row)?;
+        }
+        self.visible = 0;
+        for (row, text) in self.rows.iter().zip(&attention) {
+            if let Some(text) = text {
+                row.set_text(text);
+                self.menu.insert(row, ROWS_AT + self.visible)?;
+                self.visible += 1;
+            }
+        }
+        let lines: Vec<String> = std::iter::once(platform::tooltip(&status.text))
+            .chain(attention.into_iter().flatten())
+            .collect();
+        self.icon.set_tooltip(Some(lines.join("\n")))?;
+        let look = Look::of(status);
+        if look != self.look {
+            platform::set_icon(&self.icon, look.icon()?)?;
+            self.look = look;
+        }
+        Ok(())
+    }
+
+    fn has(&self, row: &MenuItem) -> bool {
+        self.menu.items().iter().any(|item| item.id() == row.id())
+    }
+}
+
+fn attention(status: &Status) -> [Option<String>; 3] {
+    let row = |count: usize, word| (count > 0).then(|| plural(count as u64, word));
+    [
+        row(status.requests, "pairing request"),
+        row(status.offers, "offered folder"),
+        row(status.conflicts, "conflict"),
+    ]
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Look {
+    mark: [u8; 3],
+    dot: Option<[u8; 3]>,
+}
+
+impl Look {
+    fn of(status: &Status) -> Self {
+        let dot = if status.tone == Tone::Danger {
+            Some(CRIMSON)
+        } else if status.conflicts > 0 {
+            Some(VIOLET)
+        } else {
+            (status.requests + status.offers > 0).then_some(JADE)
+        };
+        let mark = match status.tone {
+            Tone::Muted => GRAY,
+            Tone::Sync | Tone::Danger => JADE,
+        };
+        Self { mark, dot }
+    }
+
+    fn icon(self) -> Result<Icon, Box<dyn std::error::Error>> {
+        let mut reader = png::Decoder::new(std::io::Cursor::new(MARK)).read_info()?;
+        let (width, height) = (reader.info().width, reader.info().height);
+        let mut pixels = vec![0; (width * height * 4) as usize];
+        reader.next_frame(&mut pixels)?;
+        for (at, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            pixel[..3].copy_from_slice(&self.mark);
+            let Some(color) = self.dot else {
+                continue;
+            };
+            let x = (at as u32 % width) as f32 + 0.5 - DOT_CENTER;
+            let y = (at as u32 / width) as f32 + 0.5 - DOT_CENTER;
+            let distance = x.hypot(y);
+            let outside = (distance - DOT_RADIUS - DOT_GAP + 0.5).clamp(0.0, 1.0);
+            pixel[3] = (f32::from(pixel[3]) * outside) as u8;
+            let inside = (DOT_RADIUS - distance + 0.5).clamp(0.0, 1.0);
+            if inside > 0.0 {
+                pixel[..3].copy_from_slice(&color);
+                pixel[3] = (255.0 * inside) as u8;
+            }
+        }
+        Ok(Icon::from_rgba(pixels, width, height)?)
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::*;
+
+    pub const MENU_ON_CLICK: bool = false;
+    pub const TITLE: &str = "Synche";
+
+    pub fn tooltip(text: &str) -> String {
+        text.to_string()
+    }
+
+    pub fn run(first: TrayView, mut views: Views) {
+        let Some(mut tray) = Tray::try_new(&first) else {
+            return;
+        };
+        while let Some(view) = next(&mut views) {
+            tray.show(&view);
+        }
+    }
+
+    pub fn first_icon(builder: TrayIconBuilder, icon: Icon) -> TrayIconBuilder {
+        builder.with_icon(icon)
+    }
+
+    pub fn set_icon(tray: &TrayIcon, icon: Icon) -> tray_icon::Result<()> {
+        tray.set_icon(Some(icon))
+    }
+
+    pub fn daemon_stopped(code: i32) -> i32 {
+        code
+    }
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, MSG, PostThreadMessageW, TranslateMessage, WM_APP,
+    };
+
+    pub const MENU_ON_CLICK: bool = false;
+    pub const TITLE: &str = "Synche";
+
+    pub fn tooltip(text: &str) -> String {
+        format!("Synche: {text}")
+    }
+
+    pub fn run(first: TrayView, mut views: Views) {
+        let Some(mut tray) = Tray::try_new(&first) else {
+            return;
+        };
+        let thread = unsafe { GetCurrentThreadId() };
+        let mut changes = views.clone();
+        std::thread::spawn(move || {
+            loop {
+                let open = next(&mut changes).is_some();
+                unsafe { PostThreadMessageW(thread, WM_APP, 0, 0) };
+                if !open {
+                    return;
+                }
+            }
+        });
+        let mut message = MSG::default();
+        while let Ok(changed) = views.has_changed() {
+            if changed && let Some(view) = views.borrow_and_update().clone() {
+                tray.show(&view);
+            }
+            unsafe {
+                if GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) <= 0 {
+                    return;
+                }
+                TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+    }
+
+    pub fn first_icon(builder: TrayIconBuilder, icon: Icon) -> TrayIconBuilder {
+        builder.with_icon(icon)
+    }
+
+    pub fn set_icon(tray: &TrayIcon, icon: Icon) -> tray_icon::Result<()> {
+        tray.set_icon(Some(icon))
+    }
+
+    pub fn daemon_stopped(code: i32) -> i32 {
+        code
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::*;
+    use dispatch2::DispatchQueue;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+    use objc2_core_graphics::CGSessionCopyCurrentDictionary;
+    use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
+    use std::cell::RefCell;
+
+    pub const MENU_ON_CLICK: bool = true;
+    pub const TITLE: &str = "";
+
+    thread_local! {
+        static TRAY: RefCell<Option<Tray>> = const { RefCell::new(None) };
+    }
+
+    pub fn tooltip(text: &str) -> String {
+        format!("Synche: {text}")
+    }
+
+    pub fn run(first: TrayView, mut views: Views) {
+        let Some(main_thread) = MainThreadMarker::new() else {
+            return;
+        };
+        if CGSessionCopyCurrentDictionary().is_none() {
+            tracing::info!("no tray icon: there is no desktop session");
+            return;
+        }
+        let _awake = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+            NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+            &NSString::from_str("Syncing folders"),
+        );
+        let app = NSApplication::sharedApplication(main_thread);
+        app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        let queue = DispatchQueue::main();
+        queue.exec_async(move || TRAY.set(Tray::try_new(&first)));
+        std::thread::spawn(move || {
+            while let Some(view) = next(&mut views) {
+                queue.exec_async(move || {
+                    TRAY.with_borrow_mut(|tray| {
+                        if let Some(tray) = tray {
+                            tray.show(&view);
+                        }
+                    });
+                });
+            }
+        });
+        app.run();
+    }
+
+    pub fn first_icon(builder: TrayIconBuilder, icon: Icon) -> TrayIconBuilder {
+        builder.with_icon_templated(icon)
+    }
+
+    pub fn set_icon(tray: &TrayIcon, icon: Icon) -> tray_icon::Result<()> {
+        tray.set_icon_templated(Some(icon))
+    }
+
+    pub fn daemon_stopped(code: i32) -> i32 {
+        std::process::exit(code)
+    }
+}

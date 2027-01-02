@@ -9,6 +9,7 @@
 - [Sync over Tailscale](#sync-over-tailscale)
 - [Open the GUI from another device](#open-the-gui-from-another-device)
 - [Configuration](#configuration)
+- [Tray icon](#tray-icon)
 - [Manage the service](#manage-the-service)
 - [Troubleshooting](#troubleshooting)
 
@@ -135,6 +136,7 @@ Most settings are under **Settings**. The rest are in `config.toml`; restart Syn
 
 ```toml
 home_path = "/home/me/Synche"
+tray = true                     # icon in the system tray
 
 [ports]
 http = 42880                   # web GUI
@@ -158,6 +160,16 @@ addresses = ["192.168.1.10:42882"]   # optional: a fixed address to try
 
 `--http-port`, `--sync-port` and `--http-bind` override the file. `--config-dir DIR` keeps the configuration, data and logs under `DIR`. `synche --help` lists everything.
 
+## Tray icon
+
+Synche shows an icon in the system tray, or in the menu bar on macOS. Its menu says what Synche is doing, lists pairing requests, offered folders and conflicts, opens the GUI and quits Synche. On Linux and Windows, clicking the icon opens the GUI.
+
+A dot on the icon means that something needs you: red for an error or a stopped folder, violet for a conflict, green for a pairing request or an offered folder. macOS shows the icon and the dot in one color. A gray icon means that no device is connected or that files are waiting for one.
+
+After you quit, Synche starts again at the next login, or with the start command [below](#manage-the-service).
+
+To hide the icon, set `tray = false` at the top of `config.toml`. GNOME needs the [AppIndicator extension](https://extensions.gnome.org/extension/615/appindicator-support/), which Ubuntu includes.
+
 ## Manage the service
 
 **Linux**
@@ -166,6 +178,7 @@ addresses = ["192.168.1.10:42882"]   # optional: a fixed address to try
 systemctl --user status synche
 systemctl --user restart synche
 systemctl --user stop synche
+systemctl --user start synche
 ```
 
 **macOS**
@@ -174,7 +187,8 @@ systemctl --user stop synche
 launchctl print gui/$(id -u)/dev.synche           # status
 launchctl kickstart -k gui/$(id -u)/dev.synche    # restart
 launchctl bootout gui/$(id -u)/dev.synche         # stop
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.synche.plist   # start
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/dev.synche.plist   # start after a stop
+launchctl kickstart gui/$(id -u)/dev.synche       # start after Quit in the menu bar
 ```
 
 **Windows**
@@ -185,7 +199,7 @@ Stop-Process -Name synche                                                # stop
 conhost.exe --headless "$env:LOCALAPPDATA\Programs\Synche\synche.exe"    # start
 ```
 
-On Linux and macOS the service restarts Synche if it exits. On Windows it starts again at the next sign-in.
+On Linux and macOS the service restarts Synche if it fails. On Windows it starts again at the next sign-in.
 
 ## Troubleshooting
 

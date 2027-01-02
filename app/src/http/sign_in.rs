@@ -1,4 +1,5 @@
 use super::auth::TICKET_TTL_MS;
+use std::ffi::OsStr;
 use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -72,8 +73,25 @@ fn remove_stale_pages(dir: &Path) {
     }
 }
 
-pub fn open_in_browser(path: &Path) -> Result<(), String> {
-    let mut command = opener(path)?;
+pub fn open_in_browser(target: impl AsRef<OsStr>) -> Result<(), String> {
+    launch(opener(target.as_ref())?)
+}
+
+#[cfg(target_os = "linux")]
+pub fn open_from_service(target: &str) -> Result<(), String> {
+    let mut command = Command::new("systemd-run");
+    command
+        .args(["--user", "--quiet", "--collect", "--wait"])
+        .args(["--property=KillMode=process", "xdg-open", target]);
+    launch(command).or_else(|_| open_in_browser(target))
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn open_from_service(target: &str) -> Result<(), String> {
+    open_in_browser(target)
+}
+
+fn launch(mut command: Command) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -97,21 +115,21 @@ fn wait_briefly(mut child: Child) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
-fn opener(path: &Path) -> Result<Command, String> {
+fn opener(target: &OsStr) -> Result<Command, String> {
     let mut command = Command::new("cmd");
-    command.args(["/C", "start", ""]).arg(path);
+    command.args(["/C", "start", ""]).arg(target);
     Ok(command)
 }
 
 #[cfg(target_os = "macos")]
-fn opener(path: &Path) -> Result<Command, String> {
+fn opener(target: &OsStr) -> Result<Command, String> {
     let mut command = Command::new("open");
-    command.arg(path);
+    command.arg(target);
     Ok(command)
 }
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn opener(path: &Path) -> Result<Command, String> {
+fn opener(target: &OsStr) -> Result<Command, String> {
     let desktop = ["DISPLAY", "WAYLAND_DISPLAY", "BROWSER"]
         .iter()
         .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()));
@@ -119,7 +137,7 @@ fn opener(path: &Path) -> Result<Command, String> {
         return Err("there is no desktop session".to_string());
     }
     let mut command = Command::new("xdg-open");
-    command.arg(path);
+    command.arg(target);
     Ok(command)
 }
 

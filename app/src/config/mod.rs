@@ -20,8 +20,9 @@ fn section_mut<'a>(doc: &'a mut DocumentMut, name: &str) -> &'a mut dyn TableLik
 const CONFIG_FILE: &str = "config.toml";
 const LEGACY_BAK_SUFFIX: &str = ".0.0.x.bak";
 
-const KNOWN_TOP_LEVEL: [&str; 8] = [
+const KNOWN_TOP_LEVEL: [&str; 9] = [
     "home_path",
+    "tray",
     "ports",
     "http",
     "device",
@@ -119,6 +120,7 @@ pub struct RevokedDevice {
 #[derive(Debug, Clone)]
 pub struct Config {
     pub home_path: PathBuf,
+    pub tray: bool,
     pub sync_port: Option<u16>,
     pub http_port: Option<u16>,
     pub http_bind: Option<IpAddr>,
@@ -566,6 +568,13 @@ fn config_from_doc(doc: &DocumentMut) -> Result<Config, ConfigError> {
         return Err(invalid("home_path", "empty"));
     }
 
+    let tray = match doc.get("tray") {
+        None => true,
+        Some(item) => item
+            .as_bool()
+            .ok_or_else(|| invalid("tray", "not a boolean"))?,
+    };
+
     let sync_port = opt_port(doc, "sync")?;
     let http_port = opt_port(doc, "http")?;
     let http_bind = match doc.get("http") {
@@ -632,6 +641,7 @@ fn config_from_doc(doc: &DocumentMut) -> Result<Config, ConfigError> {
 
     Ok(Config {
         home_path: PathBuf::from(home_path),
+        tray,
         sync_port,
         http_port,
         http_bind,
