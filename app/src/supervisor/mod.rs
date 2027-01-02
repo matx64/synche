@@ -31,6 +31,7 @@ mod links;
 mod observer;
 pub(crate) mod place;
 mod tasks;
+mod worktrees;
 
 pub use fleet::{
     Fleet, RESTART_BACKOFF_MAX, RESTART_BACKOFF_START, SupCommand, SupDeps, handle_command,
@@ -144,6 +145,8 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
     );
     let sessions = SessionSet::new(key.id());
     let registry = FolderRegistry::new();
+    registry.links().load(&store).await?;
+    let (command_tx, mut command_rx) = mpsc::channel::<SupCommand>(32);
     let offers = Arc::new(Offers::default());
     let puller = PullWorker::new(store.clone(), registry.clone(), sessions.clone());
     let clock: Arc<dyn WallClock> = Arc::new(SystemClock);
@@ -159,7 +162,11 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
         registry: registry.clone(),
     });
     let close_signal = CloseSignal::default();
-    let transport = git::GitTransport::start(&dirs, key.id(), git, &registry, &store, &trust);
+    let host = Arc::new(worktrees::FleetHost {
+        commands: command_tx.clone(),
+        offers: offers.clone(),
+    });
+    let transport = git::GitTransport::start(&dirs, key.id(), git, &registry, &store, &trust, host);
     let git = transport.capability();
     let lan_name = config.lan_discovery.then_some(device_name.clone());
     let endpoint = Arc::new(
@@ -240,7 +247,6 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
     wanted_task(deps.clone(), wanted_tx, close_signal.clone());
     revoked_task(deps.clone(), close_signal.clone());
     let (events_tx, _events_rx) = http::sse::channel();
-    let (command_tx, mut command_rx) = mpsc::channel::<SupCommand>(32);
     let http_port = ports
         .http_port
         .or(config.http_port)
@@ -315,6 +321,7 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
     ));
     tokio::spawn(signal_watcher(close_signal.clone()));
 
+    let mut folder_changes = registry.changes();
     let mut restart_tick = tokio::time::interval(Duration::from_millis(RESTART_TICK_MS));
     let outcome: Result<(), Fatal> = loop {
         tokio::select! {
@@ -332,10 +339,12 @@ pub async fn run(dirs: crate::util::dirs::SyncheDirs, ports: CliPorts) -> Result
                     Err(e) => break Err(Fatal::Io(io::Error::other(e.to_string()))),
                 }
             }
+            _ = folder_changes.changed() => worktrees::follow_parents(&deps).await,
             _ = restart_tick.tick() => fleet.reap_and_restart(&deps).await,
         }
     };
     close_signal.signal(Close::Shutdown);
+    drop(command_rx);
     dialer_task.abort();
     let network = async {
         let _ = tokio::time::timeout(SHUTDOWN_SESSION_TIMEOUT, async {

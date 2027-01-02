@@ -3,7 +3,7 @@ use crate::model::{FileInfo, ReplicaRecord};
 use crate::util::paths::{MAX_COMPONENT_BYTES, MAX_PATH_BYTES};
 use serde::{Deserialize, Serialize};
 
-pub const PROTOCOL_VERSION: u16 = 1;
+pub const PROTOCOL_VERSION: u16 = 2;
 pub const CAP_GIT: u64 = 1 << 0;
 
 pub const MAX_NAME_BYTES: usize = 64;
@@ -74,6 +74,7 @@ pub struct FolderState {
     pub epoch: u64,
     pub restart: bool,
     pub paused: bool,
+    pub worktree: bool,
 }
 
 impl FolderState {
@@ -225,6 +226,13 @@ pub struct WorktreeMark {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedWorktree {
+    pub folder_id: crate::model::FolderId,
+    pub name: String,
+    pub head: Head,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoState {
     pub folder_id: crate::model::FolderId,
     pub repo: String,
@@ -234,17 +242,11 @@ pub struct RepoState {
     pub worktrees: Vec<WorktreeInfo>,
     pub refs: [u8; 32],
     pub marks: Vec<WorktreeMark>,
+    pub linked: Vec<LinkedWorktree>,
+    pub unlinked: Vec<crate::model::FolderId>,
 }
 
 impl RepoState {
-    fn decode(payload: &[u8]) -> Result<Self, crate::net::codec::CodecError> {
-        use crate::net::codec::TAG_REPO_STATE;
-        decode_inner(TAG_REPO_STATE, payload).or_else(|_| {
-            let without_marks = [payload, &[0]].concat();
-            decode_inner(TAG_REPO_STATE, &without_marks)
-        })
-    }
-
     pub fn validate(&self) -> Result<(), &'static str> {
         validate_repo_path(&self.repo)?;
         self.head.validate(self.object_format)?;
@@ -267,6 +269,15 @@ impl RepoState {
             if mark.counter >= i64::MAX as u64 {
                 return Err("worktree mark");
             }
+        }
+        if self.linked.len() > MAX_WORKTREES || self.unlinked.len() > MAX_WORKTREES {
+            return Err("linked worktrees");
+        }
+        for linked in &self.linked {
+            if linked.name.len() > MAX_NAME_HINT_BYTES {
+                return Err("linked worktree name");
+            }
+            linked.head.validate(self.object_format)?;
         }
         Ok(())
     }
@@ -351,7 +362,7 @@ impl ControlMsg {
             }
             TAG_INDEX => ControlMsg::Index(decode_inner::<IndexBatch>(tag, payload)?),
             TAG_INDEX_UPDATE => ControlMsg::IndexUpdate(decode_inner::<IndexBatch>(tag, payload)?),
-            TAG_REPO_STATE => ControlMsg::RepoState(RepoState::decode(payload)?),
+            TAG_REPO_STATE => ControlMsg::RepoState(decode_inner::<RepoState>(tag, payload)?),
             TAG_CLOSE => ControlMsg::Close(decode_inner::<Close>(tag, payload)?),
             _ => return Err(CodecError::UnknownTag(tag)),
         };

@@ -5,6 +5,7 @@ mod apply_remote;
 pub mod author;
 pub mod commit;
 pub mod ignore;
+pub mod links;
 pub mod marker;
 pub mod needs;
 pub mod pull;
@@ -205,7 +206,6 @@ pub enum WorktreeState {
     Synced,
     Pending,
     Local,
-    Outside,
 }
 
 impl WorktreeState {
@@ -214,7 +214,6 @@ impl WorktreeState {
             WorktreeState::Synced => "synced",
             WorktreeState::Pending => "pending",
             WorktreeState::Local => "local",
-            WorktreeState::Outside => "outside",
         }
     }
 }
@@ -750,6 +749,7 @@ pub struct FolderRegistry {
     signals: Signals,
     resyncs: tokio::sync::broadcast::Sender<DeviceId>,
     resynced: StdMutex<HashMap<DeviceId, u64>>,
+    links: links::Links,
 }
 
 impl FolderRegistry {
@@ -765,7 +765,12 @@ impl FolderRegistry {
             },
             resyncs: tokio::sync::broadcast::channel(64).0,
             resynced: StdMutex::new(HashMap::new()),
+            links: links::Links::default(),
         })
+    }
+
+    pub fn links(&self) -> &links::Links {
+        &self.links
     }
 
     pub fn changes(&self) -> tokio::sync::watch::Receiver<u64> {

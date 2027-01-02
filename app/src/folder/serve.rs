@@ -252,6 +252,7 @@ pub(crate) async fn resync_peer(
 async fn build_state(
     store: &Store,
     trust: &Arc<TrustStore>,
+    registry: &FolderRegistry,
     ctx: &FolderCtx,
     peer: &DeviceId,
 ) -> Option<FolderState> {
@@ -276,6 +277,7 @@ async fn build_state(
         epoch: status.epoch,
         restart: false,
         paused: status.paused(),
+        worktree: registry.links().get(folder).is_some(),
     })
 }
 
@@ -287,7 +289,9 @@ impl FolderExchange for LocalFolderExchange {
             if !ctx.shared(peer) {
                 continue;
             }
-            if let Some(state) = build_state(&self.store, &self.trust, &ctx, peer).await {
+            if let Some(state) =
+                build_state(&self.store, &self.trust, &self.registry, &ctx, peer).await
+            {
                 out.push(state);
             }
         }
@@ -304,7 +308,7 @@ impl FolderExchange for LocalFolderExchange {
 
     async fn entry(&self, peer: &DeviceId, folder: FolderId) -> Option<FolderState> {
         let ctx = self.registry.get(folder)?;
-        build_state(&self.store, &self.trust, &ctx, peer).await
+        build_state(&self.store, &self.trust, &self.registry, &ctx, peer).await
     }
 
     fn published(&self, peer: &DeviceId, folder: FolderId) -> Option<Published> {
@@ -372,8 +376,12 @@ impl FolderExchange for LocalFolderExchange {
         Some(self.registry.resync_requests())
     }
 
+    fn is_worktree(&self, folder: FolderId) -> bool {
+        self.registry.links().get(folder).is_some()
+    }
+
     fn offer(&self, peer: &DeviceId, entry: &FolderState) {
-        if self.registry.get(entry.folder_id).is_some() {
+        if entry.worktree || self.registry.get(entry.folder_id).is_some() {
             return;
         }
         self.offers.record(Offer {

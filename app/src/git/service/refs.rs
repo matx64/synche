@@ -1,11 +1,11 @@
 use super::GitService;
 use super::command::{GitError, WorkTree};
+use super::linked::{Locator, Spot};
 use super::state::RawWorktree;
-use crate::folder::ignore::{ChainCache, IgnoreRules};
 use crate::folder::{BranchDivergence, FolderCtx, GitNote};
 use crate::model::DeviceId;
 use crate::net::messages::{Head, ObjectFormat, RepoState};
-use crate::util::paths::{RelativePath, device_id_text, real_path};
+use crate::util::paths::device_id_text;
 use crate::util::sync::MutexExt as _;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
@@ -399,35 +399,30 @@ async fn refresh_worktrees(
     if moved.is_empty() && due.is_empty() {
         return;
     }
-    let root = real_path(&ctx.root).unwrap_or_else(|_| ctx.root.clone());
+    let mut locator = Locator::new(service, ctx);
     let mut listed = BTreeSet::new();
     for raw in worktrees {
-        if raw.bare || raw.prunable || raw.abs == root.join(&key.1) {
+        if raw.bare || raw.prunable || locator.is_main(raw, &key.1) {
             continue;
         }
-        let Some(rel) = raw
-            .abs
-            .strip_prefix(&root)
-            .ok()
-            .and_then(|rest| rest.to_str())
-            .and_then(|rest| RelativePath::try_new(rest).ok())
-        else {
-            continue;
+        let at = match locator.spot(&raw.abs) {
+            Spot::Inside(rel) => ctx.abs(&rel),
+            Spot::Apart(_) => raw.abs.clone(),
         };
-        listed.insert(rel.clone());
+        listed.insert(at.clone());
         let branch = match &raw.head {
             Some(Head::Branch(branch, _)) => Some(branch),
             _ => None,
         };
         if branch.is_some_and(|branch| elsewhere.contains_key(branch)) {
-            due.remove(&rel);
+            due.remove(&at);
             continue;
         }
-        if !branch.is_some_and(|branch| moved.contains(branch)) && !due.contains(&rel) {
+        if !branch.is_some_and(|branch| moved.contains(branch)) && !due.contains(&at) {
             continue;
         }
         let worktree = WorkTree::with_retries(
-            ctx.abs(&rel),
+            at.clone(),
             service.env.clone(),
             service.lock_retries.clone(),
         );
@@ -436,15 +431,15 @@ async fn refresh_worktrees(
             .await
         {
             Ok(_) => {
-                due.remove(&rel);
+                due.remove(&at);
             }
             Err(error) => {
                 tracing::warn!("could not refresh the worktree index: {error}");
-                due.insert(rel);
+                due.insert(at);
             }
         }
     }
-    due.retain(|rel| listed.contains(rel));
+    due.retain(|at| listed.contains(at));
     let mut all = service.stale_worktrees.locked();
     if due.is_empty() {
         all.remove(key);
@@ -453,17 +448,20 @@ async fn refresh_worktrees(
     }
 }
 
-fn checked_out_elsewhere(
+pub(super) fn checked_out_elsewhere(
+    service: &GitService,
     ctx: &FolderCtx,
-    repo: &str,
+    state: &RepoState,
     worktrees: &[RawWorktree],
 ) -> BTreeMap<String, String> {
-    let root = real_path(&ctx.root).unwrap_or_else(|_| ctx.root.clone());
-    let rules = IgnoreRules::new(ctx.spec.ignore_patterns.clone());
-    let mut cache = ChainCache::new();
+    let mut locator = Locator::new(service, ctx);
+    let marks = service
+        .known_marks(&(ctx.spec.folder_id, state.repo.clone()))
+        .unwrap_or_default();
+    let removed = |rel: &str| marks.get(rel).is_some_and(|mark| mark.removed);
     let mut out = BTreeMap::new();
     for raw in worktrees {
-        if raw.bare || raw.prunable || raw.abs == root.join(repo) {
+        if raw.bare || locator.is_main(raw, &state.repo) {
             continue;
         }
         let Some(name) = (match &raw.head {
@@ -472,29 +470,28 @@ fn checked_out_elsewhere(
         }) else {
             continue;
         };
-        let Some(rel) = raw
-            .abs
-            .strip_prefix(&root)
-            .ok()
-            .and_then(|rest| rest.to_str())
-            .and_then(|rest| RelativePath::try_new(rest).ok())
-        else {
-            out.insert(name.clone(), raw.abs.to_string_lossy().into_owned());
-            continue;
-        };
-        if ctx.is_local_worktree(&rel)
-            || rules.decide(&ctx.root, &rel, true, &mut cache).is_ignored()
-        {
-            out.insert(name.clone(), rel.as_str().to_string());
+        match locator.spot(&raw.abs) {
+            Spot::Inside(rel) => {
+                let missing = raw.prunable && !removed(rel.as_str());
+                if missing || ctx.is_local_worktree(&rel) || locator.ignores(&rel) {
+                    out.insert(name.clone(), rel.as_str().to_string());
+                }
+            }
+            Spot::Apart(link) => {
+                if raw.prunable || !link.is_some_and(|link| service.follows(&link, name, state)) {
+                    out.insert(name.clone(), raw.abs.to_string_lossy().into_owned());
+                }
+            }
         }
     }
     out
 }
 
-fn set_checkout_notes(
+fn hold_branches(
     service: &GitService,
     ctx: &FolderCtx,
     key: &super::RepoKey,
+    device: DeviceId,
     current: &BTreeMap<String, String>,
     local: &LocalState,
 ) {
@@ -507,24 +504,7 @@ fn set_checkout_notes(
             held.insert(branch.clone(), path.clone());
         }
     }
-    let previous = service.checkouts.locked().remove(key).unwrap_or_default();
-    for (branch, path) in &held {
-        ctx.set_git_note(
-            GitNote::Checkout,
-            &format!("{}\u{1}{branch}", key.1),
-            Some(format!(
-                "branch {branch} checked out in an unsynced worktree: {path}"
-            )),
-        );
-    }
-    for branch in previous.keys() {
-        if !held.contains_key(branch) {
-            ctx.set_git_note(GitNote::Checkout, &format!("{}\u{1}{branch}", key.1), None);
-        }
-    }
-    if !held.is_empty() {
-        service.checkouts.locked().insert(key.clone(), held);
-    }
+    service.hold(ctx, key, GitNote::Checkout, Some(device), held);
 }
 
 fn place(repo: &str) -> &str {
@@ -575,7 +555,7 @@ pub(super) async fn apply(
         #[cfg(all(test, unix))]
         holds::at(place(repo)).await;
         let worktrees = super::state::worktree_list(tree).await?;
-        elsewhere = checked_out_elsewhere(ctx, repo, &worktrees);
+        elsewhere = checked_out_elsewhere(service, ctx, state, &worktrees);
         rows.clear();
         let mut lost = false;
         let mut moved_head = false;
@@ -684,7 +664,7 @@ pub(super) async fn apply(
     let Some(local) = snapshot else {
         return Ok(());
     };
-    set_checkout_notes(service, ctx, &key, &elsewhere, &local);
+    hold_branches(service, ctx, &key, device, &elsewhere, &local);
     ctx.set_git_divergences(repo, device, rows);
     let note =
         diverged_head.then(|| format!("head diverged in {}: {}", place(repo), device.short()));

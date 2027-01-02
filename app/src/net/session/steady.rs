@@ -313,8 +313,13 @@ pub(super) async fn apply_folder_entries(
     claim: &ClaimHandle,
 ) -> Option<Close> {
     let remote = peer.exchange.remote;
-    for entry in entries {
+    for mut entry in entries {
         let folder = entry.folder_id;
+        if deps.folders.shared(&remote, folder)
+            && entry.worktree != deps.folders.is_worktree(folder)
+        {
+            entry.shared = false;
+        }
         let mut resync = false;
         if entry.shared && deps.folders.shared(&remote, folder) {
             match store_vouches(deps, peer, rt, claim, folder, entry.vouches.clone()).await {

@@ -289,6 +289,7 @@ async fn test_admission_and_pairing() {
             epoch: 1,
             restart: false,
             paused: false,
+            worktree: false,
         };
         let mut unknown_offer = offer.clone();
         unknown_offer.folder_id = UNKNOWN_FOLDER;

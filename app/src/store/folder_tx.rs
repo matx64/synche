@@ -359,6 +359,13 @@ impl FolderTx {
         Ok(())
     }
 
+    pub async fn save_worktree_link(
+        &mut self,
+        link: &crate::folder::links::Link,
+    ) -> Result<(), StoreError> {
+        super::worktree_links::write_link(&mut *self.tx, link).await
+    }
+
     pub async fn set_folder_root(&mut self, path: Option<&str>) -> Result<(), StoreError> {
         let blob = folder_to_blob(self.folder_id);
         sqlx::query("DELETE FROM folder_roots WHERE folder_id = ?")

@@ -8,6 +8,7 @@ mod peers;
 mod queries;
 mod records;
 mod schema;
+mod worktree_links;
 
 pub use folder_ops::{FileWrite, NeedRow, NeedWrite};
 pub use folder_tx::FolderTx;

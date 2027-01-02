@@ -372,8 +372,7 @@ impl GitService {
             fetch::fetch(&tree, &url, &remote, &self.helper).await?;
         }
         refs::apply(&tree, &ctx, self, *device, &remote, &state).await?;
-        self.apply(&tree, &ctx, key, &state, &self.env, &self.lock_retries)
-            .await?;
+        self.apply(&tree, &ctx, key, *device, &state).await?;
         Ok(())
     }
 

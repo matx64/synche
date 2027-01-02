@@ -102,11 +102,13 @@ Synche is not a backup: a deletion reaches every device.
 Put a repository inside a synced folder and it syncs as a repository: commits, branches, the current branch and linked worktrees, plus uncommitted edits. Every device needs git 2.48 or newer; without it the folder syncs plain files and shows a warning.
 
 - A commit or a branch switch on one device appears on the others.
-- `git worktree add` creates the worktree on every device, when its path is inside the repository's own directory. Elsewhere in the synced folder only its files sync. Removing it removes it everywhere, except where it still has files or unfinished work.
+- `git worktree add` creates the worktree on every device, wherever its path is. Inside the folder it gets the same path. Outside it, or in a directory that `.gitignore` excludes, the other device puts it in `worktrees/<repository>/<name>` in its home folder.
+- `git worktree remove` removes it everywhere, except where it still has files or unfinished work. Deleting or moving its directory by hand, or unplugging its drive, removes nothing elsewhere while git still lists the worktree.
+- A branch switch inside an existing worktree stays on that device.
 - If two devices commit to the same branch, nothing moves. The folder's page shows how far they are apart. Merge or rebase on one device and the other follows.
 - Deleting a branch affects that device only. Delete it while Synche runs, or it comes back from the other devices.
 - Staged changes, stashes, tags, submodules and bare repositories do not sync.
-- To keep a worktree on one device, mark it local-only on the folder's page.
+- To keep a worktree on one device, mark it **Local only** on the page of its repository's folder.
 
 ## Sync over Tailscale
 

@@ -7,6 +7,7 @@ use super::{GitService, RepoKey};
 use crate::folder::commit::check_ancestors;
 use crate::folder::{FolderCtx, GitNote, is_permanently_excluded};
 use crate::git::{RepoKind, repo_kind};
+use crate::model::DeviceId;
 use crate::net::messages::{Head, RepoState};
 use crate::util::paths::{RelativePath, real_path};
 use crate::util::sync::MutexExt as _;
@@ -25,7 +26,7 @@ fn random_suffix() -> Result<String, getrandom::Error> {
     Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-fn target_of(head: &Head) -> Option<(String, bool)> {
+pub(super) fn target_of(head: &Head) -> Option<(String, bool)> {
     match head {
         Head::Branch(name, _) => Some((name.clone(), false)),
         Head::Detached(oid) => Some((oid.clone(), true)),
@@ -41,14 +42,29 @@ fn refused(ctx: &FolderCtx, repo: &str, path: &RelativePath, why: &str) {
     );
 }
 
-fn inside_repo(repo: &str, rel: &RelativePath) -> bool {
-    if repo.is_empty() {
-        return true;
+fn in_another_repo(ctx: &FolderCtx, repo: &str, rel: &RelativePath) -> bool {
+    let holds = |outer: &str, inner: &str| {
+        outer.is_empty()
+            || inner == outer
+            || inner
+                .strip_prefix(outer)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    let repos = ctx.repos();
+    let paths = repos
+        .iter()
+        .filter(|known| known.kind == RepoKind::Repository)
+        .map(|known| known.path.as_ref().map_or("", |path| path.as_str()));
+    let mut owner = None;
+    for path in paths.chain([repo]) {
+        if !path.is_empty() && holds(rel.as_str(), path) {
+            return true;
+        }
+        if holds(path, rel.as_str()) && owner.is_none_or(|known: &str| known.len() < path.len()) {
+            owner = Some(path);
+        }
     }
-    match RelativePath::try_new(repo) {
-        Ok(repo) => rel.starts_with_dir(&repo) && rel.as_str() != repo.as_str(),
-        Err(_) => false,
-    }
+    owner.is_some_and(|owner| owner != repo)
 }
 
 pub(super) fn target_allowed(
@@ -62,8 +78,8 @@ pub(super) fn target_allowed(
     if is_permanently_excluded(rel) {
         return Err("the path is permanently excluded".to_string());
     }
-    if !inside_repo(repo, rel) {
-        return Err("the path is outside the announcing repository".to_string());
+    if in_another_repo(ctx, repo, rel) {
+        return Err("the path is in another repository".to_string());
     }
     check_ancestors(&ctx.root, rel)?;
     if std::fs::symlink_metadata(ctx.abs(rel)).is_ok_and(|meta| !meta.is_dir()) {
@@ -229,7 +245,7 @@ async fn add_worktree(
     Ok(Linked::New)
 }
 
-async fn refresh_index(at: &Path, env: &GitEnv, retries: &Arc<[Duration]>) {
+pub(super) async fn refresh_index(at: &Path, env: &GitEnv, retries: &Arc<[Duration]>) {
     let worktree = WorkTree::with_retries(at.to_path_buf(), env.clone(), retries.clone());
     if let Err(error) = worktree
         .write(&["reset", "--mixed", "--quiet", "HEAD", "--"])
@@ -291,9 +307,8 @@ impl GitService {
         tree: &WorkTree,
         ctx: &FolderCtx,
         key: &RepoKey,
+        device: DeviceId,
         state: &RepoState,
-        env: &GitEnv,
-        retries: &Arc<[Duration]>,
     ) -> Result<(), SyncError> {
         self.settle_worktrees(tree, ctx, key).await?;
         let marks = self.marks(key).await?;
@@ -328,7 +343,7 @@ impl GitService {
             match add_worktree(tree, ctx, &key.1, &rel, &(reference, detach), &abs).await {
                 Ok(linked) => {
                     if matches!(linked, Linked::New) {
-                        refresh_index(&abs, env, retries).await;
+                        refresh_index(&abs, &self.env, &self.lock_retries).await;
                     }
                     self.forget_refused(ctx, key, &rel);
                     let counter = own.map_or(1, |own| own.counter).max(said.highest());
@@ -342,6 +357,7 @@ impl GitService {
                 }
             }
         }
+        failed |= !self.place_linked(tree, ctx, key, device, state).await?;
         let announced = self.announced_worktrees(key);
         self.sweep_refused(ctx, key, &announced);
         self.refresh_pending(ctx.spec.folder_id);

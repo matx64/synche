@@ -665,6 +665,10 @@ dialog::backdrop {
     text-decoration: none;
 }
 
+.list-row-nested {
+    padding-left: calc(var(--space-6) * 2);
+}
+
 a.list-row:hover,
 .list-row[aria-current="true"] {
     background: var(--color-surface-2);

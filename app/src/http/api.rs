@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use crate::config::RelayChoice;
 use crate::discovery::SharedBook;
 use crate::folder::activity::{Direction, Transfer};
+use crate::folder::links::LinkState;
 use crate::folder::{ApiCommand, FolderMsg, ResolveAction};
 use crate::http::HttpState;
 use crate::http::auth;
@@ -424,6 +425,13 @@ async fn folders(State(state): State<Arc<HttpState>>) -> Response {
     let mut out = Vec::new();
     for row in rows {
         let id = row.folder_id;
+        let link = state.registry.links().get(id);
+        if link
+            .as_ref()
+            .is_some_and(|link| link.state == LinkState::Removed)
+        {
+            continue;
+        }
         let ctx = state.registry.get(id);
         let status = ctx.as_ref().map(|ctx| ctx.status());
         let state_text = match &status {
@@ -439,6 +447,7 @@ async fn folders(State(state): State<Arc<HttpState>>) -> Response {
                 Err(_) => root,
             });
         }
+        view["worktree_of"] = json!(link.map(|link| format!("{:x}", link.parent)));
         view["items"] = json!(counts.items);
         view["needs"] = json!(counts.needs);
         view["pending"] = json!(counts.pending);

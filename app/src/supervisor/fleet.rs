@@ -1,4 +1,5 @@
 use super::place::{self, Location};
+use super::worktrees::{self, WorktreeChange};
 use crate::folder::pull_worker::PullWorker;
 use crate::folder::{
     FolderHandle, FolderMsg, FolderOptions, FolderRegistry, FolderSpec, SpawnArgs, WallClock,
@@ -47,6 +48,10 @@ pub enum SupCommand {
         path: String,
         local: bool,
         done: oneshot::Sender<Result<(), String>>,
+    },
+    Worktree {
+        change: WorktreeChange,
+        done: oneshot::Sender<Result<PathBuf, String>>,
     },
 }
 
@@ -212,6 +217,17 @@ impl Fleet {
         }
     }
 
+    pub(super) async fn stop(&mut self, deps: &SupDeps, folder: u128) {
+        if let Some(handle) = self.handles.remove(&folder) {
+            handle.shutdown().await;
+        }
+        deps.registry.remove(folder);
+        self.rows.remove(&folder);
+        self.backoff.remove(&folder);
+        self.restart_at.remove(&folder);
+        deps.crashed.locked().remove(&folder);
+    }
+
     fn name(&self, id: &u128) -> String {
         self.rows
             .get(id)
@@ -244,9 +260,11 @@ async fn spawn_folder_actor(
     let root = place::root_of(&deps.store, &deps.home().await, row)
         .await
         .map_err(|e| e.to_string())?;
+    let links = deps.registry.links().all();
     if let Some(message) = running
-        .values()
-        .find_map(|other| place::overlap(&root, &other.ctx.root))
+        .iter()
+        .filter(|(id, _)| !place::related(&links, folder_id, **id))
+        .find_map(|(_, other)| place::overlap(&root, &other.ctx.root))
     {
         return Err(message);
     }
@@ -255,14 +273,7 @@ async fn spawn_folder_actor(
         .shares_for(folder_id)
         .await
         .map_err(|e| e.to_string())?;
-    let local = deps
-        .trust
-        .local_worktrees()
-        .await
-        .into_iter()
-        .filter(|(folder, _)| *folder == folder_id)
-        .filter_map(|(_, path)| crate::util::paths::RelativePath::try_new(&path).ok())
-        .collect();
+    let local = unsynced_worktrees(deps, folder_id, &root).await;
     let handle = crate::folder::spawn(SpawnArgs {
         spec: FolderSpec {
             folder_id,
@@ -289,6 +300,21 @@ async fn spawn_folder_actor(
         handle.ctx.set_shared(peer, true);
     }
     Ok(handle)
+}
+
+pub(super) async fn unsynced_worktrees(
+    deps: &SupDeps,
+    folder: u128,
+    root: &Path,
+) -> Vec<crate::util::paths::RelativePath> {
+    deps.trust
+        .local_worktrees()
+        .await
+        .into_iter()
+        .filter(|(id, _)| *id == folder)
+        .filter_map(|(_, path)| crate::util::paths::RelativePath::try_new(&path).ok())
+        .chain(worktrees::paths_inside(&deps.registry, folder, root))
+        .collect()
 }
 
 pub async fn handle_command(deps: &SupDeps, fleet: &mut Fleet, command: SupCommand) {
@@ -321,8 +347,15 @@ pub async fn handle_command(deps: &SupDeps, fleet: &mut Fleet, command: SupComma
             local,
             done,
         } => {
-            let outcome = set_local_worktree(deps, fleet, folder, &path, local).await;
+            let outcome = if Path::new(&path).is_absolute() {
+                worktrees::set_local(deps, fleet, folder, path.into(), local).await
+            } else {
+                set_local_worktree(deps, fleet, folder, &path, local).await
+            };
             let _ = done.send(outcome);
+        }
+        SupCommand::Worktree { change, done } => {
+            let _ = done.send(worktrees::change(deps, fleet, change).await);
         }
     }
 }
@@ -345,14 +378,7 @@ async fn set_local_worktree(
     let Some(handle) = fleet.handles.get(&folder) else {
         return Ok(());
     };
-    let paths: Vec<crate::util::paths::RelativePath> = deps
-        .trust
-        .local_worktrees()
-        .await
-        .into_iter()
-        .filter(|(id, _)| *id == folder)
-        .filter_map(|(_, path)| crate::util::paths::RelativePath::try_new(&path).ok())
-        .collect();
+    let paths = unsynced_worktrees(deps, folder, &handle.ctx.root).await;
     handle.ctx.set_local_worktrees(paths);
     handle.ctx.push_hints(true, []);
     let _ = handle.msgs.try_send(FolderMsg::Rescan);
@@ -402,14 +428,14 @@ async fn create_folder(
     Ok(spec.folder_id)
 }
 
-fn copied_marker(root: &Path) -> String {
+pub(super) fn copied_marker(root: &Path) -> String {
     format!(
         "{} is a copy of a folder that already syncs; delete the .synche directory in it first",
         root.display()
     )
 }
 
-async fn adopt(
+pub(super) async fn adopt(
     deps: &SupDeps,
     root: &Path,
     spec: &FolderSpec,
@@ -458,6 +484,11 @@ async fn accept_offer(
         Err(e) => return Err(e.to_string()),
     }
     std::fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    deps.registry
+        .links()
+        .forget(&deps.store, folder)
+        .await
+        .map_err(|e| e.to_string())?;
     adopt(deps, &root, &spec, place.pinned.as_deref()).await?;
     if let Some(peer) = from {
         deps.store
@@ -482,13 +513,11 @@ async fn delete_folder(deps: &SupDeps, fleet: &mut Fleet, folder: u128) -> Resul
     if !exists {
         return Err("folder not found".to_string());
     }
-    if let Some(handle) = fleet.handles.remove(&folder) {
-        handle.shutdown().await;
+    if let Some(link) = deps.registry.links().get(folder) {
+        return worktrees::set_local(deps, fleet, link.parent, link.path, true).await;
     }
-    deps.registry.remove(folder);
-    fleet.rows.remove(&folder);
-    fleet.backoff.remove(&folder);
-    fleet.restart_at.remove(&folder);
+    worktrees::drop_children(deps, fleet, folder).await?;
+    fleet.stop(deps, folder).await;
     deps.store
         .purge_folder(folder)
         .await

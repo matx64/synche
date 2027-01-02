@@ -102,7 +102,7 @@ Dependencies point up this table, except that `store` uses `identity::Vouch`. `n
 ## Wire protocol
 
 - One QUIC connection per pair, ALPN `synche/1`: a control stream, plus one stream per file or git transfer. [`net::messages`](../app/src/net/messages.rs) and [`net::codec`](../app/src/net/codec.rs) define it.
-- Messages are postcard, which has no field tags: **changing an existing struct breaks older peers**. `RepoState.marks` is the one exception, appended last with its own decode fallback. Once 0.1.0 is out, add a new message tag behind a new `Hello.capabilities` bit; an incompatible change gets a new ALPN.
+- Messages are postcard, which has no field tags: **changing an existing struct breaks older peers**. Once 0.1.0 is out, add a new message tag behind a new `Hello.capabilities` bit; an incompatible change gets a new ALPN.
 - Records are sent before the rows that use them, on the same stream.
 - Protocol violations close the session after three in a minute. A row rejected for trust is not a violation, or trust that is still arriving would cause a redial loop.
 
@@ -113,7 +113,7 @@ Files in a repository sync like any other file, uncommitted edits included. Noth
 **Names and boundaries**
 
 - `git::is_never_synced` is the only rule for `.git` paths, and `git::resolves_to` the only comparison for the reserved names `.git` and `.synche`. It folds case and the Unicode look-alikes that some filesystems accept, on every platform. Never compare a name with `".git"` directly: a peer could then write a hook that git runs.
-- Submodules, worktrees whose repository is outside the folder, and bare repositories are boundaries: excluded as a whole, on this device only. Their rows freeze and rejoin when the boundary goes away.
+- Submodules, worktrees whose repository is in no synced folder, and bare repositories are boundaries: excluded as a whole, on this device only. Their rows freeze and rejoin when the boundary goes away.
 - Without git 2.48 the folder syncs files only, and nothing is written under `.git`.
 
 **Transport**
@@ -132,16 +132,24 @@ Files in a repository sync like any other file, uncommitted edits included. Noth
 - Every move is a compare-and-swap against the value just read, so a commit or a switch by the user during the pass wins.
 - Which `HEAD` wins is decided by a stored stamp `(counter, device)`. `announce::observe_head` is the only function that stamps, before each announcement and each follow. Following a peer adopts its stamp unchanged; bumping on a follow makes two devices chase each other.
 - The index is refreshed with `reset --mixed` only when Synche itself moved something in that pass. Staged changes are lost then; files are not.
-- A branch checked out in a worktree that does not sync is held back, because moving it would make that worktree look modified. `symref-update` does not refuse such a branch as `git switch` does; the check in `refs::apply` is the only guard.
+- A branch checked out in a worktree that does not sync, or whose directory is missing, is held back, because moving it would make that worktree look modified. `symref-update` does not refuse such a branch as `git switch` does; the check in `refs::apply` is the only guard.
 - Deleting a branch never travels. A branch deleted here while Synche runs is remembered so that a peer does not bring it back; one deleted while it is stopped returns.
 - The follow waits until the files under the repository have arrived, or 2 s, and then uses the peer state read under the repository lock, never the one it started with.
 
 **Worktrees**
 
-- Peers create an announced worktree, when it is inside its repository's directory, with `git worktree add --relative-paths --no-checkout`; the files come through the file engine. Rows under a worktree that does not exist yet are held for up to 30 s, so git finds an empty directory.
+- Peers create an announced worktree inside the folder with `git worktree add --relative-paths --no-checkout`; the files come through the file engine. Rows under a worktree that does not exist yet are held for up to 30 s, so git finds an empty directory.
 - Removal travels as a counter per path (`git::service::marks`). It is recorded only when `.git` is gone **and** the index holds the directory's deletion, so a restored folder removes nothing. The other device removes the worktree only when nothing but `.git` and empty directories is left and no git operation is unfinished. It never deletes a file.
 - When a peer deletes a worktree's `.gitignore`, its rules stay in force for a while. Otherwise build output in the same worktree would sync back to every device before the removal lands.
 - A local-only worktree is neither announced, scanned nor served.
+
+**Worktrees outside the folder** (`git::service::linked`, `supervisor::worktrees`)
+
+- Each one is its own folder, pinned to its path and linked to the repository's folder; so is one inside the folder that only git's rules ignore. When it synced inside the folder before, its folder id is derived from its path and branch, because two devices can start ignoring it at the same time and must arrive at the same folder. Files go through the normal engine, and its shares always mirror the parent's.
+- **A peer never chooses a path.** It sends a folder id and a name; `place::worktree_spot` picks the directory in this device's home folder.
+- The branch of a linked worktree follows only when the peer has the same worktree on the same branch. Anything else would make its files look modified.
+- A missing directory is not a removal: the folder pauses. It counts as removed only when `git worktree list` no longer has it, the path is gone or empty, and its nearest existing parent is on the drive the folder was on.
+- A removed one moves to an empty directory under the data directory, and the next scan there records the deletions. Edits made elsewhere at the same time therefore survive as in any folder. The other device deletes its worktree only after the files are gone, under the same checks as above.
 
 **Noticing changes**
 
@@ -177,5 +185,7 @@ Files in a repository sync like any other file, uncommitted edits included. Noth
 - Restoring a backup made within a minute of the last change looks like a normal edit. Restoring file by file into a running folder (`rsync --delete`) does too. Stop Synche first.
 - Copying Synche's data directory to a second device gives two devices one identity. Devices paired with them show an error until the copy runs `synche reset-identity`.
 - Bare repositories, submodules and tags do not sync, and neither does the staging area.
+- A branch switch inside an existing worktree does not follow, and a detached worktree on a commit that no branch has cannot be created on other devices.
+- Worktrees outside the folder keep syncing while the repository's folder is paused.
 - A plain directory created at a worktree's path within about a second of its removal becomes the worktree again.
 - A git command still running 5 s into shutdown is killed and can leave a lock file.

@@ -9,8 +9,8 @@ use crate::net::codec::{
     TAG_REPO_STATE, encode,
 };
 use crate::net::messages::{
-    Close, ControlMsg, GitOpen, GitReply, GitService, Head, IndexBatch, ObjectFormat, RepoState,
-    WorktreeInfo, WorktreeMark,
+    Close, ControlMsg, GitOpen, GitReply, GitService, Head, IndexBatch, LinkedWorktree,
+    MAX_NAME_HINT_BYTES, ObjectFormat, RepoState, WorktreeInfo, WorktreeMark,
 };
 use crate::net::sim::{SimLink, pair};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -230,6 +230,8 @@ fn git_messages() {
         head_stamp: (9, DeviceId::from_bytes([9; 32])),
         worktrees: Vec::new(),
         marks: Vec::new(),
+        linked: Vec::new(),
+        unlinked: Vec::new(),
         refs: [7; 32],
     };
     let worktree = |path: &str| WorktreeInfo {
@@ -241,8 +243,46 @@ fn git_messages() {
         counter,
         removed: true,
     };
+    let linked = |name: &str| LinkedWorktree {
+        folder_id: PEER_FOLDER,
+        name: name.to_string(),
+        head: Head::Unborn("main".to_string()),
+    };
     let rows = [
         ("a state decodes", state.clone(), None),
+        (
+            "a linked worktree decodes",
+            RepoState {
+                linked: vec![linked("side")],
+                unlinked: vec![PEER_FOLDER],
+                ..state.clone()
+            },
+            None,
+        ),
+        (
+            "too many linked worktrees",
+            RepoState {
+                linked: vec![linked("w"); 257],
+                ..state.clone()
+            },
+            Some("linked worktrees"),
+        ),
+        (
+            "too many unlinked worktrees",
+            RepoState {
+                unlinked: vec![PEER_FOLDER; 257],
+                ..state.clone()
+            },
+            Some("linked worktrees"),
+        ),
+        (
+            "linked worktree name above the cap",
+            RepoState {
+                linked: vec![linked(&"n".repeat(MAX_NAME_HINT_BYTES + 1))],
+                ..state.clone()
+            },
+            Some("linked worktree name"),
+        ),
         (
             "the folder root decodes",
             RepoState {
@@ -389,12 +429,6 @@ fn git_messages() {
             Some("repo path"),
         ),
     ];
-    let mut before_marks = encode(TAG_REPO_STATE, &state).expect("a frame");
-    assert_eq!(before_marks.pop(), Some(0));
-    assert_eq!(
-        ControlMsg::decode(TAG_REPO_STATE, &before_marks).expect("a frame without marks"),
-        ControlMsg::RepoState(state.clone())
-    );
     for (row, sent, refused) in rows {
         let payload = encode(TAG_REPO_STATE, &sent).expect(row);
         match (ControlMsg::decode(TAG_REPO_STATE, &payload), refused) {

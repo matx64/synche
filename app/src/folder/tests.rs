@@ -2472,6 +2472,7 @@ async fn run_t6_row(name: &str) {
                     epoch: 0,
                     restart: false,
                     paused: false,
+                    worktree: false,
                 };
                 let mut rx = tokio::time::timeout(
                     std::time::Duration::from_secs(5),

@@ -1,8 +1,10 @@
+use super::GitService;
 use super::command::{GitError, WorkTree};
+use super::linked::{Locator, Spot, label};
+use crate::folder::links::LinkState;
 use crate::folder::{FolderCtx, WorktreeState, WorktreeView};
-use crate::model::DeviceId;
-use crate::net::messages::{Head, MAX_WORKTREES, ObjectFormat, RepoState};
-use crate::util::paths::{RelativePath, real_path};
+use crate::model::{DeviceId, FolderId};
+use crate::net::messages::{Head, LinkedWorktree, MAX_WORKTREES, ObjectFormat, RepoState};
 use std::path::PathBuf;
 
 const HEADS: &str = "refs/heads/";
@@ -80,9 +82,11 @@ pub(super) async fn worktree_list(tree: &WorkTree) -> Result<Vec<RawWorktree>, G
 }
 
 pub(super) async fn read_state(
+    service: &GitService,
     tree: &WorkTree,
     ctx: &FolderCtx,
     path: &str,
+    raws: Vec<RawWorktree>,
 ) -> Result<(RepoState, Vec<String>, Vec<WorktreeView>), GitError> {
     let format = tree
         .read(&["rev-parse", "--show-object-format"])
@@ -90,7 +94,6 @@ pub(super) async fn read_state(
         .success()?;
     let object_format = ObjectFormat::parse(&format.line())
         .ok_or_else(|| GitError::Failed("unknown object format".to_string()))?;
-    let root = real_path(&ctx.root).unwrap_or_else(|_| ctx.root.clone());
     let symbolic = tree.read(&["symbolic-ref", "--quiet", "HEAD"]).await?;
     let branch = match symbolic.code {
         Some(0) => {
@@ -113,26 +116,47 @@ pub(super) async fn read_state(
     let branches = branch_names(tree).await?;
     let mut worktrees = Vec::new();
     let mut views = Vec::new();
-    for raw in worktree_list(tree).await? {
-        if raw.bare || raw.prunable || raw.abs == root.join(path) {
+    let mut linked = Vec::new();
+    let mut locator = Locator::new(service, ctx);
+    for raw in raws {
+        if raw.bare || raw.prunable || locator.is_main(&raw, path) {
             continue;
         }
-        let rel = raw
-            .abs
-            .strip_prefix(&root)
-            .ok()
-            .and_then(|rest| rest.to_str())
-            .and_then(|rest| RelativePath::try_new(rest).ok());
-        let Some(rel) = rel else {
-            if let Some(head) = &raw.head {
+        let rel = match locator.spot(&raw.abs) {
+            Spot::Inside(rel) => rel,
+            Spot::Apart(link) => {
+                let Some(head) = raw.head else {
+                    continue;
+                };
+                let running = link.filter(|link| {
+                    link.state == LinkState::Local || service.registry.get(link.folder).is_some()
+                });
+                let text = head_text(&head);
+                let (state, note) = match running {
+                    Some(link) if link.state == LinkState::Local => (WorktreeState::Local, None),
+                    Some(link) => {
+                        linked.push(LinkedWorktree {
+                            folder_id: link.folder,
+                            name: label(tree, &raw.abs),
+                            head,
+                        });
+                        (WorktreeState::Synced, None)
+                    }
+                    None => (
+                        WorktreeState::Pending,
+                        ctx.peers()
+                            .is_empty()
+                            .then(|| "syncs once the folder is shared".to_string()),
+                    ),
+                };
                 views.push(WorktreeView {
                     path: raw.abs.to_string_lossy().into_owned(),
-                    head: Some(head_text(head)),
-                    state: WorktreeState::Outside,
-                    note: None,
+                    head: Some(text),
+                    state,
+                    note,
                 });
+                continue;
             }
-            continue;
         };
         let Some(head) = raw.head.clone() else {
             continue;
@@ -161,6 +185,16 @@ pub(super) async fn read_state(
         });
     }
     views.sort_by(|a, b| a.path.cmp(&b.path));
+    let mut unlinked: Vec<FolderId> = service
+        .registry
+        .links()
+        .of(ctx.spec.folder_id, path)
+        .into_iter()
+        .filter(|link| link.state == LinkState::Removed)
+        .map(|link| link.folder)
+        .collect();
+    unlinked.truncate(MAX_WORKTREES);
+    linked.truncate(MAX_WORKTREES);
     Ok((
         RepoState {
             folder_id: ctx.spec.folder_id,
@@ -170,6 +204,8 @@ pub(super) async fn read_state(
             head_stamp: ZERO_STAMP,
             worktrees,
             marks: Vec::new(),
+            linked,
+            unlinked,
             refs: refs_digest(tree, HEADS).await?,
         },
         branches,

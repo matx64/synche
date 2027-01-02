@@ -92,6 +92,7 @@ impl GitService {
         shared.hash(&mut hasher);
         ctx.local_worktrees().hash(&mut hasher);
         ctx.pending_worktrees().hash(&mut hasher);
+        self.linked_to(key).hash(&mut hasher);
         self.announced_worktrees(key).hash(&mut hasher);
         ctx.git_notes_of(GitNote::Worktree).hash(&mut hasher);
         let git_dir = git_dir.to_path_buf();

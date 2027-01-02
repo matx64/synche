@@ -1,10 +1,15 @@
 use super::fleet::SupDeps;
 use crate::folder::ignore::{ChainCache, IgnoreRules};
+use crate::folder::links::Link;
 use crate::folder::sys::lstat;
 use crate::git::{is_bare_repository, is_dot_git};
+use crate::model::FolderId;
+use crate::net::messages::MAX_WORKTREES;
 use crate::store::{FolderRow, Store, StoreError};
 use crate::util::paths::{RelativePath, real_path};
 use std::path::{Path, PathBuf};
+
+const WORKTREES_DIR: &str = "worktrees";
 
 #[derive(Debug, Clone)]
 pub enum Location {
@@ -37,8 +42,37 @@ pub(super) async fn resolve(deps: &SupDeps, location: &Location) -> Result<Place
         Location::At(path) => resolve_path(&home, path)?,
     };
     check_git(&place.root)?;
-    check_free(deps, &home, &place).await?;
+    check_free(deps, &home, &place.root, None).await?;
     Ok(place)
+}
+
+pub(super) async fn check_worktree(deps: &SupDeps, link: &Link) -> Result<(), String> {
+    check_git(&link.path)?;
+    check_free(deps, &deps.home().await, &link.path, Some(link.parent)).await
+}
+
+pub(super) async fn worktree_spot(
+    deps: &SupDeps,
+    repo: &str,
+    name: &str,
+) -> Result<PathBuf, String> {
+    let safe = |name: &str| {
+        validate_folder_name(name.trim_start_matches('.'))
+            .unwrap_or_else(|_| "worktree".to_string())
+    };
+    let home = deps.home().await;
+    let parent = home.join(WORKTREES_DIR).join(safe(repo));
+    let name = safe(name);
+    let spot = std::iter::once(name.clone())
+        .chain((2..=MAX_WORKTREES).map(|n| format!("{name}-{n}")))
+        .map(|name| parent.join(name))
+        .find(|at| at.symlink_metadata().is_err())
+        .ok_or_else(|| format!("{} is full", parent.display()))?;
+    check_free(deps, &home, &spot, None).await?;
+    std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
+    let parent = real_path(&parent).map_err(|e| e.to_string())?;
+    let leaf = spot.file_name().ok_or("the worktree has no name")?;
+    Ok(parent.join(leaf))
 }
 
 fn resolve_path(home: &Path, path: &Path) -> Result<Place, String> {
@@ -168,8 +202,13 @@ fn inside(path: &Path, outer: &Path) -> bool {
         })
 }
 
-async fn check_free(deps: &SupDeps, home: &Path, place: &Place) -> Result<(), String> {
-    let root = comparable(&place.root);
+async fn check_free(
+    deps: &SupDeps,
+    home: &Path,
+    root: &Path,
+    parent: Option<FolderId>,
+) -> Result<(), String> {
+    let root = comparable(root);
     if inside(&comparable(home), &root) {
         return Err(format!(
             "{} holds the home folder {}; pick a folder in it",
@@ -195,11 +234,20 @@ async fn check_free(deps: &SupDeps, home: &Path, place: &Place) -> Result<(), St
         if other == root {
             return Err(format!("{} already syncs as {}", root.display(), row.name));
         }
+        if parent == Some(row.folder_id) {
+            continue;
+        }
         if let Some(message) = overlap(&root, &other) {
             return Err(message);
         }
     }
     Ok(())
+}
+
+pub(super) fn related(links: &[Link], a: FolderId, b: FolderId) -> bool {
+    links.iter().any(|link| {
+        (link.folder == a && link.parent == b) || (link.folder == b && link.parent == a)
+    })
 }
 
 pub(super) fn overlap(a: &Path, b: &Path) -> Option<String> {
@@ -218,7 +266,8 @@ pub(super) fn overlap(a: &Path, b: &Path) -> Option<String> {
 
 pub(crate) async fn check_home(store: &Store, home: &Path) -> Result<(), String> {
     let real_home = comparable(home);
-    let mut roots: Vec<PathBuf> = Vec::new();
+    let links = store.worktree_links().await.map_err(|e| e.to_string())?;
+    let mut roots: Vec<(FolderId, PathBuf)> = Vec::new();
     for row in store.all_folders().await.map_err(|e| e.to_string())? {
         let root = root_of(store, home, &row)
             .await
@@ -231,10 +280,14 @@ pub(crate) async fn check_home(store: &Store, home: &Path) -> Result<(), String>
                 root.display()
             ));
         }
-        if let Some(message) = roots.iter().find_map(|other| overlap(&root, other)) {
+        if let Some(message) = roots
+            .iter()
+            .filter(|(other, _)| !related(&links, row.folder_id, *other))
+            .find_map(|(_, other)| overlap(&root, other))
+        {
             return Err(message);
         }
-        roots.push(root);
+        roots.push((row.folder_id, root));
     }
     Ok(())
 }

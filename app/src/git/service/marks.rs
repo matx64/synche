@@ -76,16 +76,16 @@ fn next(counter: u64) -> u64 {
     counter.saturating_add(1).min(MAX_COUNTER)
 }
 
-fn leftover(directory: &Path, top: bool) -> io::Result<Option<PathBuf>> {
+pub(super) fn leftover(directory: &Path, own: &[&str]) -> io::Result<Option<PathBuf>> {
     for entry in std::fs::read_dir(directory)? {
         let entry = entry?;
-        if top && entry.file_name() == ".git" {
+        if own.iter().any(|name| entry.file_name() == *name) {
             continue;
         }
         if !entry.file_type()?.is_dir() {
             return Ok(Some(entry.path()));
         }
-        if let Some(found) = leftover(&entry.path(), false)? {
+        if let Some(found) = leftover(&entry.path(), &[])? {
             return Ok(Some(found));
         }
     }
@@ -103,7 +103,7 @@ fn remove_empty_directories(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn remove_directory(at: &Path) -> io::Result<()> {
+pub(super) fn remove_directory(at: &Path) -> io::Result<()> {
     remove_empty_directories(at)?;
     let pointer = at.join(".git");
     let content = std::fs::read(&pointer)?;
@@ -120,7 +120,7 @@ fn remove_directory(at: &Path) -> io::Result<()> {
     })
 }
 
-fn admin_of(tree: &WorkTree, at: &Path) -> Option<PathBuf> {
+pub(super) fn admin_of(tree: &WorkTree, at: &Path) -> Option<PathBuf> {
     let admin = real_path(&gitdir_target(at)?).ok()?;
     let own = real_path(&tree.git_dir().join("worktrees")).ok()?;
     (admin.parent() == Some(own.as_path())).then_some(admin)
@@ -316,7 +316,7 @@ impl GitService {
                         true
                     }
                     Err(why) => {
-                        kept.insert(rel, why);
+                        kept.insert(path.clone(), why);
                         false
                     }
                 },
@@ -333,6 +333,7 @@ impl GitService {
                 self.set_mark(key, path, Mark { counter, removed }).await?;
             }
         }
+        self.settle_linked(tree, ctx, key, &mut kept).await;
         let mut unsettled = self.note_kept(ctx, key, kept);
         let mut unlinked = BTreeSet::new();
         let mut follow = false;
@@ -424,36 +425,11 @@ impl GitService {
         rel: &RelativePath,
     ) -> Result<(), String> {
         let at = ctx.abs(rel);
-        let admin = tracked_worktree(&ctx.root, &at)
-            .then(|| admin_of(tree, &at))
-            .flatten()
-            .ok_or("it is not a worktree of this repository")?;
-        if let Some(found) = leftover(&at, true).map_err(|error| error.to_string())? {
-            let found = found.strip_prefix(&at).unwrap_or(&found).to_path_buf();
-            return Err(format!("it still has files here ({})", found.display()));
+        if !tracked_worktree(&ctx.root, &at) {
+            return Err("it is not a worktree of this repository".to_string());
         }
-        if admin.join("locked").exists() {
-            return Err("it is locked".to_string());
-        }
-        if OPERATIONS.iter().any(|name| admin.join(name).exists()) {
-            return Err("a git operation is in progress".to_string());
-        }
-        if let Some(why) = self.refused_lately(key, rel) {
-            return Err(why);
-        }
-        if let Err(why) = unfinished(tree, &self.work_tree(at.clone())).await {
-            self.kept_worktrees
-                .locked()
-                .entry(key.clone())
-                .or_default()
-                .entry(rel.clone())
-                .or_insert_with(|| Kept {
-                    since: Instant::now(),
-                    refused: None,
-                })
-                .refused = Some((Instant::now(), why.clone()));
-            return Err(why);
-        }
+        self.check_reapable(tree, key, &at, rel.as_str(), &[".git"])
+            .await?;
         remove_directory(&at).map_err(|error| error.to_string())?;
         let path = at.to_string_lossy();
         if let Err(error) = tree.write(&["worktree", "remove", "--force", &path]).await {
@@ -462,33 +438,66 @@ impl GitService {
         Ok(())
     }
 
-    fn refused_lately(&self, key: &RepoKey, rel: &RelativePath) -> Option<String> {
+    pub(super) async fn check_reapable(
+        &self,
+        tree: &WorkTree,
+        key: &RepoKey,
+        at: &Path,
+        name: &str,
+        own: &[&str],
+    ) -> Result<(), String> {
+        let admin = admin_of(tree, at).ok_or("it is not a worktree of this repository")?;
+        if let Some(found) = leftover(at, own).map_err(|error| error.to_string())? {
+            let found = found.strip_prefix(at).unwrap_or(&found).to_path_buf();
+            return Err(format!("it still has files here ({})", found.display()));
+        }
+        if admin.join("locked").exists() {
+            return Err("it is locked".to_string());
+        }
+        if OPERATIONS.iter().any(|name| admin.join(name).exists()) {
+            return Err("a git operation is in progress".to_string());
+        }
+        if let Some(why) = self.refused_lately(key, name) {
+            return Err(why);
+        }
+        if let Err(why) = unfinished(tree, &self.work_tree(at.to_path_buf())).await {
+            self.kept_worktrees
+                .locked()
+                .entry(key.clone())
+                .or_default()
+                .entry(name.to_string())
+                .or_insert_with(|| Kept {
+                    since: Instant::now(),
+                    refused: None,
+                })
+                .refused = Some((Instant::now(), why.clone()));
+            return Err(why);
+        }
+        Ok(())
+    }
+
+    fn refused_lately(&self, key: &RepoKey, name: &str) -> Option<String> {
         let all = self.kept_worktrees.locked();
-        let kept = all.get(key)?.get(rel)?;
+        let kept = all.get(key)?.get(name)?;
         let (at, why) = kept.refused.as_ref()?;
         let settled = kept.since.elapsed() >= self.grace * NOTE_GRACES;
         (settled && at.elapsed() < STATUS_INTERVAL).then(|| why.clone())
     }
 
-    fn note_kept(
-        &self,
-        ctx: &FolderCtx,
-        key: &RepoKey,
-        kept: BTreeMap<RelativePath, String>,
-    ) -> bool {
+    fn note_kept(&self, ctx: &FolderCtx, key: &RepoKey, kept: BTreeMap<String, String>) -> bool {
         let mut waiting = false;
         let mut all = self.kept_worktrees.locked();
         let since = all.entry(key.clone()).or_default();
-        since.retain(|rel, _| {
-            let still = kept.contains_key(rel);
+        since.retain(|path, _| {
+            let still = kept.contains_key(path);
             if !still {
-                ctx.set_git_note(GitNote::Worktree, &note_key(&key.1, rel.as_str()), None);
+                ctx.set_git_note(GitNote::Worktree, &note_key(&key.1, path), None);
             }
             still
         });
-        for (rel, why) in kept {
+        for (path, why) in kept {
             let started = since
-                .entry(rel.clone())
+                .entry(path.clone())
                 .or_insert_with(|| Kept {
                     since: Instant::now(),
                     refused: None,
@@ -497,10 +506,9 @@ impl GitService {
             if started.elapsed() < self.grace * NOTE_GRACES {
                 waiting = true;
             } else {
-                let path = rel.as_str();
                 ctx.set_git_note(
                     GitNote::Worktree,
-                    &note_key(&key.1, path),
+                    &note_key(&key.1, &path),
                     Some(format!(
                         "worktree removed on another device, kept here: {path}: {why}"
                     )),
