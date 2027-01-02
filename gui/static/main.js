@@ -7,7 +7,6 @@ import {
   escapeHtml,
   folderDetail,
   folderList,
-  folderStatus,
   ownFolders,
   onlineSet,
   plural,
@@ -25,6 +24,7 @@ const CLOCK_TICK_MS = 30_000;
 
 export const cache = {
   info: null,
+  status: { tone: 'muted', text: 'Loading' },
   devices: [],
   pending: [],
   nearby: [],
@@ -118,36 +118,12 @@ function render() {
   setHtml(byId('activity-list'), activityView(cache.folders));
 }
 
-function overallStatus(onlineIds) {
-  if (!cache.reachable) return ['danger', 'Synche is not running'];
-  const folders = cache.folders;
-  const online = onlineIds.size;
-  const receiving = folders.reduce(
-    (sum, folder) => sum + (folderStatus(folder, cache.conflicts, onlineIds).receiving ?? 0),
-    0,
-  );
-  const stopped = folders.filter((folder) => /^(paused|error)/.test(folder.state)).length;
-  const failed = folders.reduce((sum, folder) => sum + folder.errors, 0);
-  if (stopped > 0) return ['danger', `${plural(stopped, 'folder')} stopped`];
-  if (receiving > 0) return ['sync', `Syncing ${plural(receiving, 'file')}`];
-  if (failed > 0) return ['danger', plural(failed, 'failed file')];
-  if (cache.devices.length === 0) return ['muted', 'No paired devices'];
-  if (online === 0) return ['muted', 'Offline'];
-  const waiting = folders.reduce((sum, folder) => sum + folder.pending, 0);
-  if (waiting > 0) return ['muted', `Waiting for ${plural(waiting, 'file')}`];
-  const sending = folders.reduce(
-    (sum, folder) => sum + (folderStatus(folder, cache.conflicts, onlineIds).sending ?? 0),
-    0,
-  );
-  if (sending > 0) return ['sync', `Sending ${plural(sending, 'file')}`];
-  return ['sync', 'Up to date'];
-}
-
 function renderSidebar() {
   const { info, settings } = cache;
-  const onlineIds = onlineSet(cache.devices);
-  const online = onlineIds.size;
-  const [tone, text] = overallStatus(onlineIds);
+  const online = onlineSet(cache.devices).size;
+  const { tone, text } = cache.reachable
+    ? cache.status
+    : { tone: 'danger', text: 'Synche is not running' };
   byId('sync-status').dataset.tone = tone;
   byId('sync-status-text').textContent = text;
   byId('sync-status-peers').textContent = !cache.reachable
@@ -293,6 +269,14 @@ function loader(url, failure, store) {
   });
 }
 
+const refreshStatus = loader('/api/status', 'Could not load the status.', (data) => {
+  cache.status = data;
+});
+
+function withStatus(load) {
+  return () => Promise.all([load(), refreshStatus()]);
+}
+
 export const refreshInfo = loader('/api/info', 'Could not load device info.', (data) => {
   cache.info = data;
   showSignedIn(data.signed_in);
@@ -302,25 +286,25 @@ export const refreshInfo = loader('/api/info', 'Could not load device info.', (d
   warnings.hidden = !warnings.innerHTML;
 });
 
-export const refreshDevices = loader('/api/devices', 'Could not load devices.', (data) => {
+export const refreshDevices = withStatus(loader('/api/devices', 'Could not load devices.', (data) => {
   cache.devices = data.devices || [];
   cache.pending = data.pending || [];
   const waiting = new Set(cache.pending.map((row) => row.id));
   cache.nearby = (data.nearby || []).filter((row) => !waiting.has(row.id));
-});
+}));
 
-export const refreshFolders = loader('/api/folders', 'Could not load folders.', (data) => {
+export const refreshFolders = withStatus(loader('/api/folders', 'Could not load folders.', (data) => {
   cache.folders = (data.folders || []).sort(
     (a, b) =>
       Boolean(a.worktree_of) - Boolean(b.worktree_of) || a.name.localeCompare(b.name),
   );
   cache.offers = data.offers || [];
   loadFolderErrors();
-});
+}));
 
-export const refreshConflicts = loader('/api/conflicts', 'Could not load conflicts.', (data) => {
+export const refreshConflicts = withStatus(loader('/api/conflicts', 'Could not load conflicts.', (data) => {
   cache.conflicts = data.conflicts || [];
-});
+}));
 
 export const refreshSettings = loader('/api/settings', 'Could not load settings.', (data) => {
   cache.settings = data;

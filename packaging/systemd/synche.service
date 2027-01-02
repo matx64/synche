@@ -7,7 +7,7 @@ After=network-online.target
 [Service]
 Type=simple
 ExecStart=%h/.local/bin/synche
-Restart=always
+Restart=on-failure
 RestartSec=2
 
 NoNewPrivileges=yes

@@ -103,6 +103,7 @@ pub fn routes(state: Arc<HttpState>) -> Router {
         .route("/api/ticket", post(auth::issue_ticket))
         .route("/auth", get(auth::paste_form).post(auth::redeem))
         .route("/api/info", get(info))
+        .route("/api/status", get(status))
         .route("/api/events", get(events))
         .route("/api/devices", get(devices))
         .route("/api/folders", get(folders))
@@ -218,6 +219,22 @@ async fn info(
         },
         "warnings": warnings,
     }))
+}
+
+async fn status(State(state): State<Arc<HttpState>>) -> Response {
+    let status = supervisor::overall(
+        &state.store,
+        &state.trust,
+        &state.registry,
+        &state.sessions,
+        &state.offers,
+        &state.crashed,
+    )
+    .await;
+    match status {
+        Ok(status) => ok_json(json!(status)),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, "store", &e.to_string()),
+    }
 }
 
 async fn events(

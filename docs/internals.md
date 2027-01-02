@@ -38,6 +38,8 @@ Dependencies point up this table, except that `store` uses `identity::Vouch`. `n
 - **Shutdown takes about a second**, even while a folder is busy. `FolderHandle::shutdown` sets a stop flag before it sends the message, so queued work is skipped. Any new loop over many rows in the actor checks `FolderCtx::stopping`. A batch cut short commits its rows without progress, and the peer sends it again. `main` gives leftover blocking threads 0.2 s, so whatever writes user files is awaited by its actor.
 - **Crash loops cost version axes.** After more than 3 unclean starts, local changes wait before they are recorded (1 minute, doubling to 1 hour) while remote changes keep applying.
 - **The instance id is drawn once per process.** Accepted and dialed sessions both send it. Two ids make an honest device look like a copied one.
+- **The tray icon runs in the daemon**, on the main thread, because AppKit allows no other; everything else runs beside it. Without a desktop, a D-Bus session or a panel, Synche runs without the icon, so a tray failure must stay a warning. The daemon thread ends the process and waits for the icon only briefly: a desktop that hangs must not keep a stopped Synche alive.
+- **The overall status is computed in `supervisor::overall` only.** The tray and the GUI sidebar both show it.
 - **Where a folder lives** is decided only in `supervisor::place`. A folder in the home folder is stored by name and moves with it; any other one is stored by its full path. Folders never overlap each other, the home folder or Synche's own directories. The path always comes from this device's user: a peer sends a name, never a path.
 - **Changing the home folder** restarts the folder actors under the new root; sessions stay up.
 - **Removing a folder** from Synche deletes its rows only: no tombstones, no change on disk.
@@ -176,6 +178,9 @@ Files in a repository sync like any other file, uncommitted edits included. Noth
 - The installers never use administrator rights or system paths, and never remove configuration, data or synced folders. `install.ps1` must run on Windows PowerShell 5.1 and through `iex`.
 - `install.sh` and `install.ps1` are release assets, fetched from `releases/latest/download/`. Archive names carry no version and must match in both scripts and `release.yml`.
 - `synche update` runs the newest release's script, `synche uninstall` the one built into the binary, so uninstalling works offline.
+- Quitting from the tray exits with 0, and the service files restart Synche only on failure. A fatal error must therefore exit with another code.
+- On Linux the tray opens the browser through `systemd-run`. A child of the service would lack the desktop's environment, run inside the unit's sandbox and die when Synche restarts.
+- On macOS the tray makes the process an app, which App Nap would slow down; the activity in `tray.rs` prevents that.
 - The systemd unit must not restrict where Synche can write beyond `ProtectSystem=full`, and must not hide `/tmp`: a folder can live anywhere, and the git helper's socket is in `%t`.
 - Linux releases are built on Debian 11 to run with glibc 2.31.
 
